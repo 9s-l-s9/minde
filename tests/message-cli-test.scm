@@ -51,6 +51,7 @@
           ("--unknown" "message")))
       (valid '("hello" "world") '(wm-message "hello world"))
       (valid '("") '(wm-message ""))
+      (valid '("λ: $literal * %s" "line\n\n") '(wm-message "λ: $literal * %s line\n\n"))
       (valid '("-t" "1500" "hello") '(wm-message "hello" 1500))
       (valid '("-t" "0" "hello") '(wm-message "hello" 0))
       (valid '("-t" "0008" "hello") '(wm-message "hello" 8))

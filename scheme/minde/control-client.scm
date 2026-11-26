@@ -6,13 +6,13 @@
   #:use-module (rnrs bytevectors)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
-  #:use-module (minde control-json)
-  #:use-module (minde config)
   #:export (control-client-main ipc-request read-one-datum build-control-expression
             emit-reply wait-for-action watch-desktop))
 
 (define %max-reply-bytes (* 1024 1024))
 (define %max-request-bytes (* 64 1024))
+(define %json-projector
+  (delay (module-ref (resolve-interface '(minde control-json)) 'control-json)))
 (define (milliseconds)
   (quotient (* (get-internal-real-time) 1000) internal-time-units-per-second))
 (define (read-one-datum text)
@@ -100,20 +100,24 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
           (sigaction SIGPIPE SIG_IGN)
           (fcntl sock F_SETFL (logior O_NONBLOCK (fcntl sock F_GETFL)))
           (connect-before-deadline sock path deadline)
-          (let send-loop ((offset 0))
-            (when (< offset (bytevector-length request))
-              (wait-ready sock #t deadline)
-              (let* ((remaining (- (bytevector-length request) offset))
-                     (bytes (make-bytevector remaining)))
-                (bytevector-copy! request offset bytes 0 remaining)
+          (let send-loop ((bytes request))
+            (let ((remaining (bytevector-length bytes)))
+              (unless (zero? remaining)
+                (wait-ready sock #t deadline)
                 (let ((n (catch 'system-error
                            (lambda () (send sock bytes))
                            (lambda args
                              (if (would-block? args) 0 (apply throw args))))))
                   ;; EAGAIN/EINTR deliver no bytes. Any positive partial write
                   ;; makes a subsequent failure an unknown action outcome.
-                  (when (positive? n) (set! sent? #t))
-                  (send-loop (+ offset n))))))
+                  (if (zero? n)
+                      (send-loop bytes)
+                      (begin
+                        (set! sent? #t)
+                        (unless (= n remaining)
+                          (let ((suffix (make-bytevector (- remaining n))))
+                            (bytevector-copy! bytes n suffix 0 (- remaining n))
+                            (send-loop suffix)))))))))
           (shutdown sock 1)
           (let ((buffer (make-bytevector 8192)))
             (let receive-loop ((chunks '()) (total 0))
@@ -201,8 +205,9 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
   "Machine modes keep errors on stdout; diagnostics never contaminate it."
   (cond
    ((eq? mode 'json)
-    (display (control-json (if (eq? (car reply) 'error) reply (cadr reply))
-                           (if (eq? (car reply) 'error) 'ipc-error kind))) (newline))
+    (display ((force %json-projector)
+              (if (eq? (car reply) 'error) reply (cadr reply))
+              (if (eq? (car reply) 'error) 'ipc-error kind))) (newline))
    ((eq? mode 'scheme) (write reply) (newline))
    ((eq? (car reply) 'ok) (write (cadr reply)) (newline))
    (else
@@ -218,7 +223,8 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
   ;; session has a different working directory. Never load the user's init.
   (catch #t
     (lambda ()
-      (let ((datum (read-configuration file)))
+      (let* ((config (resolve-interface '(minde config)))
+             (datum ((module-ref config 'read-configuration) file)))
         (if live?
             (ipc-request path
                          (scheme-string
@@ -229,7 +235,7 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
             (begin
               ((@ (minde command-catalog) register-builtin-command-schemas!))
               ((@ (minde control) register-control-commands!))
-              (check-configuration-datum datum)
+              ((module-ref config 'check-configuration-datum) datum)
               '(ok #t)))))
     (lambda (key . args)
       `(error invalid-configuration ()
@@ -311,7 +317,7 @@ reconnection always obtains a fresh snapshot, never retries an action."
   (define (publish reply kind)
     (cond ((eq? mode 'json)
            (display (string-append "{\"type\":\"" (symbol->string kind)
-                                   "\",\"data\":" (control-json (cadr reply) kind) "}"))
+                                   "\",\"data\":" ((force %json-projector) (cadr reply) kind) "}"))
            (newline))
           (else (write `(ok ((type . ,kind) (data . ,(cadr reply))))) (newline)))
     (force-output))
