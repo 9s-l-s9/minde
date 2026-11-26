@@ -361,3 +361,38 @@ fn bench_frame_callback_selection() {
         bench::<4>(count, iterations);
     }
 }
+
+/// Interleave A/B rounds and measure only CPU time spent on the test thread.
+pub(crate) fn paired_cpu_ns<T>(
+    iterations: usize,
+    mut before: impl FnMut() -> T,
+    mut after: impl FnMut() -> T,
+) -> [f64; 2] {
+    use smithay::reexports::rustix::time::{ClockId, clock_gettime};
+    use std::{hint::black_box, time::Duration};
+
+    let cpu_time = || -> Duration { clock_gettime(ClockId::ThreadCPUTime).try_into().unwrap() };
+    let mut samples = [[0.0; 8]; 2];
+    for round in 0..10 {
+        for variant in [round % 2, (round + 1) % 2] {
+            let start = cpu_time();
+            if variant == 0 {
+                for _ in 0..iterations {
+                    black_box(before());
+                }
+            } else {
+                for _ in 0..iterations {
+                    black_box(after());
+                }
+            }
+            if round >= 2 {
+                samples[variant][round - 2] =
+                    (cpu_time() - start).as_secs_f64() * 1e9 / iterations as f64;
+            }
+        }
+    }
+    samples.map(|mut ns| {
+        ns.sort_by(f64::total_cmp);
+        (ns[3] + ns[4]) / 2.0
+    })
+}

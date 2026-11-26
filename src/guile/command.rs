@@ -4,7 +4,7 @@
 
 use super::output_config::OutputChangeSpec;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum WmCommand {
     Place {
         id: u64,
@@ -151,31 +151,134 @@ pub enum KeyboardLayoutSpec {
 
 impl WmCommand {
     /// The variant's name without its payload, which can hold user text.
-    pub(crate) fn name(&self) -> String {
-        struct Name(String);
-        impl std::fmt::Write for Name {
-            fn write_str(&mut self, part: &str) -> std::fmt::Result {
-                let end = part
-                    .find(|c: char| !c.is_ascii_alphanumeric())
-                    .unwrap_or(part.len());
-                self.0.push_str(&part[..end]);
-                // Stop formatting at the first character after the name.
-                if end == part.len() {
-                    Ok(())
-                } else {
-                    Err(std::fmt::Error)
-                }
-            }
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Place { .. } => "Place",
+            Self::Focus { .. } => "Focus",
+            Self::ClearFocus => "ClearFocus",
+            Self::Close { .. } => "Close",
+            Self::FocusRect { .. } => "FocusRect",
+            Self::Message { .. } => "Message",
+            Self::ClearMessage => "ClearMessage",
+            Self::BorderColor { .. } => "BorderColor",
+            Self::ConfigureAppearance(..) => "ConfigureAppearance",
+            Self::RunAfter { .. } => "RunAfter",
+            Self::Fullscreen { .. } => "Fullscreen",
+            Self::Kill { .. } => "Kill",
+            Self::WarpPointer { .. } => "WarpPointer",
+            Self::Paste => "Paste",
+            Self::SetClipboard { .. } => "SetClipboard",
+            Self::SetPrimary { .. } => "SetPrimary",
+            Self::PlaceFloat { .. } => "PlaceFloat",
+            Self::Raise { .. } => "Raise",
+            Self::SetFloating { .. } => "SetFloating",
+            Self::SendString { .. } => "SendString",
+            Self::Click { .. } => "Click",
+            Self::SendKey { .. } => "SendKey",
+            Self::PasteKey => "PasteKey",
+            Self::Scroll { .. } => "Scroll",
+            Self::Screenshot { .. } => "Screenshot",
+            Self::Drop { .. } => "Drop",
+            Self::WarpPointerRel { .. } => "WarpPointerRel",
+            Self::SetKeyRepeat { .. } => "SetKeyRepeat",
+            Self::SetKeyboardRepeat(..) => "SetKeyboardRepeat",
+            Self::AddOverlay { .. } => "AddOverlay",
+            Self::ClearOverlays => "ClearOverlays",
+            Self::ReapplyInputConfig => "ReapplyInputConfig",
+            Self::Spawn { .. } => "Spawn",
+            Self::ConfigureOutput { .. } => "ConfigureOutput",
+            Self::SetKeyboardLayout { .. } => "SetKeyboardLayout",
         }
-        let mut name = Name(String::new());
-        let _ = std::fmt::write(&mut name, format_args!("{self:?}"));
-        name.0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_command_name() {
+        use std::{hint::black_box, time::Instant};
+
+        // Exact pre-Wave 2A formatting path, including the early stop
+        // before writing any of the variant's payload.
+        fn legacy_name(command: &WmCommand) -> String {
+            struct Name(String);
+            impl std::fmt::Write for Name {
+                fn write_str(&mut self, part: &str) -> std::fmt::Result {
+                    let end = part
+                        .find(|c: char| !c.is_ascii_alphanumeric())
+                        .unwrap_or(part.len());
+                    self.0.push_str(&part[..end]);
+                    if end == part.len() {
+                        Ok(())
+                    } else {
+                        Err(std::fmt::Error)
+                    }
+                }
+            }
+            let mut name = Name(String::new());
+            let _ = std::fmt::write(&mut name, format_args!("{command:?}"));
+            name.0
+        }
+
+        let commands = [
+            WmCommand::Place {
+                id: 1,
+                x: 2,
+                y: 3,
+                w: 40,
+                h: 50,
+            },
+            WmCommand::Focus { id: 2 },
+            WmCommand::SendString {
+                text: "private".to_owned(),
+                delay_ms: 5,
+            },
+            WmCommand::ClearFocus,
+        ];
+        for command in &commands {
+            assert_eq!(legacy_name(command), command.name());
+        }
+        let measure = |legacy: bool| {
+            let count = 50_000;
+            let start = Instant::now();
+            let mut owned = 0;
+            for _ in 0..count {
+                for command in black_box(&commands) {
+                    if legacy {
+                        let name = black_box(legacy_name(command));
+                        owned += usize::from(!name.is_empty());
+                    } else {
+                        black_box(command.name());
+                    }
+                }
+            }
+            (
+                start.elapsed().as_nanos() as f64 / (count * commands.len()) as f64,
+                owned,
+            )
+        };
+
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..8 {
+            for offset in 0..2 {
+                let index = (round + offset) % 2;
+                let (ns, owned) = measure(index == 0);
+                assert_eq!(owned, if index == 0 { 200_000 } else { 0 });
+                samples[index].push(ns);
+            }
+        }
+        for list in &mut samples {
+            list.sort_by(f64::total_cmp);
+        }
+        println!(
+            "command name: {:.2} -> {:.2} ns/op, owned names per 200000 calls 200000 -> 0",
+            (samples[0][3] + samples[0][4]) / 2.0,
+            (samples[1][3] + samples[1][4]) / 2.0,
+        );
+    }
 
     #[test]
     fn name_omits_the_payload() {

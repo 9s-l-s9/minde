@@ -70,6 +70,7 @@ pub struct ForeignToplevelManagerState {
     global: GlobalId,
     managers: Vec<ZwlrForeignToplevelManagerV1>,
     toplevels: HashMap<u64, ToplevelEntry>,
+    focused: Option<u64>,
 }
 
 impl ForeignToplevelManagerState {
@@ -86,6 +87,7 @@ pub fn init_foreign_toplevel_manager(dh: &DisplayHandle) -> ForeignToplevelManag
         global,
         managers: Vec::new(),
         toplevels: HashMap::new(),
+        focused: None,
     }
 }
 
@@ -99,22 +101,57 @@ fn encode_states(states: &[HandleState]) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn outputs_for_geometry(
+fn overlapping_outputs(
     space: &Space<Window>,
     geometry: Option<Rectangle<i32, Logical>>,
-) -> Vec<Output> {
-    let Some(geometry) = geometry else {
-        return Vec::new();
-    };
-    space
-        .outputs()
-        .filter(|output| {
+) -> impl Iterator<Item = &Output> {
+    geometry.into_iter().flat_map(move |geometry| {
+        space.outputs().filter(move |output| {
             space
                 .output_geometry(output)
                 .is_some_and(|bounds| bounds.overlaps(geometry))
         })
-        .cloned()
-        .collect()
+    })
+}
+
+pub(crate) fn outputs_for_geometry(
+    space: &Space<Window>,
+    geometry: Option<Rectangle<i32, Logical>>,
+) -> Vec<Output> {
+    overlapping_outputs(space, geometry).cloned().collect()
+}
+
+/// Compare the ordered overlap once and copy the matched prefix only if
+/// a changed output or length requires a replacement.
+fn changed_overlap<'a, T: Clone + Eq + 'a>(
+    previous: &[T],
+    mut current: impl Iterator<Item = &'a T>,
+) -> Option<Vec<T>> {
+    for (i, previous_output) in previous.iter().enumerate() {
+        match current.next() {
+            Some(output) if output == previous_output => {}
+            Some(output) => {
+                return Some(
+                    previous[..i]
+                        .iter()
+                        .cloned()
+                        .chain(std::iter::once(output.clone()))
+                        .chain(current.cloned())
+                        .collect(),
+                );
+            }
+            None => return Some(previous[..i].to_vec()),
+        }
+    }
+    let extra = current.next()?;
+    Some(
+        previous
+            .iter()
+            .cloned()
+            .chain(std::iter::once(extra.clone()))
+            .chain(current.cloned())
+            .collect(),
+    )
 }
 
 impl MindeState {
@@ -194,6 +231,9 @@ impl MindeState {
     /// A window was unmapped/destroyed: close every handle and drop the entry.
     /// Called from `unregister_window`.
     pub fn foreign_toplevel_closed(&mut self, id: u64) {
+        if self.foreign_toplevel.focused == Some(id) {
+            self.foreign_toplevel.focused = None;
+        }
         if let Some(entry) = self.foreign_toplevel.toplevels.remove(&id) {
             for h in &entry.handles {
                 h.closed();
@@ -204,16 +244,21 @@ impl MindeState {
     /// Focus moved: set the `activated` state on the newly focused window and
     /// clear it on all others. `focused` is `None` when focus is cleared.
     pub fn foreign_toplevel_focus(&mut self, focused: Option<u64>) {
-        let ids: Vec<u64> = self.foreign_toplevel.toplevels.keys().copied().collect();
-        for id in ids {
-            let want = Some(id) == focused;
-            let entry = self.foreign_toplevel.toplevels.get_mut(&id).unwrap();
-            if entry.activated != want {
-                entry.activated = want;
-                let states = encode_states(&entry.state_vec());
-                for h in &entry.handles {
-                    h.state(states.clone());
-                    h.done();
+        let manager = &mut self.foreign_toplevel;
+        let focused = focused.filter(|id| manager.toplevels.contains_key(id));
+        if manager.focused == focused {
+            return;
+        }
+        let previous = std::mem::replace(&mut manager.focused, focused);
+        for (id, activated) in [(previous, false), (focused, true)] {
+            if let Some(entry) = id.and_then(|id| manager.toplevels.get_mut(&id)) {
+                entry.activated = activated;
+                if !entry.handles.is_empty() {
+                    let states = encode_states(&entry.state_vec());
+                    for h in &entry.handles {
+                        h.state(states.clone());
+                        h.done();
+                    }
                 }
             }
         }
@@ -237,20 +282,13 @@ impl MindeState {
     /// Recomputes the output association for every tracked toplevel and emits
     /// output_enter/output_leave (plus `done`) after an output layout change.
     pub fn refresh_foreign_toplevel_outputs(&mut self) {
-        let ids: Vec<u64> = self.foreign_toplevel.toplevels.keys().copied().collect();
-        for id in ids {
-            self.refresh_foreign_toplevel_output(id);
+        for (id, entry) in &mut self.foreign_toplevel.toplevels {
+            let geometry = self
+                .windows
+                .get(id)
+                .and_then(|window| self.space.element_geometry(window));
+            entry.set_outputs(overlapping_outputs(&self.space, geometry));
         }
-    }
-
-    /// Refresh just the window whose committed geometry changed. This also
-    /// runs during pointer dispatch, so it must not call Scheme or grab input.
-    pub(crate) fn refresh_foreign_toplevel_output(&mut self, id: u64) {
-        let geometry = self
-            .windows
-            .get(&id)
-            .and_then(|w| self.space.element_geometry(w));
-        self.refresh_foreign_toplevel_geometry(id, geometry);
     }
 
     pub(crate) fn refresh_foreign_toplevel_geometry(
@@ -258,41 +296,30 @@ impl MindeState {
         id: u64,
         geometry: Option<Rectangle<i32, Logical>>,
     ) {
-        let new_outputs = outputs_for_geometry(&self.space, geometry);
-        let Some(entry) = self.foreign_toplevel.toplevels.get_mut(&id) else {
-            return;
-        };
-        if entry.outputs == new_outputs {
-            return;
+        if let Some(entry) = self.foreign_toplevel.toplevels.get_mut(&id) {
+            entry.set_outputs(overlapping_outputs(&self.space, geometry));
         }
-        let entered: Vec<_> = new_outputs
-            .iter()
-            .filter(|o| !entry.outputs.contains(o))
-            .cloned()
-            .collect();
-        let left: Vec<_> = entry
-            .outputs
-            .iter()
-            .filter(|o| !new_outputs.contains(o))
-            .cloned()
-            .collect();
-        entry.outputs = new_outputs;
-        if entered.is_empty() && left.is_empty() {
-            return;
+    }
+
+    /// Separate comparison from publication so the caller can share one
+    /// output traversal and still deliver fractional scale before membership.
+    pub(super) fn changed_foreign_toplevel_overlap<'a>(
+        &self,
+        id: Option<u64>,
+        outputs: impl Iterator<Item = &'a Output>,
+    ) -> Option<Vec<Output>> {
+        if let Some(entry) = id.and_then(|id| self.foreign_toplevel.toplevels.get(&id)) {
+            changed_overlap(&entry.outputs, outputs)
+        } else {
+            // Unmanaged windows still need the caller's redraw and scale data.
+            outputs.for_each(|_| {});
+            None
         }
-        for h in &entry.handles {
-            let Some(client) = h.client() else { continue };
-            for output in &entered {
-                for wl_output in output.client_outputs(&client) {
-                    h.output_enter(&wl_output);
-                }
-            }
-            for output in &left {
-                for wl_output in output.client_outputs(&client) {
-                    h.output_leave(&wl_output);
-                }
-            }
-            h.done();
+    }
+
+    pub(super) fn apply_foreign_toplevel_overlap(&mut self, id: u64, outputs: Vec<Output>) {
+        if let Some(entry) = self.foreign_toplevel.toplevels.get_mut(&id) {
+            entry.apply_outputs(outputs);
         }
     }
 
@@ -307,6 +334,47 @@ impl MindeState {
 }
 
 impl ToplevelEntry {
+    fn set_outputs<'a>(&mut self, current: impl Iterator<Item = &'a Output>) {
+        if let Some(new_outputs) = changed_overlap(&self.outputs, current) {
+            self.apply_outputs(new_outputs);
+        }
+    }
+
+    fn apply_outputs(&mut self, outputs: Vec<Output>) {
+        let previous = std::mem::replace(&mut self.outputs, outputs);
+        if self.handles.is_empty() {
+            return;
+        }
+        let entered: Vec<_> = self
+            .outputs
+            .iter()
+            .filter(|o| !previous.contains(o))
+            .collect();
+        let left: Vec<_> = previous
+            .iter()
+            .filter(|o| !self.outputs.contains(o))
+            .collect();
+        if entered.is_empty() && left.is_empty() {
+            return;
+        }
+        for handle in &self.handles {
+            let Some(client) = handle.client() else {
+                continue;
+            };
+            for output in &entered {
+                for wl_output in output.client_outputs(&client) {
+                    handle.output_enter(&wl_output);
+                }
+            }
+            for output in &left {
+                for wl_output in output.client_outputs(&client) {
+                    handle.output_leave(&wl_output);
+                }
+            }
+            handle.done();
+        }
+    }
+
     /// The state array for this toplevel (activated/fullscreen; maximized and
     /// minimized are never reported -- minde tiles rather than maximizing,
     /// and it has no minimized state of its own).
@@ -500,6 +568,64 @@ mod tests {
 
     fn rectangle(x: i32, width: i32) -> Option<Rectangle<i32, Logical>> {
         Some(Rectangle::new((x, 100).into(), (width, 200).into()))
+    }
+
+    #[test]
+    fn overlap_detects_order_and_length_changes() {
+        let previous = [1, 3, 5];
+        assert_eq!(changed_overlap(&previous, previous.iter()), None);
+        for current in [
+            vec![],
+            vec![1, 3],
+            vec![1, 3, 5, 7],
+            vec![1, 3, 7],
+            vec![3, 5, 1],
+        ] {
+            assert_eq!(changed_overlap(&previous, current.iter()), Some(current));
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_foreign_output_overlap() {
+        use std::hint::black_box;
+
+        let (space, _) = outputs();
+        for (heads, geometry) in [(1, rectangle(100, 300)), (2, rectangle(1200, 200))] {
+            let previous = outputs_for_geometry(&space, geometry);
+            assert_eq!(previous.len(), heads);
+            assert_eq!(
+                changed_overlap(&previous, overlapping_outputs(&space, geometry)),
+                None
+            );
+            let [before, after] = crate::space_bench::paired_cpu_ns(
+                150_000,
+                || {
+                    let space = black_box(&space);
+                    let geometry = black_box(geometry).unwrap();
+                    let current = space
+                        .outputs()
+                        .filter(|output| {
+                            space
+                                .output_geometry(output)
+                                .is_some_and(|bounds| bounds.overlaps(geometry))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    black_box(&previous) == &current
+                },
+                || {
+                    changed_overlap(
+                        black_box(&previous),
+                        overlapping_outputs(black_box(&space), black_box(geometry)),
+                    )
+                    .is_none()
+                },
+            );
+            println!(
+                "foreign-toplevel, {heads} stable overlaps: {before:.2} -> {after:.2} CPU ns/refresh, {heads} -> 0 owned output clones"
+            );
+        }
     }
 
     #[test]

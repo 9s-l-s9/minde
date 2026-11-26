@@ -18,8 +18,7 @@
 //! compositor.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -31,7 +30,7 @@ use smithay::reexports::calloop::{
     timer::{TimeoutAction, Timer},
 };
 
-use crate::MindeState;
+use crate::{MindeState, guile::Utf8Text, socket_line::try_write_line};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
@@ -67,33 +66,28 @@ impl ClientState {
 
 type SharedClient = Rc<RefCell<ClientState>>;
 
-/// Writes as much of the pending reply as the socket will take without
-/// blocking. `Ok(true)` means fully drained, `Ok(false)` back-pressured;
-/// `Err` means the client should be dropped.
-fn try_flush(stream: &mut UnixStream, pending: &mut VecDeque<u8>) -> std::io::Result<bool> {
-    while !pending.is_empty() {
-        let (head, _) = pending.as_slices();
-        match stream.write(head) {
-            Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(written) => {
-                pending.drain(..written);
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
+enum Reply {
+    Scheme(Utf8Text),
+    Error(&'static str),
 }
 
-fn evaluate(request: &[u8]) -> String {
+impl Reply {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Scheme(text) => text.as_str().as_bytes(),
+            Self::Error(error) => error.as_bytes(),
+        }
+    }
+}
+
+fn evaluate(request: &[u8]) -> Reply {
     if request.len() > MAX_REQUEST_BYTES {
-        return "(error request-too-large ())".to_owned();
+        return Reply::Error("(error request-too-large ())");
     }
     match std::str::from_utf8(request) {
         Ok(source) => crate::guile::eval_ipc(source)
-            .unwrap_or_else(|| "(error evaluation-failed ())".to_owned()),
-        Err(_) => "(error invalid-utf8 ())".to_owned(),
+            .map_or(Reply::Error("(error evaluation-failed ())"), Reply::Scheme),
+        Err(_) => Reply::Error("(error invalid-utf8 ())"),
     }
 }
 
@@ -103,7 +97,8 @@ fn evaluate(request: &[u8]) -> String {
 fn spawn_writer(
     handle: &LoopHandle<'static, MindeState>,
     stream: &UnixStream,
-    mut pending: VecDeque<u8>,
+    reply: Reply,
+    mut written: usize,
     shared: SharedClient,
 ) {
     let clone = match stream.try_clone() {
@@ -122,7 +117,7 @@ fn spawn_writer(
         move |_, stream, _state| {
             // Safety: the stream remains registered in this source and is
             // neither moved nor dropped through this reference.
-            match try_flush(unsafe { stream.get_mut() }, &mut pending) {
+            match try_write_line(unsafe { stream.get_mut() }, reply.as_bytes(), &mut written) {
                 Ok(false) => Ok(PostAction::Continue),
                 Ok(true) => {
                     writer_shared.borrow_mut().finish(&writer_handle);
@@ -188,12 +183,18 @@ fn register_client(handle: &LoopHandle<'static, MindeState>, stream: UnixStream)
             if !complete {
                 return Ok(PostAction::Continue);
             }
-            let mut pending: VecDeque<u8> = evaluate(&request).into_bytes().into();
-            pending.push_back(b'\n');
-            match try_flush(stream, &mut pending) {
+            let reply = evaluate(&request);
+            let mut written = 0;
+            match try_write_line(stream, reply.as_bytes(), &mut written) {
                 Ok(true) => reader_shared.borrow_mut().finish(&reader_handle),
                 Ok(false) => {
-                    spawn_writer(&reader_handle, stream, pending, reader_shared.clone());
+                    spawn_writer(
+                        &reader_handle,
+                        stream,
+                        reply,
+                        written,
+                        reader_shared.clone(),
+                    );
                 }
                 Err(error) => {
                     tracing::warn!(component = "ipc", action = "write", %error,
@@ -305,12 +306,13 @@ mod tests {
 
     #[test]
     fn flush_drains_a_ready_socket() {
-        let (mut a, b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = UnixStream::pair().unwrap();
         a.set_nonblocking(true).unwrap();
-        let mut pending = VecDeque::from(b"(ok 42)\n".to_vec());
-        assert!(try_flush(&mut a, &mut pending).unwrap());
-        assert!(pending.is_empty());
-        drop(b);
+        let mut written = 0;
+        assert!(try_write_line(&mut a, b"(ok 42)", &mut written).unwrap());
+        let mut reply = [0; 8];
+        b.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"(ok 42)\n");
     }
 
     #[test]
@@ -318,17 +320,6 @@ mod tests {
         let (mut a, b) = UnixStream::pair().unwrap();
         a.set_nonblocking(true).unwrap();
         drop(b);
-        let mut pending = VecDeque::from(vec![b'x'; 1024]);
-        // A closed peer eventually yields a broken-pipe error the caller
-        // treats as a drop signal (never a panic or a block).
-        let mut errored = false;
-        for _ in 0..1024 {
-            if try_flush(&mut a, &mut pending).is_err() {
-                errored = true;
-                break;
-            }
-            pending.extend(vec![b'x'; 1024]);
-        }
-        assert!(errored);
+        assert!(try_write_line(&mut a, b"reply", &mut 0).is_err());
     }
 }

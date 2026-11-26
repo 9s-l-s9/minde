@@ -9,17 +9,61 @@
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     desktop::{LayerSurface, PopupManager, layer_map_for_output},
-    output::Output,
+    output::{Output, WeakOutput},
     reexports::wayland_server::protocol::{wl_output, wl_surface::WlSurface},
-    wayland::seat::WaylandFocus,
     wayland::shell::wlr_layer::{
         KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, WlrLayerShellHandler,
         WlrLayerShellState,
     },
     wayland::shell::xdg::PopupSurface,
+    wayland::{compositor::with_states, seat::WaylandFocus},
 };
 
+use std::sync::Mutex;
+
 use crate::MindeState;
+
+#[derive(Default)]
+struct LayerOutput(Mutex<Option<WeakOutput>>);
+
+pub(super) fn layer_output(surface: &WlSurface) -> Option<Output> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<LayerOutput>()?
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .upgrade()
+    })
+}
+
+fn forget_layer_output(surface: &WlSurface) -> Option<Output> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<LayerOutput>()?
+            .0
+            .lock()
+            .unwrap()
+            .take()?
+            .upgrade()
+    })
+}
+
+fn remember_layer_output(surface: &WlSurface, output: &Output) {
+    with_states(surface, |states| {
+        states.data_map.insert_if_missing(LayerOutput::default);
+        *states
+            .data_map
+            .get::<LayerOutput>()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap() = Some(output.downgrade());
+    });
+}
 
 impl WlrLayerShellHandler for MindeState {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
@@ -43,11 +87,16 @@ impl WlrLayerShellHandler for MindeState {
             return;
         };
         let mapped_layer = LayerSurface::new(surface, namespace.clone());
-        if let Err(err) = layer_map_for_output(&output).map_layer(&mapped_layer) {
-            tracing::warn!(?err, "failed to map layer surface");
-            mapped_layer.layer_surface().send_close();
-            return;
-        }
+        let zone = {
+            let mut map = layer_map_for_output(&output);
+            if let Err(err) = map.map_layer(&mapped_layer) {
+                tracing::warn!(?err, "failed to map layer surface");
+                mapped_layer.layer_surface().send_close();
+                return;
+            }
+            map.non_exclusive_zone()
+        };
+        remember_layer_output(mapped_layer.wl_surface(), &output);
         self.update_surface_fractional_scale(mapped_layer.wl_surface());
         tracing::info!(
             component = "layer-shell",
@@ -55,7 +104,7 @@ impl WlrLayerShellHandler for MindeState {
             ?layer,
             "layer surface mapped"
         );
-        self.update_usable_area();
+        self.update_output_usable_area(&output, zone);
         self.schedule_redraw();
     }
 
@@ -68,22 +117,23 @@ impl WlrLayerShellHandler for MindeState {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
-        let layer = self.space.outputs().find_map(|o| {
-            let mut map = layer_map_for_output(o);
-            let layer = map
-                .layers()
-                .find(|&layer| layer.layer_surface() == &surface)
-                .cloned();
-            if let Some(layer) = &layer {
-                map.unmap_layer(layer);
+        if let Some(output) = forget_layer_output(surface.wl_surface()) {
+            let (layer, zone) = {
+                let mut map = layer_map_for_output(&output);
+                let layer = map
+                    .layers()
+                    .find(|&layer| layer.layer_surface() == &surface)
+                    .cloned();
+                if let Some(layer) = &layer {
+                    map.unmap_layer(layer);
+                }
+                (layer, map.non_exclusive_zone())
+            };
+            self.update_output_usable_area(&output, zone);
+            self.schedule_redraw();
+            if let Some(layer) = layer {
+                self.release_layer_focus(&layer);
             }
-            layer
-        });
-        self.update_usable_area();
-        self.schedule_redraw();
-
-        if let Some(layer) = layer {
-            self.release_layer_focus(&layer);
         } else if self.keyboard_focus().as_ref() == Some(surface.wl_surface()) {
             // The output may already have left Space before this destructor.
             self.restore_keyboard_focus();
@@ -138,6 +188,7 @@ impl MindeState {
             let mut map = layer_map_for_output(output);
             let layers: Vec<_> = map.layers().cloned().collect();
             for layer in &layers {
+                forget_layer_output(layer.wl_surface());
                 map.unmap_layer(layer);
             }
             layers

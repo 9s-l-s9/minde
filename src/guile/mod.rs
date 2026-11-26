@@ -28,8 +28,8 @@ use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::calloop::channel::Sender;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Set once, before `scm_init_guile`, so `wm-quit` can reach the event loop.
 static LOOP_SIGNAL: OnceLock<LoopSignal> = OnceLock::new();
@@ -64,7 +64,12 @@ fn child_reaper() -> &'static std::sync::mpsc::Sender<std::process::Child> {
 
                 let mut children = Vec::new();
                 loop {
-                    match receiver.recv_timeout(Duration::from_millis(250)) {
+                    let next_child = if children.is_empty() {
+                        receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    } else {
+                        receiver.recv_timeout(Duration::from_millis(250))
+                    };
+                    match next_child {
                         Ok(child) => children.push(child),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -132,32 +137,45 @@ pub struct HeadInfo {
 }
 
 /// Current head list, readable from any thread for `(wm-outputs)`.
-static HEADS: std::sync::Mutex<Vec<HeadInfo>> = std::sync::Mutex::new(Vec::new());
+static HEADS: LazyLock<Mutex<Arc<[HeadInfo]>>> = LazyLock::new(|| Mutex::new(Arc::from([])));
 
 /// Every known output head (enabled or not) with its identity, modes and
 /// current configuration, for `(wm-output-heads)`. Replaced wholesale by
 /// `MindeState::output_management_refresh` (see `set_output_heads`).
-static OUTPUT_HEADS: std::sync::Mutex<Vec<OutputHeadInfo>> = std::sync::Mutex::new(Vec::new());
+static OUTPUT_HEADS: LazyLock<Mutex<Arc<[OutputHeadInfo]>>> =
+    LazyLock::new(|| Mutex::new(Arc::from([])));
 
 /// Publishes the `(wm-output-heads)` snapshot. Called by the compositor
 /// after every output-management refresh (hotplug, resize, apply).
 pub fn set_output_heads(heads: Vec<OutputHeadInfo>) {
+    let heads = Arc::from(heads);
     *OUTPUT_HEADS.lock().unwrap() = heads;
 }
 
 /// The seat keyboard's XKB layout groups (human readable names) and the
 /// index of the active one, for `(wm-keyboard-layouts)`. Replaced by
 /// `MindeState::refresh_keyboard_layouts` (see `set_keyboard_layouts`).
-static KEYBOARD_LAYOUTS: std::sync::Mutex<(Vec<String>, usize)> =
-    std::sync::Mutex::new((Vec::new(), 0));
+static KEYBOARD_LAYOUTS: LazyLock<Mutex<KeyboardLayoutSnapshot>> = LazyLock::new(|| {
+    Mutex::new(KeyboardLayoutSnapshot {
+        names: Arc::from([]),
+        active: 0,
+    })
+});
+
+#[derive(Clone)]
+struct KeyboardLayoutSnapshot {
+    names: Arc<[String]>,
+    active: usize,
+}
 
 /// Publishes the `(wm-keyboard-layouts)` snapshot. Returns whether the
 /// active layout differs from the previously published one, so the caller
 /// can fire `handle-keyboard-layout-changed!` only on real changes.
-pub fn set_keyboard_layouts(names: Vec<String>, active: usize) -> bool {
+pub fn set_keyboard_layouts(names: Arc<[String]>, active: usize) -> bool {
     let mut snapshot = KEYBOARD_LAYOUTS.lock().unwrap();
-    let changed = !snapshot.0.is_empty() && (snapshot.1 != active || snapshot.0 != names);
-    *snapshot = (names, active);
+    let changed =
+        !snapshot.names.is_empty() && (snapshot.active != active || snapshot.names != names);
+    *snapshot = KeyboardLayoutSnapshot { names, active };
     changed
 }
 
@@ -201,7 +219,8 @@ pub struct InputDeviceInfo {
 
 /// Currently-present libinput devices, maintained by the udev backend on
 /// device add/remove. Empty under winit (no libinput context).
-static INPUT_DEVICES: std::sync::Mutex<Vec<InputDeviceInfo>> = std::sync::Mutex::new(Vec::new());
+static INPUT_DEVICES: LazyLock<Mutex<Arc<Vec<InputDeviceInfo>>>> =
+    LazyLock::new(|| Mutex::new(Arc::default()));
 
 /// Snapshot of the stored input rules, for the udev backend to apply.
 pub fn input_rules() -> Vec<InputRule> {
@@ -211,10 +230,7 @@ pub fn input_rules() -> Vec<InputRule> {
 /// Records a present input device for `(wm-input-devices)`. Called by the
 /// udev backend on `InputEvent::DeviceAdded`.
 pub fn register_input_device(name: String, capabilities: Vec<String>) {
-    INPUT_DEVICES
-        .lock()
-        .unwrap()
-        .push(InputDeviceInfo { name, capabilities });
+    Arc::make_mut(&mut INPUT_DEVICES.lock().unwrap()).push(InputDeviceInfo { name, capabilities });
 }
 
 /// Drops the first device registered under `name` (udev
@@ -222,7 +238,7 @@ pub fn register_input_device(name: String, capabilities: Vec<String>) {
 pub fn unregister_input_device(name: &str) {
     let mut devices = INPUT_DEVICES.lock().unwrap();
     if let Some(pos) = devices.iter().position(|d| d.name == name) {
-        devices.remove(pos);
+        Arc::make_mut(&mut devices).remove(pos);
     }
 }
 
@@ -344,7 +360,9 @@ fn send_command(cmd: WmCommand) -> bool {
             let started = std::time::Instant::now();
             let name = cmd.name();
             let applied = state.apply_wm_command(cmd);
-            crate::timing::record_with(crate::timing::Probe::ApplyCommand, started, || name);
+            crate::timing::record_with(crate::timing::Probe::ApplyCommand, started, || {
+                name.to_owned()
+            });
             return applied;
         }
     }
@@ -423,27 +441,20 @@ pub fn eval_string(code: &str) -> Option<Scm> {
     protected_call(move || unsafe { ffi::scm_c_eval_string(ptr) })
 }
 
-/// A Scheme top-level name Rust calls into, with its symbol interned once.
-///
-/// Every call resolves the *current* binding through
-/// `scm_module_variable`, so a live `define` from the REPL or a config
-/// reload takes effect immediately, while the per-call cost drops to one
-/// obarray lookup: no `CString`, no symbol interning and no
-/// `scm_internal_catch` frame just to find out whether the name is bound.
-struct Hook {
+struct PinnedSymbol {
     name: &'static str,
     symbol: OnceLock<Scm>,
 }
 
-impl Hook {
+impl PinnedSymbol {
     const fn new(name: &'static str) -> Self {
-        Hook {
+        Self {
             name,
             symbol: OnceLock::new(),
         }
     }
 
-    fn symbol(&self) -> Scm {
+    fn get(&self) -> Scm {
         *self.symbol.get_or_init(|| {
             let symbol = from_symbol(self.name);
             // Guile's symbol table is weak; pin the symbol so this cache
@@ -452,11 +463,26 @@ impl Hook {
             symbol
         })
     }
+}
+
+/// A Scheme top-level name Rust calls into, with its symbol interned once.
+///
+/// Every call resolves the *current* binding through
+/// `scm_module_variable`, so a live `define` from the REPL or a config
+/// reload takes effect immediately, while the per-call cost drops to one
+/// obarray lookup: no `CString`, no symbol interning and no
+/// `scm_internal_catch` frame just to find out whether the name is bound.
+struct Hook(PinnedSymbol);
+
+impl Hook {
+    const fn new(name: &'static str) -> Self {
+        Self(PinnedSymbol::new(name))
+    }
 
     /// The current value bound to the name, or `None` when it is unbound.
     fn value(&self) -> Option<Scm> {
         unsafe {
-            let var = ffi::scm_module_variable(ffi::scm_current_module(), self.symbol());
+            let var = ffi::scm_module_variable(ffi::scm_current_module(), self.0.get());
             if var == ffi::SCM_BOOL_F || !to_bool(ffi::scm_variable_bound_p(var)) {
                 return None;
             }
@@ -467,10 +493,17 @@ impl Hook {
     /// Calls the bound procedure with `args` under `protected_call`. An
     /// unbound name is a no-op returning `None`, the "missing definition =
     /// no-op" contract shared by every Rust->Scheme hook.
-    fn call(&self, args: &[Scm]) -> Option<Scm> {
-        let proc = self.value()?;
-        protected_call(|| unsafe { ffi::scm_call_n(proc, args.as_ptr(), args.len()) })
+    fn call(&self) -> Option<Scm> {
+        call_procedure(self.value()?, &[])
     }
+
+    fn call_with<const N: usize>(&self, args: impl FnOnce() -> [Scm; N]) -> Option<Scm> {
+        call_procedure(self.value()?, &args())
+    }
+}
+
+fn call_procedure(proc: Scm, args: &[Scm]) -> Option<Scm> {
+    protected_call(|| unsafe { ffi::scm_call_n(proc, args.as_ptr(), args.len()) })
 }
 
 static IPC_EVAL: Hook = Hook::new("minde-ipc-eval");
@@ -503,15 +536,15 @@ static SESSION_UNLOCK: Hook = Hook::new("wm-on-session-unlock");
 /// Evaluate one IPC request through the Scheme-side envelope. This is called
 /// only by the calloop IPC source, so Guile and all policy mutation stay on
 /// the compositor thread.
-pub fn eval_ipc(code: &str) -> Option<String> {
-    let result = IPC_EVAL.call(&[from_str(code)])?;
-    to_string_lossy(result)
+pub fn eval_ipc(code: &str) -> Option<Utf8Text> {
+    let result = IPC_EVAL.call_with(|| [from_str(code)])?;
+    Utf8Text::from_scm(result)
 }
 
 /// Asks the public status module to publish after Rust-only state changes
 /// such as Xwayland becoming ready.
 pub fn publish_status() {
-    PUBLISH_STATUS.call(&[]);
+    PUBLISH_STATUS.call();
 }
 
 /// Check exactness and range before converting: Guile must not longjmp past
@@ -583,23 +616,57 @@ fn from_symbol(s: &str) -> Scm {
     unsafe { ffi::scm_from_utf8_symbol(c.as_ptr()) }
 }
 
+/// Owns Guile's malloc-allocated UTF-8 encoding independently of the SCM.
+pub struct Utf8Text {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    lossy: Option<String>,
+}
+
+impl Utf8Text {
+    fn from_scm(value: Scm) -> Option<Self> {
+        if unsafe { ffi::scm_string_p(value) } == ffi::SCM_BOOL_F {
+            return None;
+        }
+        let mut len = 0;
+        let ptr =
+            std::ptr::NonNull::new(unsafe { ffi::scm_to_utf8_stringn(value, &mut len) }.cast())?;
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) };
+        let lossy = match String::from_utf8_lossy(bytes) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(text) => Some(text),
+        };
+        Some(Self { ptr, len, lossy })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.lossy.as_deref().unwrap_or_else(|| {
+            // from_scm already checked the bytes; the allocation is immutable.
+            unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                    self.ptr.as_ptr(),
+                    self.len,
+                ))
+            }
+        })
+    }
+}
+
+impl Drop for Utf8Text {
+    fn drop(&mut self) {
+        unsafe { ffi::free(self.ptr.as_ptr().cast()) };
+    }
+}
+
 /// Converts a Scheme string SCM to a Rust `String`, preserving embedded NULs.
 /// Returns `None` for non-strings without raising through a Rust frame.
-pub fn to_string_lossy(v: Scm) -> Option<String> {
-    unsafe {
-        if ffi::scm_string_p(v) == ffi::SCM_BOOL_F {
-            return None;
-        }
-        let mut len: usize = 0;
-        let ptr = ffi::scm_to_utf8_stringn(v, &mut len as *mut usize);
-        if ptr.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
-        let s = String::from_utf8_lossy(bytes).into_owned();
-        ffi::free(ptr as *mut c_void);
-        Some(s)
-    }
+pub fn to_string_lossy(value: Scm) -> Option<String> {
+    let mut text = Utf8Text::from_scm(value)?;
+    Some(
+        text.lossy
+            .take()
+            .unwrap_or_else(|| text.as_str().to_owned()),
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -797,10 +864,10 @@ unsafe extern "C" fn wm_timing_slow() -> Scm {
 /// failed (unknown window), so an empty list means every entry applied.
 /// A malformed list returns `#f` without applying anything.
 unsafe extern "C" fn wm_place_windows(placements: Scm) -> Scm {
-    let mut commands = Vec::new();
+    let mut rows = Vec::new();
     let mut list = placements;
     while !to_bool(unsafe { ffi::scm_null_p(list) }) {
-        if commands.len() >= 4096 || !to_bool(unsafe { ffi::scm_pair_p(list) }) {
+        if rows.len() >= 4096 || !to_bool(unsafe { ffi::scm_pair_p(list) }) {
             return from_bool(false);
         }
         let entry = unsafe { ffi::scm_car(list) };
@@ -825,22 +892,21 @@ unsafe extern "C" fn wm_place_windows(placements: Scm) -> Scm {
             }
             tiled
         };
-        let (id, [x, y, w, h]) = checked_arg!(placement_args(fields));
-        commands.push((
-            id,
-            if tiled {
-                WmCommand::Place { id, x, y, w, h }
-            } else {
-                WmCommand::PlaceFloat { id, x, y, w, h }
-            },
-        ));
+        let (id, geometry) = checked_arg!(placement_args(fields));
+        rows.push((id, geometry, tiled));
         list = unsafe { ffi::scm_cdr(list) };
     }
-    let failed: Vec<u64> = commands
-        .into_iter()
-        .filter(|(_, command)| !send_command(command.clone()))
-        .map(|(id, _)| id)
-        .collect();
+    let mut failed = Vec::new();
+    for (id, [x, y, w, h], tiled) in rows {
+        let command = if tiled {
+            WmCommand::Place { id, x, y, w, h }
+        } else {
+            WmCommand::PlaceFloat { id, x, y, w, h }
+        };
+        if !send_command(command) {
+            failed.push(id);
+        }
+    }
     scm_list_map(&failed, |&id| from_i64(id as i64))
 }
 
@@ -886,8 +952,8 @@ unsafe extern "C" fn wm_session_lock_confirmed() -> Scm {
 /// (event-stream.scm) does the serialization, sanitization and lock-privacy
 /// filtering; this just hands the finished line to the fan-out delivery path.
 unsafe extern "C" fn wm_publish_event(line: Scm) -> Scm {
-    if let Some(line) = to_string_lossy(line) {
-        crate::events::publish_line(&line);
+    if let Some(line) = Utf8Text::from_scm(line) {
+        crate::events::publish_line(line.as_str());
     }
     from_bool(true)
 }
@@ -920,12 +986,12 @@ unsafe extern "C" fn wm_events_since(cursor: Scm) -> Scm {
     let cursor = checked_arg!(to_i64(cursor));
     let page = crate::events::since(if cursor < 0 { u64::MAX } else { cursor as u64 });
     let events = scm_list_map(&page.events, |event| {
-        scm_list(&[from_i64(event.sequence as i64), from_str(&event.line)])
+        scm_list(&[from_i64(event.sequence as i64), from_str(event.line())])
     });
     scm_list(&[
-        scm_field("sequence", from_i64(page.sequence as i64)),
-        scm_field("gap", from_bool(page.gap)),
-        scm_field("events", events),
+        scm_field(&FIELD_SEQUENCE, from_i64(page.sequence as i64)),
+        scm_field(&FIELD_GAP, from_bool(page.gap)),
+        scm_field(&FIELD_EVENTS, events),
     ])
 }
 
@@ -1074,14 +1140,16 @@ unsafe extern "C" fn wm_configure_appearance(settings: Scm) -> Scm {
 /// (active . #t))` alists, one per XKB layout group of the seat keyboard
 /// in keymap order. `()` before the keyboard exists.
 unsafe extern "C" fn wm_keyboard_layouts() -> Scm {
-    let (names, active) = KEYBOARD_LAYOUTS.lock().unwrap().clone();
-    let names: Vec<(usize, String)> = names.into_iter().enumerate().collect();
-    scm_list_map(&names, |(i, name)| {
-        scm_list(&[
-            scm_field("name", from_str(name)),
-            scm_field("active", from_bool(*i == active)),
-        ])
-    })
+    let snapshot = KEYBOARD_LAYOUTS.lock().unwrap().clone();
+    let mut result = ffi::SCM_EOL;
+    for (index, name) in snapshot.names.iter().enumerate().rev() {
+        let entry = scm_list(&[
+            scm_field(&FIELD_NAME, from_str(name)),
+            scm_field(&FIELD_ACTIVE, from_bool(index == snapshot.active)),
+        ]);
+        result = unsafe { ffi::scm_cons(entry, result) };
+    }
+    result
 }
 
 /// `(wm-set-keyboard-layout! spec)` -- SPEC is a zero-based layout index
@@ -1387,9 +1455,28 @@ unsafe extern "C" fn wm_outputs() -> Scm {
     })
 }
 
+// Reuse the pinned symbols across the fresh alists returned to each reader.
+static FIELD_SEQUENCE: PinnedSymbol = PinnedSymbol::new("sequence");
+static FIELD_GAP: PinnedSymbol = PinnedSymbol::new("gap");
+static FIELD_EVENTS: PinnedSymbol = PinnedSymbol::new("events");
+static FIELD_NAME: PinnedSymbol = PinnedSymbol::new("name");
+static FIELD_ACTIVE: PinnedSymbol = PinnedSymbol::new("active");
+static FIELD_ENABLED: PinnedSymbol = PinnedSymbol::new("enabled");
+static FIELD_MAKE: PinnedSymbol = PinnedSymbol::new("make");
+static FIELD_MODEL: PinnedSymbol = PinnedSymbol::new("model");
+static FIELD_SERIAL: PinnedSymbol = PinnedSymbol::new("serial");
+static FIELD_DESCRIPTION: PinnedSymbol = PinnedSymbol::new("description");
+static FIELD_MODE: PinnedSymbol = PinnedSymbol::new("mode");
+static FIELD_PREFERRED_MODE: PinnedSymbol = PinnedSymbol::new("preferred-mode");
+static FIELD_POSITION: PinnedSymbol = PinnedSymbol::new("position");
+static FIELD_SCALE: PinnedSymbol = PinnedSymbol::new("scale");
+static FIELD_TRANSFORM: PinnedSymbol = PinnedSymbol::new("transform");
+static FIELD_ADAPTIVE_SYNC: PinnedSymbol = PinnedSymbol::new("adaptive-sync");
+static FIELD_MODES: PinnedSymbol = PinnedSymbol::new("modes");
+
 /// `(symbol . value)` pair, for building alists.
-fn scm_field(key: &str, value: Scm) -> Scm {
-    unsafe { ffi::scm_cons(from_symbol(key), value) }
+fn scm_field(key: &PinnedSymbol, value: Scm) -> Scm {
+    unsafe { ffi::scm_cons(key.get(), value) }
 }
 
 fn from_f64(v: f64) -> Scm {
@@ -1419,28 +1506,28 @@ unsafe extern "C" fn wm_output_heads() -> Scm {
     scm_list_map(&heads, |h| {
         let modes = scm_list_map(&h.modes, |m| scm_mode(*m));
         scm_list(&[
-            scm_field("name", from_str(&h.name)),
-            scm_field("enabled", from_bool(h.enabled)),
-            scm_field("make", from_str(&h.make)),
-            scm_field("model", from_str(&h.model)),
-            scm_field("serial", from_str(&h.serial)),
-            scm_field("description", from_str(&h.description)),
-            scm_field("mode", opt_mode(h.current_mode)),
-            scm_field("preferred-mode", opt_mode(h.preferred_mode)),
+            scm_field(&FIELD_NAME, from_str(&h.name)),
+            scm_field(&FIELD_ENABLED, from_bool(h.enabled)),
+            scm_field(&FIELD_MAKE, from_str(&h.make)),
+            scm_field(&FIELD_MODEL, from_str(&h.model)),
+            scm_field(&FIELD_SERIAL, from_str(&h.serial)),
+            scm_field(&FIELD_DESCRIPTION, from_str(&h.description)),
+            scm_field(&FIELD_MODE, opt_mode(h.current_mode)),
+            scm_field(&FIELD_PREFERRED_MODE, opt_mode(h.preferred_mode)),
             scm_field(
-                "position",
+                &FIELD_POSITION,
                 scm_list(&[from_i64(h.position.0 as i64), from_i64(h.position.1 as i64)]),
             ),
-            scm_field("scale", from_f64(h.scale)),
-            scm_field("transform", from_symbol(transform_name(h.transform))),
+            scm_field(&FIELD_SCALE, from_f64(h.scale)),
+            scm_field(&FIELD_TRANSFORM, from_symbol(transform_name(h.transform))),
             scm_field(
-                "adaptive-sync",
+                &FIELD_ADAPTIVE_SYNC,
                 match h.adaptive_sync {
                     Some(on) => from_bool(on),
                     None => from_symbol("unsupported"),
                 },
             ),
-            scm_field("modes", modes),
+            scm_field(&FIELD_MODES, modes),
         ])
     })
 }
@@ -1880,20 +1967,40 @@ pub fn check_config(path: &std::path::Path) -> bool {
     eval_string(&code).is_some_and(to_bool)
 }
 
-/// Calls `(wm-handle-key mods keysym keysym-name)` if that variable is
-/// currently bound, resolving it on every call so it can be redefined
-/// live from the REPL. Returns `true` if the key was consumed.
+/// First dispatch of a key press. Only translate the keysym when Scheme has
+/// a live handler, and move the consumed key's arguments into auto-repeat.
+pub fn handle_key_press(
+    mods: u32,
+    keysym: smithay::input::keyboard::xkb::Keysym,
+) -> Option<(String, String)> {
+    use smithay::input::keyboard::xkb;
+
+    let proc = HANDLE_KEY.value()?;
+    let name = xkb::keysym_get_name(keysym);
+    let mut utf8 = xkb::keysym_to_utf8(keysym);
+    utf8.retain(|c| !c.is_control());
+    call_key(proc, mods, keysym.raw(), &name, &utf8).then_some((name, utf8))
+}
+
+/// Repeats a key against the current Scheme binding, with the initial
+/// press's keysym and text under the keymap that was active at the time.
 pub fn handle_key(mods: u32, keysym: u32, keysym_name: &str, utf8: &str) -> bool {
-    if HANDLE_KEY.value().is_none() {
-        return false;
-    }
+    HANDLE_KEY
+        .value()
+        .is_some_and(|proc| call_key(proc, mods, keysym, keysym_name, utf8))
+}
+
+fn call_key(proc: Scm, mods: u32, keysym: u32, keysym_name: &str, utf8: &str) -> bool {
     let started = std::time::Instant::now();
-    let result = HANDLE_KEY.call(&[
-        from_i64(mods as i64),
-        from_i64(keysym as i64),
-        from_str(keysym_name),
-        from_str(utf8),
-    ]);
+    let result = call_procedure(
+        proc,
+        &[
+            from_i64(mods as i64),
+            from_i64(keysym as i64),
+            from_str(keysym_name),
+            from_str(utf8),
+        ],
+    );
     let consumed = match result {
         Some(r) => scheme_truth(r),
         None => false,
@@ -1919,7 +2026,7 @@ pub fn handle_key(mods: u32, keysym: u32, keysym_name: &str, utf8: &str) -> bool
 /// Calls `(handle-window-map! id title app-id)` if bound. `title`/`app_id` may
 /// be empty strings if the client hasn't set them (yet).
 pub fn on_window_map(id: u64, title: &str, app_id: &str) {
-    WINDOW_MAP.call(&[from_i64(id as i64), from_str(title), from_str(app_id)]);
+    WINDOW_MAP.call_with(|| [from_i64(id as i64), from_str(title), from_str(app_id)]);
 }
 
 /// Calls `(handle-window-title-change! id title app-id)` if bound: a mapped
@@ -1927,24 +2034,24 @@ pub fn on_window_map(id: u64, title: &str, app_id: &str) {
 /// after the initial configure, so `on_window_map` usually reports
 /// empty strings and the real values arrive through here.
 pub fn on_window_title(id: u64, title: &str, app_id: &str) {
-    WINDOW_TITLE.call(&[from_i64(id as i64), from_str(title), from_str(app_id)]);
+    WINDOW_TITLE.call_with(|| [from_i64(id as i64), from_str(title), from_str(app_id)]);
 }
 
 /// Calls `(handle-window-unmap! id)` if bound.
 pub fn on_window_unmap(id: u64) {
-    WINDOW_UNMAP.call(&[from_i64(id as i64)]);
+    WINDOW_UNMAP.call_with(|| [from_i64(id as i64)]);
 }
 
 /// Calls `(handle-window-fullscreen! id on)` for an application's own
 /// request, which changes fullscreen ownership without activating it.
 pub fn on_window_fullscreen(id: u64, on: bool) {
-    WINDOW_FULLSCREEN.call(&[from_i64(id as i64), from_bool(on)]);
+    WINDOW_FULLSCREEN.call_with(|| [from_i64(id as i64), from_bool(on)]);
 }
 
 /// Calls `(handle-pointer-focus! id)` for a clicked/tapped window. Scheme
 /// owns the frame, group and floating-window selection as for keyboard focus.
 pub fn on_pointer_focus(id: u64) {
-    POINTER_FOCUS.call(&[from_i64(id as i64)]);
+    POINTER_FOCUS.call_with(|| [from_i64(id as i64)]);
 }
 
 /// Reports the full head list (usable rects) to Scheme:
@@ -1963,10 +2070,10 @@ pub fn on_heads_changed(heads: Vec<HeadInfo>) {
     let y2 = heads.iter().map(|h| h.y + h.h as i32).max().unwrap();
     set_output_geometry(x1, y1, (x2 - x1).max(0) as u32, (y2 - y1).max(0) as u32);
 
-    let first = heads[0].clone();
-    *HEADS.lock().unwrap() = heads.clone();
+    let heads: Arc<[HeadInfo]> = Arc::from(heads);
+    *HEADS.lock().unwrap() = Arc::clone(&heads);
 
-    if HEADS_CHANGE.value().is_some() {
+    if let Some(proc) = HEADS_CHANGE.value() {
         let entries = scm_list_map(&heads, |h| {
             scm_list(&[
                 from_i64(h.id as i64),
@@ -1976,66 +2083,71 @@ pub fn on_heads_changed(heads: Vec<HeadInfo>) {
                 from_i64(h.h as i64),
             ])
         });
-        HEADS_CHANGE.call(&[entries]);
+        call_procedure(proc, &[entries]);
     } else {
-        OUTPUT_GEOMETRY.call(&[
-            from_i64(first.x as i64),
-            from_i64(first.y as i64),
-            from_i64(first.w as i64),
-            from_i64(first.h as i64),
-        ]);
+        let first = &heads[0];
+        OUTPUT_GEOMETRY.call_with(|| {
+            [
+                from_i64(first.x as i64),
+                from_i64(first.y as i64),
+                from_i64(first.w as i64),
+                from_i64(first.h as i64),
+            ]
+        });
     }
 }
 
 /// Calls `(handle-timer! token)` if bound; fired by `WmCommand::RunAfter`'s
 /// calloop timer on the main (Guile) thread.
 pub fn on_timer(token: i64) {
-    TIMER.call(&[from_i64(token)]);
+    TIMER.call_with(|| [from_i64(token)]);
 }
 
 /// Calls `(handle-paste! text)` if bound, delivering clipboard contents
 /// requested via `wm-request-paste`.
 pub fn on_paste(text: &str) {
-    PASTE.call(&[from_str(text)]);
+    PASTE.call_with(|| [from_str(text)]);
 }
 
 /// Calls `(handle-window-move! id x y w h)` if bound; fired when a
 /// super+drag move/resize grab releases, so Scheme's `%floating` table
 /// tracks the user-dragged geometry.
 pub fn on_window_moved(id: u64, x: i32, y: i32, w: i32, h: i32) {
-    WINDOW_MOVE.call(&[
-        from_i64(id as i64),
-        from_i64(x as i64),
-        from_i64(y as i64),
-        from_i64(w as i64),
-        from_i64(h as i64),
-    ]);
+    WINDOW_MOVE.call_with(|| {
+        [
+            from_i64(id as i64),
+            from_i64(x as i64),
+            from_i64(y as i64),
+            from_i64(w as i64),
+            from_i64(h as i64),
+        ]
+    });
 }
 
 /// Calls `(handle-urgent-window! id)` if bound (xdg-activation request for a
 /// mapped toplevel; StumpWM urgency).
 pub fn on_urgent(id: u64) {
-    URGENT.call(&[from_i64(id as i64)]);
+    URGENT.call_with(|| [from_i64(id as i64)]);
 }
 
 /// Calls `(handle-foreign-activate! id)` if bound: an external taskbar or
 /// switcher (wlr-foreign-toplevel-management) asked to activate a window.
 /// Routed through Scheme so the group/frame focus model stays authoritative.
 pub fn on_foreign_activate(id: u64) {
-    FOREIGN_ACTIVATE.call(&[from_i64(id as i64)]);
+    FOREIGN_ACTIVATE.call_with(|| [from_i64(id as i64)]);
 }
 
 /// Calls `(handle-foreign-fullscreen! id on)` if bound: a foreign-toplevel
 /// client requested (un)fullscreen. Scheme applies it via the same path as
 /// the interactive fullscreen command, keeping its state model in sync.
 pub fn on_foreign_fullscreen(id: u64, on: bool) {
-    FOREIGN_FULLSCREEN.call(&[from_i64(id as i64), from_bool(on)]);
+    FOREIGN_FULLSCREEN.call_with(|| [from_i64(id as i64), from_bool(on)]);
 }
 
 /// Calls `(handle-foreign-minimize! id on)` if bound: a foreign-toplevel
 /// client requested (un)minimize. minde maps this onto hide/show.
 pub fn on_foreign_minimize(id: u64, on: bool) {
-    FOREIGN_MINIMIZE.call(&[from_i64(id as i64), from_bool(on)]);
+    FOREIGN_MINIMIZE.call_with(|| [from_i64(id as i64), from_bool(on)]);
 }
 
 /// Policy gate for `wlr-output-management` apply requests: an external
@@ -2045,11 +2157,8 @@ pub fn on_foreign_minimize(id: u64, on: bool) {
 /// (the default) or errors, external configuration is accepted. A user can
 /// define it to return `#f` to refuse all external output changes.
 pub fn output_config_allowed() -> bool {
-    if OUTPUT_CONFIG_ALLOWED.value().is_none() {
-        return true;
-    }
     OUTPUT_CONFIG_ALLOWED
-        .call(&[])
+        .call()
         .map(scheme_truth)
         .unwrap_or(true)
 }
@@ -2059,21 +2168,21 @@ pub fn output_config_allowed() -> bool {
 /// `(handle-output-configured!)` if bound, so a config can react (re-tile,
 /// persist, log). A no-op otherwise.
 pub fn on_output_configured() {
-    OUTPUT_CONFIGURED.call(&[]);
+    OUTPUT_CONFIGURED.call();
 }
 
 /// Calls `(handle-keyboard-layout-changed! name)` if bound, once the
 /// active XKB layout group changed -- through `set-keyboard-layout!` or an
 /// XKB toggle option such as `grp:win_space_toggle`. No-op when unbound.
 pub fn on_keyboard_layout_changed(name: &str) {
-    KEYBOARD_LAYOUT_CHANGED.call(&[from_str(name)]);
+    KEYBOARD_LAYOUT_CHANGED.call_with(|| [from_str(name)]);
 }
 
 /// Reports a `configure-output!` request the compositor rejected, via
 /// `(handle-output-configure-failed! name reason)` if bound. A no-op
 /// otherwise (the rejection is always logged by the caller).
 pub fn on_output_configure_failed(name: &str, reason: &str) {
-    OUTPUT_CONFIGURE_FAILED.call(&[from_str(name), from_str(reason)]);
+    OUTPUT_CONFIGURE_FAILED.call_with(|| [from_str(name), from_str(reason)]);
 }
 
 /// Calls `(handle-input-device-added!)` if bound, once a libinput device
@@ -2082,11 +2191,7 @@ pub fn on_output_configure_failed(name: &str, reason: &str) {
 /// letting a config apply imperative per-device policy. Missing definition
 /// is a no-op, same as the other hooks.
 pub fn on_input_device_added(name: &str, capabilities: &[String]) {
-    if INPUT_DEVICE_ADDED.value().is_none() {
-        return;
-    }
-    let caps = scm_list_map(capabilities, |c| from_str(c));
-    INPUT_DEVICE_ADDED.call(&[from_str(name), caps]);
+    INPUT_DEVICE_ADDED.call_with(|| [from_str(name), scm_list_map(capabilities, |c| from_str(c))]);
 }
 
 /// Calls `(handle-startup!)` if bound, once the first output is up and
@@ -2094,7 +2199,7 @@ pub fn on_input_device_added(name: &str, capabilities: &[String]) {
 /// Called from both backends (winit and udev) so autostart works whether
 /// nested or standalone.
 pub fn on_startup() {
-    STARTUP.call(&[]);
+    STARTUP.call();
     startup::show_recovery_message();
 }
 
@@ -2102,17 +2207,17 @@ pub fn on_startup() {
 /// via ext-session-lock. Missing definition is a no-op, same as the other
 /// `on_*` hooks; a Scheme error is caught and never crashes the compositor.
 pub fn on_session_lock() {
-    SESSION_LOCK.call(&[]);
+    SESSION_LOCK.call();
 }
 
 /// The lock owner vanished, but rendering and input remain locked.
 pub fn on_session_lock_lost() {
-    SESSION_LOCK_LOST.call(&[]);
+    SESSION_LOCK_LOST.call();
 }
 
 /// Calls `(wm-on-session-unlock)` if bound, once the session is unlocked.
 pub fn on_session_unlock() {
-    SESSION_UNLOCK.call(&[]);
+    SESSION_UNLOCK.call();
 }
 
 #[cfg(test)]
