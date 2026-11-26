@@ -1,9 +1,15 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
-(use-modules (minde control-client) (minde control-json) (srfi srfi-1) (srfi srfi-13))
+(use-modules (minde control-client) (srfi srfi-1) (srfi srfi-13))
 (define failures 0)
 (define (check name value)
   (unless value (set! failures (+ failures 1)) (format #t "FAIL: ~a~%" name)))
 (define (throws? thunk) (catch #t (lambda () (thunk) #f) (lambda _ #t)))
+
+(check "plain client import leaves optional modules unloaded"
+       (every (lambda (name)
+                (not (resolve-module (list 'minde name) #f #:ensure #f)))
+              '(config control-json command-catalog control)))
+(use-modules (minde control-json))
 
 (check "read exactly one datum" (equal? (read-one-datum "((a . 1))") '((a . 1))))
 (check "empty reader input rejected" (throws? (lambda () (read-one-datum ""))))
@@ -24,6 +30,16 @@
   (check "named arguments are quoted data" (equal? (caddr code) `(quote ((text . ,value)))))
   (check "session is a literal string" (equal? (list-ref code 4) "s\"quoted")))
 (check "raw eval retains source" (equal? (build-control-expression "eval" '("(+ 1 2)") '()) "(+ 1 2)"))
+(let* ((expression (read-one-datum (build-control-expression "query" '("windows") '())))
+       (compositor (make-fresh-user-module))
+       (control (make-module)))
+  (module-define! compositor 'resolve-module (lambda (name) control))
+  (module-define! compositor 'desktop-snapshot (lambda () '((windows . #(old)) (groups . #()))))
+  (check "windows query works on an older compositor"
+         (equal? (eval expression compositor) '((windows . #(old)))))
+  (module-define! control 'windows-snapshot (lambda () '((windows . #(new)))))
+  (check "windows query uses the narrow projection when available"
+         (equal? (eval expression compositor) '((windows . #(new))))))
 (check "unknown command rejected" (throws? (lambda () (build-control-expression "unknown" '() '()))))
 (check "invalid cursor rejected" (throws? (lambda () (build-control-expression "events-since" '("-1") '()))))
 (check "raw list is tagged, never guessed to be an object"
