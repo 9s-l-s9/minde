@@ -39,9 +39,11 @@ pub enum Probe {
     CaptureReadback = 5,
     /// One read of a DRM device's connectors, with or without probing.
     ConnectorScan = 6,
+    /// A desktop element list assembled for display or a translated capture.
+    SceneAssembly = 7,
 }
 
-const PROBES: [(&str, Probe); 7] = [
+const PROBES: [(&str, Probe); 8] = [
     ("apply-command", Probe::ApplyCommand),
     ("handle-key", Probe::HandleKey),
     ("render", Probe::Render),
@@ -49,6 +51,7 @@ const PROBES: [(&str, Probe); 7] = [
     ("capture-render", Probe::CaptureRender),
     ("capture-readback", Probe::CaptureReadback),
     ("connector-scan", Probe::ConnectorScan),
+    ("scene-assembly", Probe::SceneAssembly),
 ];
 
 struct Stats {

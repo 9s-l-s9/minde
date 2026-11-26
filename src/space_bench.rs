@@ -11,7 +11,7 @@ use smithay::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Element(usize);
+pub(crate) struct Element(usize);
 
 impl IsAlive for Element {
     fn alive(&self) -> bool {
@@ -34,7 +34,7 @@ impl SpaceElement for Element {
     fn output_leave(&self, _: &Output) {}
 }
 
-fn scene<const N: usize>(count: usize) -> (Space<Element>, [Output; N]) {
+pub(crate) fn scene<const N: usize>(count: usize) -> (Space<Element>, [Output; N]) {
     let mut space = Space::default();
     let outputs = std::array::from_fn(|index| {
         let output = Output::new(

@@ -6,6 +6,8 @@
 //! (adapted from Smithay's `anvil` example; see NOTICE for the exact
 //! upstream revision).
 
+mod cursor_image;
+
 use smithay::{
     backend::renderer::{
         ImportAll, ImportMem, Renderer,
@@ -489,9 +491,8 @@ const DEFAULT_CURSOR_SIZE: u32 = 24;
 const DEFAULT_CURSOR_THEME: &str = "default";
 
 /// A decoded, ready-to-render themed cursor image. Animated cursors are
-/// loaded as their first frame only (documented limitation); the crate
-/// returns frames in file order and we keep the first of the chosen size.
-#[derive(Clone)]
+/// loaded as their first frame only (documented limitation); the file
+/// stores frames in file order and we keep the first of the chosen size.
 struct ThemedCursor {
     buffer: MemoryRenderBuffer,
     /// Logical hotspot; preserve fractions until rounding for the output.
@@ -528,36 +529,31 @@ impl XCursorLoader {
 
     /// Returns the themed image for `icon` at the given integer output
     /// scale, or `None` when the theme (or the icon within it) is absent.
-    fn get(&mut self, icon: CursorIcon, int_scale: i32) -> Option<ThemedCursor> {
-        let key = (icon.name(), int_scale);
-        if let Some(cached) = self.cache.get(&key) {
-            return cached.clone();
-        }
-        let loaded = self.load(icon, int_scale);
-        self.cache.insert(key, loaded.clone());
-        loaded
+    fn get(&mut self, icon: CursorIcon, int_scale: i32) -> Option<&ThemedCursor> {
+        self.cache
+            .entry((icon.name(), int_scale))
+            .or_insert_with(|| Self::load(&self.theme, self.base_size, icon, int_scale))
+            .as_ref()
     }
 
-    fn load(&self, icon: CursorIcon, int_scale: i32) -> Option<ThemedCursor> {
-        let target = self.base_size.saturating_mul(int_scale.max(1) as u32);
+    fn load(
+        theme: &xcursor::CursorTheme,
+        base_size: u32,
+        icon: CursorIcon,
+        int_scale: i32,
+    ) -> Option<ThemedCursor> {
+        let target = base_size.saturating_mul(int_scale.max(1) as u32);
         // Try the canonical CSS/cursor-shape name first, then the legacy
         // Xcursor aliases (e.g. "left_ptr" for Default).
         let path = std::iter::once(icon.name())
             .chain(icon.alt_names().iter().copied())
-            .find_map(|name| self.theme.load_icon(name))?;
+            .find_map(|name| theme.load_icon(name))?;
         let bytes = std::fs::read(path).ok()?;
-        let images = xcursor::parser::parse_xcursor(&bytes)?;
-        // Pick the nominal size closest to the target; among equal-size
-        // frames `min_by_key` keeps the first (frame 0 of an animation).
-        let image = images
-            .iter()
-            .min_by_key(|img| (img.size as i64 - target as i64).abs())?;
-        // Xcursor stores each pixel as a little-endian 0xAARRGGBB u32, so the
-        // raw file bytes (`pixels_rgba`) are B,G,R,A in memory -- exactly the
-        // DRM Argb8888 layout the rest of the renderer expects.
+        let image = cursor_image::select(&bytes, target)?;
+        // Native little-endian Xcursor pixels are DRM Argb8888.
         let buffer_scale = int_scale.max(1);
         let buffer = MemoryRenderBuffer::from_slice(
-            &image.pixels_rgba,
+            image.pixels,
             smithay::backend::allocator::Fourcc::Argb8888,
             (image.width as i32, image.height as i32),
             buffer_scale,

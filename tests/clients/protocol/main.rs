@@ -45,6 +45,8 @@ fn main() {
         Some("popup-placement") => popup::run(),
         Some("fractional-popups") => popup::fractional_scales(),
         Some("scene-layers") => scene::layers(),
+        Some("scene-sharing") => capture::scene_sharing(),
+        Some("scene-crop") => popup::capture_region(),
         Some("scene-message") => scene::message(),
         Some("scene-appearance") => scene::appearance(),
         Some("scene-cursor") => scene::cursor(),

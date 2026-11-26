@@ -9,6 +9,7 @@ set -eu
 cd "$(dirname "$0")/.."
 . tests/lib/nested-compositor.sh
 export MINDE_TEST_PROTOCOLS=1
+export MINDE_NESTED_LOG_DIRECTIVES=minde::capture_transfer=trace,minde::capture_region=trace
 
 nested_output_directory "${MINDE_SCREENCAPTURE_E2E_OUT:-}" screencapture-e2e
 nested_install_cleanup nested_stop
@@ -45,13 +46,43 @@ nested_wayland timeout 30 "$NESTED_PROTOCOL_CLIENT" capture-damage >"$OUT/captur
 }
 cat "$OUT/capture-damage.log"
 
-for scenario in scene-layers scene-message scene-appearance scene-cursor; do
+# Two matching clients share the 2 × 16 × 12 source readback. Both receive
+# those pixels, and only the first requests a distant 7 × 5 buffer repair.
+nested_plain_log <"$NESTED_LOG" | awk '
+    /sparse-capture-begin/ { active=1; next }
+    /sparse-capture-end/ { active=0; ended=1 }
+    active && /capture_transfer: read / { reads++; rb += $(NF-1) }
+    active && /capture_transfer: write / { writes++; wb += $(NF-1) }
+    END {
+        printf "capture transfers: %d reads (%d bytes), %d writes (%d bytes)\n", reads, rb, writes, wb
+        exit !(ended && reads == 2 && rb == 1536 && writes == 5 && wb == 3212)
+    }'
+
+for scenario in scene-sharing scene-crop scene-layers scene-message scene-appearance scene-cursor; do
     timeout 45 "$NESTED_PROTOCOL_CLIENT" "$scenario" >"$OUT/$scenario.log" 2>&1 || {
         cat "$OUT/$scenario.log" >&2
         exit 1
     }
     cat "$OUT/$scenario.log"
 done
+
+# Each crop includes the overlay popup and excludes seven distant layer
+# trees. The full-output assembly precedes the dedicated region assembly.
+nested_plain_log <"$NESTED_LOG" | awk '
+    /popup-region-begin/ { active=1; keep=skip=full=cropped=0; next }
+    active && /capture_region: surface tree/ && /intersects=true/ { keep++ }
+    active && /capture_region: surface tree/ && /intersects=false/ { skip++ }
+    active && /capture_region: assembled/ {
+        n=$NF; sub(/^elements=/, "", n)
+        if (!keep && !skip) full=n
+        else if (!cropped) cropped=n
+    }
+    /popup-region-end/ {
+        active=0; rounds++
+        if (keep != 1 || skip != 7 || full - cropped != skip) bad=1
+        printf "popup region: %d of %d layer trees imported; %d -> %d elements\n", keep, keep + skip, full, cropped
+    }
+    END { exit !(rounds == 2 && !bad) }'
 
 nested_wayland env MINDE_CAPTURE_HOST_DISPLAY="$DISPLAY" timeout 60 \
     "$NESTED_PROTOCOL_CLIENT" capture-lifecycle >"$OUT/capture-lifecycle.log" 2>&1 || {
