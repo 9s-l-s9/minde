@@ -12,7 +12,7 @@
 (define %log '())
 (define (wm-log message) (set! %log (cons message %log)) #t)
 
-(load-from-path "ipc-reply.scm")
+(load-from-path "ipc-reply")
 
 (define failures 0)
 (define (check description value)
@@ -182,11 +182,41 @@
               (if (zero? n) 'leaf (list (loop (- n 1)))))))
   (check "excessive nesting is rejected"
          (eq? (cadr (round-trip (ipc-ok-reply-string deep))) 'result-too-deep)))
+(let* ((exact-value (make-string (- %ipc-reply-max-chars 7) #\λ))
+       (reply (ipc-ok-reply-string exact-value)))
+  (check "exact reply bound counts characters, including multibyte text"
+         (= (string-length reply) %ipc-reply-max-chars))
+  (check "multibyte reply exactly at the bound round-trips"
+         (equal? (round-trip reply) (list 'ok exact-value)))
+  (check "one character over the exact bound rejects the whole reply"
+         (eq? (cadr (round-trip (ipc-ok-reply-string (string-append exact-value "λ"))))
+              'result-too-large)))
+
+(for-each
+ (lambda (offset)
+   (let* ((prefix (make-string offset #\x))
+          (text (string-append prefix "λ🙂雪"))
+          (writer (lambda (port)
+                    (display prefix port)
+                    (write-char #\λ port)
+                    (display "🙂雪" port)))
+          (limit (string-length text)))
+     (check "buffer boundaries preserve UTF-8 and the exact fit"
+            (string=? (ipc-capture-output writer limit #f) text))
+     (check "diagnostic overflow across a buffer boundary preserves the marker"
+            (string=? (ipc-capture-output writer (- limit 1) #t)
+                      (ipc-truncate text (- limit 1))))))
+ '(4092 4093 4094 4095 4096 4097))
+
+(check "diagnostic spans preserve valid and literal directives"
+       (string=? (ipc-format-message 'example '(subr "λ ~a ~S ~%~~ ~q ~a ~" (42 "雪")))
+                 "subr: λ 42 \"雪\" \n~ ~q ~a ~"))
 (let ((datum (round-trip
               (minde-ipc-eval
                "(throw 'huge #f (make-string 10000 #\\x) '())"))))
-  (check "error message is bounded"
-         (<= (string-length (list-ref datum 3)) %ipc-message-max-chars)))
+  (check "long diagnostic literals are truncated exactly"
+         (string=? (list-ref datum 3)
+                   (ipc-truncate (make-string 10000 #\x) %ipc-message-max-chars))))
 (let ((datum (round-trip
               (minde-ipc-eval
                "(throw 'huge #f \"large irritants\" (list (make-string 262144 #\\\")))"))))
