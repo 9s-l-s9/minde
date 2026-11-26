@@ -16,7 +16,6 @@
 ;;; Rust subr at module load time.
 
 (define-module (minde ui menu)
-  #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:use-module (ice-9 optargs)
   #:export (configure-menu-ui!
@@ -42,8 +41,8 @@
 ;; State
 ;; ---------------------------------------------------------------------
 
-;; ITEMS is the full list of (label . value) pairs; VIEW is the filtered
-;; list currently shown; SELECTED indexes into VIEW; OFFSET is the first
+;; ITEMS is the full vector of (label . value) pairs. VIEW is the filtered
+;; vector, SELECTED indexes into VIEW, and OFFSET is the first
 ;; visible row (scrolling window of %page-size rows).
 (define-record-type <menu-state>
   (make-menu-state prompt items view selected offset filter filter?
@@ -72,11 +71,16 @@
   "Opens a menu over ITEMS -- (label . value) pairs, or plain strings
 (which stand for themselves). ON-SELECT is called with the chosen
 item's value; ON-ABORT (if given) on C-g/Escape."
-  (let ((norm (map (lambda (it) (if (pair? it) it (cons it it))) items)))
-    (if (null? norm)
+  (let* ((normalized (list->vector items))
+         (count (vector-length normalized)))
+    (if (zero? count)
         (%show "nothing to select" 1500)
         (begin
-          (set! %menu (make-menu-state prompt norm norm 0 0 "" filter?
+          (do ((i 0 (+ i 1))) ((= i count))
+            (let ((item (vector-ref normalized i)))
+              (unless (pair? item)
+                (vector-set! normalized i (cons item item)))))
+          (set! %menu (make-menu-state prompt normalized normalized 0 0 "" filter?
                                        on-select on-abort))
           ;; Menus consume every key; let held keys (C-n/C-p paging,
           ;; BackSpace in the filter) repeat compositor-side.
@@ -87,62 +91,46 @@ item's value; ON-ABORT (if given) on C-g/Escape."
 ;; Rendering
 ;; ---------------------------------------------------------------------
 
-(define (visible-rows)
-  (let* ((m %menu)
-         (view (menu-view m))
-         (off (menu-offset m)))
-    (take (drop view (min off (length view)))
-          (min %page-size (- (length view) (min off (length view)))))))
-
 (define (redraw!)
   (let* ((m %menu)
          (view (menu-view m))
          (off (menu-offset m))
          (sel (menu-selected m))
+         (count (vector-length view))
+         (end (min count (+ off %page-size)))
+         (footer (if (< end count)
+                     (list (string-append "  ... (" (number->string (- count end))
+                                          " more)"))
+                     '()))
          (header (string-append
                   (menu-prompt m)
                   (if (string-null? (menu-filter m))
                       ""
                       (string-append " [" (menu-filter m) "]"))))
          (rows
-          (let loop ((items (visible-rows)) (i off) (acc '()))
-            (if (null? items)
-                (reverse acc)
-                (loop (cdr items) (+ i 1)
-                      (cons (format #f "~a~a ~a"
-                                    (if (= i sel) "> " "  ")
-                                    (if (< (- i off) 10)
-                                        (number->string (- i off))
-                                        " ")
-                                    (car (car items)))
-                            acc))))))
-    (show! (string-join
-            (append (if (string-null? header) '() (list header))
-                    (if (null? rows) (list "  (no match)") rows)
-                    (if (< (+ off %page-size) (length view))
-                        (list (format #f "  ... (~a more)"
-                                      (- (length view) off %page-size)))
-                        '()))
-            "\n"))))
+          (if (= off end)
+              '("  (no match)")
+              (let loop ((i off) (acc '()))
+                (if (= i end)
+                    (reverse! acc footer)
+                    (let ((row (- i off))
+                          (label (car (vector-ref view i))))
+                      (loop (+ i 1)
+                            (cons (string-append
+                                   (if (= i sel) "> " "  ")
+                                   (if (< row 10) (number->string row) " ")
+                                   " "
+                                   (if (string? label) label (format #f "~a" label)))
+                                  acc))))))))
+    (show! (string-join (if (string-null? header) rows (cons header rows)) "\n"))))
 
 ;; ---------------------------------------------------------------------
 ;; Navigation / filtering
 ;; ---------------------------------------------------------------------
 
-(define (clamp-view!)
-  "Keeps SELECTED inside the view and OFFSET scrolled to show it."
-  (let* ((m %menu)
-         (n (length (menu-view m)))
-         (sel (max 0 (min (menu-selected m) (- n 1)))))
-    (set-menu-selected! m (max 0 sel))
-    (let ((off (menu-offset m)))
-      (cond
-       ((< sel off) (set-menu-offset! m sel))
-       ((>= sel (+ off %page-size)) (set-menu-offset! m (- sel (- %page-size 1))))))))
-
 (define (move-selection! delta)
   (let* ((m %menu)
-         (n (length (menu-view m))))
+         (n (vector-length (menu-view m))))
     (when (> n 0)
       (set-menu-selected! m (modulo (+ (menu-selected m) delta) n))
       ;; Wrapping jumps need the offset re-derived, not just nudged.
@@ -154,13 +142,20 @@ item's value; ON-ABORT (if given) on C-g/Escape."
 
 (define (apply-filter!)
   (let* ((m %menu)
+         (items (menu-items m))
          (f (string-downcase (menu-filter m))))
-    (set-menu-view! m
-                    (if (string-null? f)
-                        (menu-items m)
-                        (filter (lambda (it)
-                                  (string-contains (string-downcase (car it)) f))
-                                (menu-items m))))
+    (set-menu-view!
+     m (if (string-null? f)
+           items
+           (let ((count (vector-length items)))
+             (let loop ((i 0) (matches '()))
+               (if (= i count)
+                   (list->vector (reverse! matches))
+                   (let ((item (vector-ref items i)))
+                     (loop (+ i 1)
+                           (if (string-contains (string-downcase (car item)) f)
+                               (cons item matches)
+                               matches))))))))
     (set-menu-selected! m 0)
     (set-menu-offset! m 0)
     (redraw!)))
@@ -180,9 +175,9 @@ item's value; ON-ABORT (if given) on C-g/Escape."
   (let* ((m %menu)
          (view (menu-view m))
          (sel (menu-selected m)))
-    (if (or (null? view) (>= sel (length view)))
+    (if (>= sel (vector-length view))
         (menu-abort!)
-        (let ((value (cdr (list-ref view sel)))
+        (let ((value (cdr (vector-ref view sel)))
               (on-select (menu-on-select m)))
           (close!)
           (on-select value)))))
@@ -191,7 +186,7 @@ item's value; ON-ABORT (if given) on C-g/Escape."
   "Digits select from the visible page (matching the numbers drawn)."
   (let* ((m %menu)
          (idx (+ (menu-offset m) d)))
-    (when (< idx (length (menu-view m)))
+    (when (< idx (vector-length (menu-view m)))
       (set-menu-selected! m idx)
       (select-current!))))
 

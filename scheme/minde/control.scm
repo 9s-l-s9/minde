@@ -6,7 +6,8 @@
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 match)
   #:use-module (ice-9 format)
-  #:use-module ((rnrs base) #:select (vector-for-each))
+  #:use-module ((rnrs base) #:select (vector-map))
+  #:use-module ((rnrs bytevectors) #:select (bytevector? bytevector-copy))
   #:use-module (minde commands)
   #:use-module (minde compositor model)
   #:use-module (minde compositor revision)
@@ -27,11 +28,16 @@
 (define %session
   (let ((now (gettimeofday)))
     (format #f "~x-~x-~x" (getpid) (car now) (cdr now))))
+(define %receipt-prefix (string-append %session ":"))
+(define %receipt-prefix-length (string-length %receipt-prefix))
+(define %request-id-length (+ %receipt-prefix-length 1))
 (define %revision 0)
 (define %observed-policy #f)
-(define %observed-native #f)
+(define %observed-geometry #f)
+(define %observed-lock #f)
+(define %observed-outputs #f)
 (define %body #f)
-(define %redacted-body #f)
+(define %redacted-windows #f)
 (define %receipt-limit 256)
 (define %issued 0)
 (define %receipt-floor 0)
@@ -47,20 +53,25 @@ This counter also detects a supported change followed by its inverse."
   ;; Read the policy owner's records, never maintain another group mirror.
   (module-ref (resolve-module '(minde groups)) '%groups))
 
-(define (group-ids g)
-  (delete-duplicates
-   (append (append-map frame-window-ids
-                       (append-map frame-leaves (group-all-trees g)))
-           (group-floats g))))
-
 (define (window-group id)
-  (find (lambda (g) (member id (group-ids g))) (groups)))
+  (find (lambda (g) ((@@ (minde compositor frames) group-contains-id?) g id))
+        (groups)))
+
+(define (loaded-head g)
+  (if (eq? g (current-group)) (current-head-id) (group-loaded-head g)))
+
+(define (loaded-tree g)
+  (if (eq? g (current-group)) (current-tree) (group-tree g)))
+
+(define (group-head-tree g head)
+  (if (eqv? head (loaded-head g))
+      (loaded-tree g)
+      (let ((entry (hash-ref (group-heads g) head)))
+        (and entry (car entry)))))
 
 (define (group-head-trees g)
   (sort
-   (cons (cons (if (eq? g (current-group))
-                   (current-head-id) (group-loaded-head g))
-               (if (eq? g (current-group)) (current-tree) (group-tree g)))
+   (cons (cons (loaded-head g) (loaded-tree g))
          (hash-map->list (lambda (id pair) (cons id (car pair))) (group-heads g)))
    (lambda (a b) (< (car a) (car b)))))
 
@@ -74,58 +85,77 @@ This counter also detects a supported change followed by its inverse."
             (native-tree-spec (split-child-a tree))
             (native-tree-spec (split-child-b tree)))))
 
-(define (frame-facts g trees)
-  (list->vector
-   (append-map
-    (lambda (entry)
-      (map (lambda (f index)
-             `((head . ,(car entry)) (index . ,index) (geometry . ,(rect f))
-               (windows . ,(list->vector (frame-window-ids f)))
-               (selected-window . ,(or (frame-current-window f) 'null))
-               (focused . ,(and (eq? g (current-group))
-                                (eq? f (current-frame))))))
-           (frame-leaves (cdr entry))
-           (iota (length (frame-leaves (cdr entry))))))
-    trees)))
+(define (frame-facts trees focused-frame locations)
+  (let ((frames '()))
+    (for-each
+     (lambda (entry)
+       (let ((head (car entry)))
+         (let loop ((leaves (frame-leaves (cdr entry))) (index 0))
+           (unless (null? leaves)
+             (let* ((frame (car leaves))
+                    (ids (frame-window-ids frame))
+                    (selected (or (frame-current-window frame) 'null)))
+               (for-each
+                (lambda (id)
+                  (hashv-set! locations id
+                              (cons `((head . ,head) (frame . ,index)
+                                      (selected . ,(equal? id selected)))
+                                    (hashv-ref locations id '()))))
+                ids)
+               (set! frames
+                     (cons `((head . ,head) (index . ,index) (geometry . ,(rect frame))
+                             (windows . ,(list->vector ids))
+                             (selected-window . ,selected)
+                             (focused . ,(eq? frame focused-frame)))
+                           frames))
+               (loop (cdr leaves) (+ index 1)))))))
+     trees)
+    (list->vector (reverse! frames))))
 
-(define (window-facts g id locations)
-  (let* ((geometry (rust-call-if-bound 'wm-window-geometry id))
-         (visible? (and (eq? g (current-group))
-                        (or (window-floating? id)
-                            (any (lambda (x) (assq-ref x 'selected)) locations))))
-         (fullscreen? (equal? id (fullscreen-window g))))
-    `((id . ,id) (group . ,(group-name g))
-      (title . ,(window-title id)) (app-id . ,(or (window-app-id id) ""))
-      (locations . ,(list->vector locations))
-      (focused . ,(equal? id (focused-window-id)))
-      (visible . ,(and visible? #t))
-      (floating . ,(and (window-floating? id) #t))
-      (fullscreen . ,fullscreen?)
-      (urgent . ,(and (member id (urgent-windows)) #t))
-      (geometry . ,(if (and geometry visible?) (list->vector geometry) 'null))
-      (float-geometry . ,(let ((r (float-geometry id)))
-                          (if r (list->vector r) 'null))))))
+(define (window-metadata id)
+  ;; Share the live read between display title and app-id. The frame policy
+  ;; owns remembered metadata and title overrides. An empty remembered pair
+  ;; preserves its empty title, while an empty live pair uses the ID fallback.
+  (let* ((live ((@@ (minde compositor frames) client-title) id))
+         (metadata (or live (hash-ref (@@ (minde compositor frames) %window-titles) id)))
+         (renamed (hash-ref (@@ (minde compositor frames) %renamed-windows) id))
+         (app-id (if metadata (cdr metadata) ""))
+         (title (cond (renamed renamed)
+                      ((and metadata (not (string-null? (car metadata)))) (car metadata))
+                      ((and metadata (or (not live) (not (string-null? app-id)))) app-id)
+                      (else (format #f "window ~a" id)))))
+    (values title app-id)))
 
-(define (group-facts g)
-  ;; Gather each tree once and index window locations while walking frames.
-  ;; Looking up every window must not walk every frame again.
-  (let* ((trees (group-head-trees g)) (frames (frame-facts g trees))
-         (locations (make-hash-table)))
-    (vector-for-each
-     (lambda (frame)
-       (vector-for-each
-        (lambda (id)
-          (hashv-set! locations id
-                      (cons `((head . ,(assq-ref frame 'head))
-                              (frame . ,(assq-ref frame 'index))
-                              (selected . ,(equal? id (assq-ref frame 'selected-window))))
-                            (hashv-ref locations id '()))))
-        (assq-ref frame 'windows))) frames)
+(define (window-facts g name active? id locations urgent)
+  (let* ((floating? (and (window-floating? id) #t))
+         (visible? (and active?
+                        (or floating? (any (lambda (x) (assq-ref x 'selected)) locations))))
+         (geometry (and visible? (rust-call-if-bound 'wm-window-geometry id)))
+         (floating-geometry (float-geometry id)))
+    (call-with-values (lambda () (window-metadata id))
+      (lambda (title app-id)
+        `((id . ,id) (group . ,name)
+          (title . ,(string-copy title)) (app-id . ,(string-copy app-id))
+          (locations . ,(list->vector locations))
+          (focused . ,(equal? id (focused-window-id)))
+          (visible . ,(and visible? #t))
+          (floating . ,floating?)
+          (fullscreen . ,(equal? id (fullscreen-window g)))
+          (urgent . ,(and urgent (hashv-ref urgent id #f)))
+          (geometry . ,(if geometry (list->vector geometry) 'null))
+          (float-geometry . ,(if floating-geometry (list->vector floating-geometry) 'null)))))))
+
+(define (group-facts g urgent)
+  (let* ((name (string-copy (group-name g)))
+         (active? (eq? g (current-group)))
+         (trees (group-head-trees g))
+         (locations (make-hash-table))
+         (frames (frame-facts trees (and active? (current-frame)) locations)))
     (for-each (lambda (id)
                 (unless (hashv-ref locations id) (hashv-set! locations id '())))
               (group-floats g))
     (cons
-     `((name . ,(group-name g)) (focused . ,(eq? g (current-group)))
+     `((name . ,name) (focused . ,active?)
        (floating . ,(group-float? g)) (dynamic . ,(and (dynamic-group? g) #t))
        (trees . ,(list->vector
                   (map (lambda (entry)
@@ -133,83 +163,108 @@ This counter also detects a supported change followed by its inverse."
                            (scheme . ,(format #f "~s" (native-tree-spec (cdr entry))))))
                        trees)))
        (frames . ,frames))
-     (map (lambda (id) (window-facts g id (reverse (hashv-ref locations id))))
+     (map (lambda (id)
+            (window-facts g name active? id (reverse! (hashv-ref locations id)) urgent))
           (sort (hash-map->list (lambda (id _) id) locations) <)))))
 
-(define (desktop-body)
-  (let ((facts (map group-facts (groups))))
-   `((focused-group . ,(current-group-name))
-    (focused-window . ,(or (focused-window-id) 'null))
-    (focused-head . ,(current-head-id))
-    (head-mode . ,(head-mode))
-    (locked . ,(and (rust-call-if-bound 'wm-session-locked?) #t))
-    (groups . ,(list->vector (map car facts)))
-    (windows . ,(list->vector (append-map cdr facts)))
-    (outputs . ,(list->vector
-                 (map (lambda (h)
-                        `((id . ,(car h))
-                          (geometry . ,(list->vector (take (cdr h) 4)))
-                          (name . ,(if (> (length h) 5) (list-ref h 5) ""))))
-                      (or (rust-call-if-bound 'wm-outputs) (heads)))))
-    (layouts . ,(list->vector (layout:layout-names)))
-    (layout-definitions . ,(list->vector
-                            (map (lambda (name)
-                                   `((name . ,name)
-                                     (scheme . ,(format #f "~s" (layout:layout-spec name)))))
-                                 (layout:layout-names)))))))
+(define (desktop-body outputs locked?)
+  ;; Build owned facts. Copy policy strings here and use the owned native
+  ;; output observation so a cached body never aliases live mutable state.
+  (let* ((urgent-ids (urgent-windows))
+         (urgent (and (pair? urgent-ids) (make-hash-table)))
+         (facts (begin
+                  (when urgent
+                    (for-each (lambda (id) (hashv-set! urgent id #t)) urgent-ids))
+                  (map (lambda (g) (group-facts g urgent)) (groups))))
+         (layouts (map (lambda (entry)
+                         `((name . ,(string-copy (car entry)))
+                           (scheme . ,(format #f "~s" (cdr entry)))))
+                       ((@@ (minde layouts) layout-entries)))))
+    `((focused-group . ,(string-copy (current-group-name)))
+      (focused-window . ,(or (focused-window-id) 'null))
+      (focused-head . ,(current-head-id))
+      (head-mode . ,(head-mode))
+      (locked . ,locked?)
+      (groups . ,(list->vector (map car facts)))
+      (windows . ,(list->vector (append-map cdr facts)))
+      (outputs . ,(list->vector
+                   (map (lambda (h)
+                          `((id . ,(car h))
+                            (geometry . ,(list->vector (take (cdr h) 4)))
+                            (name . ,(if (> (length h) 5) (list-ref h 5) ""))))
+                        outputs)))
+      (layouts . ,(list->vector (map (lambda (entry) (assq-ref entry 'name)) layouts)))
+      (layout-definitions . ,(list->vector layouts)))))
 
 (define (copy-datum value)
-  ;; Public Scheme callers may mutate returned pairs, vectors and strings.
-  ;; Detach both cached facts from policy records and replies from the cache.
+  ;; Public replies may contain mutable pairs, vectors, strings and bytevectors.
   (cond ((pair? value) (cons (copy-datum (car value)) (copy-datum (cdr value))))
-        ((vector? value) (list->vector (map copy-datum (vector->list value))))
+        ((vector? value)
+         (let* ((length (vector-length value)) (copy (make-vector length)))
+           (do ((i 0 (+ i 1))) ((= i length) copy)
+             (vector-set! copy i (copy-datum (vector-ref value i))))))
         ((string? value) (string-copy value))
+        ((bytevector? value) (bytevector-copy value))
         (else value)))
 
 (define (refresh-revision!)
-  ;; No window scan or serialization. The small native output list also
-  ;; catches metadata changes that need no Scheme frame synchronization.
-  (let ((policy (policy-revision))
-        (native (list (rust-call-if-bound 'wm-geometry-revision)
-                      (rust-call-if-bound 'wm-session-locked?)
-                      (or (rust-call-if-bound 'wm-outputs) (heads)))))
-    (unless (and (equal? policy %observed-policy) (equal? native %observed-native))
+  ;; Observe output metadata even if no Scheme synchronization took place.
+  (let* ((policy (policy-revision))
+         (geometry (rust-call-if-bound 'wm-geometry-revision))
+         (locked? (and (rust-call-if-bound 'wm-session-locked?) #t))
+         (outputs (or (rust-call-if-bound 'wm-outputs) (heads))))
+    (unless (and (eqv? policy %observed-policy)
+                 (eqv? geometry %observed-geometry)
+                 (eq? locked? %observed-lock)
+                 (equal? outputs %observed-outputs))
       (set! %observed-policy policy)
-      (set! %observed-native (copy-datum native))
+      (set! %observed-geometry geometry)
+      (set! %observed-lock locked?)
+      (set! %observed-outputs (copy-datum outputs))
       (set! %body #f)
-      (set! %redacted-body #f)
-      (set! %revision (+ %revision 1)))
-    %revision))
+      (set! %redacted-windows #f)
+      (set! %revision (+ %revision 1)))))
 
 (define (cached-desktop-body)
-  (refresh-revision!)
-  (unless %body (set! %body (copy-datum (desktop-body))))
+  ;; The caller has already refreshed observations in this phase.
+  (unless %body (set! %body (desktop-body %observed-outputs %observed-lock)))
   %body)
 
-(define (redacted-desktop-body body)
-  (unless %redacted-body
-    (set! %redacted-body
-          (map (lambda (entry)
-                 (if (eq? (car entry) 'windows)
-                     (cons 'windows
-                           (list->vector
-                            (map (lambda (window)
-                                   (filter (lambda (field) (not (memq (car field) '(title app-id)))) window))
-                                 (vector->list (cdr entry)))))
-                     entry)) body)))
-  %redacted-body)
+(define (body-windows body redact?)
+  (let ((windows (assq-ref body 'windows)))
+    (if redact?
+        (begin
+          (unless %redacted-windows
+            (set! %redacted-windows
+                  (vector-map
+                   (lambda (window)
+                     (filter (lambda (field) (not (memq (car field) '(title app-id)))) window))
+                   windows)))
+          %redacted-windows)
+        windows)))
+
+(define (windows-snapshot)
+  (refresh-revision!)
+  `((windows . ,(copy-datum (body-windows (cached-desktop-body) %observed-lock)))))
 
 (define* (desktop-snapshot #:key (redact? #f))
   "Returns schema-v1 desktop facts across all groups, a session epoch,
 revision, and event cursor. Objects are alists; collections are vectors.
 Null denotes unavailable information. Locking forces content redaction."
+  (refresh-revision!)
   (let* ((body (cached-desktop-body))
-         (redact? (or redact? (assq-ref body 'locked))))
+         (redact? (or redact? %observed-lock)))
     (copy-datum
      `((schema-version . 1) (session . ,%session) (revision . ,%revision)
-      (event-sequence . ,(or (rust-call-if-bound 'wm-event-cursor) 0))
-      (redacted . ,(and redact? #t))
-      ,@(if redact? (redacted-desktop-body body) body)))))
+       (event-sequence . ,(or (rust-call-if-bound 'wm-event-cursor) 0))
+       (redacted . ,(and redact? #t))
+       ,@(if redact?
+             (map (lambda (entry)
+                    (if (eq? (car entry) 'windows)
+                        (cons 'windows (body-windows body #t))
+                        entry))
+                  body)
+             body)))))
 
 (define* (fail code #:optional (details '()))
   (throw 'control-error code details))
@@ -218,9 +273,9 @@ Null denotes unavailable information. Locking forces content redaction."
   (or (window-group id) (fail 'unknown-window `((window . ,id)))))
 
 (define (require-group name)
-  (or (find (lambda (g) (string=? (string-trim-both name)
-                                (string-trim-both (group-name g)))) (groups))
-      (fail 'unknown-group `((group . ,name)))))
+  (let ((trimmed (string-trim-both name)))
+    (or (find (lambda (g) (string=? trimmed (string-trim-both (group-name g)))) (groups))
+        (fail 'unknown-group `((group . ,name))))))
 
 (define (screenshot-path-valid? path)
   (let ((directory (rust-call-if-bound 'wm-screenshot-directory)))
@@ -273,15 +328,15 @@ Null denotes unavailable information. Locking forces content redaction."
 
 (define (select-frame! name head index)
   (let* ((g (require-group name))
-         (entry (assv head (group-head-trees g))))
-    (unless (and entry (< index (length (frame-leaves (cdr entry)))))
+         (tree (group-head-tree g head)))
+    (unless (and tree (< index (length (frame-leaves tree))))
       (fail 'unknown-frame `((group . ,name) (head . ,head) (frame . ,index))))
     (when (dynamic-group? g) (fail 'dynamic-layout `((group . ,name))))
     (switch-to-group! g)
     (focus-head! head)
     (unless (and (eq? g (current-group)) (= head (current-head-id)))
       (fail 'target-changed))
-    (let ((target (list-ref (frame-leaves (cdr entry)) index)))
+    (let ((target (list-ref (frame-leaves tree) index)))
       (focus-frame-by-index! index)
       (unless (and (eq? g (current-group)) (= head (current-head-id))
                    (eq? target (current-frame)))
@@ -298,14 +353,13 @@ Null denotes unavailable information. Locking forces content redaction."
       (unless (>= window 0) (fail 'invalid-argument))
       (require-window window))
     (when (memq name '(switch-group! move-window-to-group! split-frame! apply-layout!))
-      (require-group group))
-    (when (memq name '(split-frame! apply-layout!))
-      (let* ((g (require-group group))
-             (entry (assv (assq-ref arguments 'head) (group-head-trees g)))
-             (index (if (eq? name 'split-frame!) (assq-ref arguments 'frame) 0)))
-        (unless (and entry (< index (length (frame-leaves (cdr entry)))))
-          (fail 'unknown-frame))
-        (when (dynamic-group? g) (fail 'dynamic-layout))))
+      (let ((g (require-group group)))
+        (when (memq name '(split-frame! apply-layout!))
+          (let ((tree (group-head-tree g (assq-ref arguments 'head)))
+                (index (if (eq? name 'split-frame!) (assq-ref arguments 'frame) 0)))
+            (unless (and tree (< index (length (frame-leaves tree))))
+              (fail 'unknown-frame))
+            (when (dynamic-group? g) (fail 'dynamic-layout))))))
     (when (and (eq? name 'apply-layout!)
                (not (layout:layout-spec (assq-ref arguments 'layout))))
       (fail 'unknown-layout))
@@ -372,7 +426,7 @@ Loading this module has no compositor side effects; call after legacy setup."
   (register 'desktop-snapshot (lambda () (desktop-snapshot)) '()
             'desktop '() 'immediate "Inspect every group, window, frame, and output."
             '(desktop-snapshot))
-  (register 'windows (lambda () `((windows . ,(assq-ref (desktop-snapshot) 'windows))))
+  (register 'windows windows-snapshot
             '() 'desktop '() 'immediate "List windows across all groups."
             '(perform-action! 'windows '()))
   (register 'focus-window! focus-target! (list window) 'window '(focus group head)
@@ -414,8 +468,8 @@ Loading this module has no compositor side effects; call after legacy setup."
             '(perform-action! 'screenshot
                               `((path . ,(string-append (wm-screenshot-directory) "/minde.png"))))))
 
-(define (result id status value error)
-  `((schema-version . 1) (session . ,%session) (request-id . ,(or id 'null))
+(define* (result id status value error #:optional (session %session))
+  `((schema-version . 1) (session . ,session) (request-id . ,(or id 'null))
     (status . ,status) (revision . ,%revision)
     (value . ,value) ,@(if error `((error . ,error)) '())))
 
@@ -433,15 +487,18 @@ Loading this module has no compositor side effects; call after legacy setup."
                     `((code . ,code) (stage . ,stage)
                       (effects-may-have-occurred . ,(not (eq? stage 'validation)))
                       (details . ,details))))))
-    (catch #t
-      (lambda ()
-        (if (and (rust-bound? 'ipc-writable-datum)
-                 (rust-bound? 'ipc-normalize-datum) (rust-bound? 'ipc-print-datum))
-            (freeze-result (make-error (rust-call 'ipc-writable-datum details)))
-            (make-error '((diagnostics-unavailable . #t)))))
-      (lambda _ (make-error '((diagnostics-exceeded-reply-budget . #t)))))))
+    (if (and (rust-bound? 'ipc-normalize-datum) (rust-bound? 'ipc-print-datum))
+        (catch #t
+          (lambda ()
+            (seal-result
+             (make-error (if (rust-bound? 'ipc-writable-datum)
+                             (rust-call 'ipc-writable-datum details)
+                             '((diagnostics-unavailable . #t))))))
+          (lambda _
+            (seal-result (make-error '((diagnostics-exceeded-reply-budget . #t))))))
+        (copy-datum (make-error '((diagnostics-unavailable . #t)))))))
 
-(define (freeze-result response)
+(define (seal-result response)
   ;; Use the actual bounded wire encoder before publishing a receipt. A
   ;; writable result alone is insufficient: the envelope must fit too.
   ;; Reading it back also detaches receipts from user-owned mutable data.
@@ -451,42 +508,50 @@ Loading this module has no compositor side effects; call after legacy setup."
       (cadr (call-with-input-string text read)))))
 
 (define (receipt-number id)
-  (let ((prefix (string-append %session ":")))
-    (and (string? id)
-         ;; Bound caller text before copying or parsing its numeric suffix.
-         (<= (string-length id)
-             (+ (string-length prefix) (string-length (number->string %issued))))
-         (string-prefix? prefix id)
-         (let* ((text (substring id (string-length prefix)))
-                (n (string->number text)))
-           ;; Only the spelling emitted by new-action-request names a receipt.
-           (and (exact-integer? n) (> n 0) (<= n %issued)
-                (string=? text (number->string n)) n)))))
+  (and (string? id)
+       ;; Bound caller text before copying or parsing its numeric suffix.
+       (<= (string-length id) %request-id-length)
+       (string-prefix? %receipt-prefix id)
+       (let* ((text (substring id %receipt-prefix-length))
+              (n (string->number text)))
+         ;; Only the spelling emitted by new-action-request names a receipt.
+         (and (exact-integer? n) (> n 0) (<= n %issued)
+              (string=? text (number->string n)) n))))
 
-(define (new-action-request)
-  "Allocates a server-issued receipt ID and returns session/revision preconditions.
-The last 256 allocations are retained. Older IDs remain recognizably expired;
-they cannot execute again. Allocate before transmitting a retryable action."
-  (refresh-revision!)
+(define (allocate-receipt!)
   (set! %issued (+ %issued 1))
   (let ((floor (max 0 (- %issued %receipt-limit))))
     (do ((n (+ %receipt-floor 1) (+ n 1))) ((> n floor))
       (hash-remove! %receipts n))
     (set! %receipt-floor floor))
   (hash-set! %receipts %issued (vector #f #f #f))
-  `((session . ,%session) (revision . ,%revision)
-    (request-id . ,(format #f "~a:~a" %session %issued))))
+  (let ((id (string-append %receipt-prefix (number->string %issued))))
+    (set! %request-id-length (string-length id))
+    id))
 
-(define* (action-status id #:key (session %session))
-  "Returns a stored action result, refreshing asynchronous completion.
-An expired receipt or missing automation token reports outcome-unknown."
+(define (new-action-request)
+  "Allocates a server-issued receipt ID and returns session/revision preconditions.
+The last 256 allocations are retained. Older IDs remain recognizably expired;
+they cannot execute again. Allocate before transmitting a retryable action."
   (refresh-revision!)
+  `((session . ,(string-copy %session)) (revision . ,%revision)
+    (request-id . ,(allocate-receipt!))))
+
+(define (settle-result id value)
+  ;; A pending reply can grow when its status or revision changes.
+  (catch 'ipc-data-error
+    (lambda () (seal-result (result id 'applied value #f)))
+    (lambda (_ code . details)
+      (error-result id code 'result-encoding details))))
+
+(define (observed-action-status id session)
   (let* ((n (receipt-number id)) (entry (and n (hash-ref %receipts n))))
     (cond
      ((not (equal? session %session)) (error-result id 'session-mismatch 'validation '()))
      ((not n) (error-result id 'invalid-request-id 'validation '()))
      ((not entry) (error-result id 'outcome-unknown 'observation '()))
-     ((not (vector-ref entry 1)) (result id 'ready 'null #f))
+     ((not (vector-ref entry 1))
+      (result (string-copy id) 'ready 'null #f (string-copy %session)))
      (else
       (let* ((old (vector-ref entry 1)) (pending (vector-ref entry 2))
              (value (assq-ref old 'value))
@@ -494,22 +559,29 @@ An expired receipt or missing automation token reports outcome-unknown."
               (case pending
                 ((window-disappeared)
                  (and (not (window-group (assq-ref value 'window)))
-                      (result id 'applied value #f)))
+                      (settle-result id value)))
                 ((automation)
                  (let ((state (rust-call-if-bound 'wm-automation-status (assq-ref value 'token))))
                    (cond
                     ((not state) (error-result id 'outcome-unknown 'observation '()))
                     ((eq? (cadr state) 'pending) #f)
-                    ((memq (cadr state) '(done accepted)) (result id 'applied value #f))
+                    ((memq (cadr state) '(done accepted)) (settle-result id value))
                     (else (error-result id 'operation-failed 'observation
                                         `((operation . ,(car state)) (status . ,(cadr state))))))))
                 (else #f))))
         (when updated
           (vector-set! entry 1 updated)
           (vector-set! entry 2 #f))
-        ;; A caller may annotate the returned alist in Scheme. Keep those
-        ;; annotations detached from the authoritative stored receipt.
-        (freeze-result (or updated old)))))))
+        (if (eq? pending 'executing)
+            ;; A hook can observe this provisional receipt before the action returns.
+            (seal-result old)
+            (copy-datum (or updated old))))))))
+
+(define* (action-status id #:key (session %session))
+  "Returns a stored action result, refreshing asynchronous completion.
+An expired receipt or missing automation token reports outcome-unknown."
+  (refresh-revision!)
+  (observed-action-status id session))
 
 (define* (perform-action! name arguments #:key (session %session)
                           (if-revision #f) (request-id #f))
@@ -528,10 +600,11 @@ This procedure never waits or silently retries."
         (unless (rust-call-if-bound 'wm-control-ready?) (fail 'unsupported-context))
         (unless (and (rust-bound? 'ipc-normalize-datum) (rust-bound? 'ipc-print-datum))
           (fail 'serializer-unavailable))
-        (unless id (set! id (assq-ref (new-action-request) 'request-id)))
+        (unless id (set! id (allocate-receipt!)))
         (let ((n (receipt-number id)))
           (unless n (fail 'invalid-request-id))
           (unless (> n %receipt-floor) (fail 'outcome-unknown))
+          (set! id (string-copy id))
           (set! entry (hash-ref %receipts n)))
         ;; Reserve before validation so even a malformed or oversized request
         ;; cannot leave a reusable, apparently unsubmitted receipt. The marker
@@ -560,7 +633,7 @@ This procedure never waits or silently retries."
           (cond
            ((not reserved?)
             (unless (equal? fingerprint (vector-ref entry 0)) (fail 'request-id-conflict))
-            (action-status id #:session session))
+            (observed-action-status id session))
            (else
             (vector-set! entry 0 fingerprint)
             (when validation-error (apply throw validation-error))
@@ -571,6 +644,7 @@ This procedure never waits or silently retries."
             (validate-targets! name
                               (map cons (command-arguments command) positional))
             (vector-set! entry 1 (result id 'pending 'null #f))
+            (vector-set! entry 2 'executing)
             (let* ((compare? (memq (command-procedure command)
                                   (list focus-target! move-target! float-target!
                                         fullscreen-target! layout-target!)))
@@ -604,10 +678,10 @@ This procedure never waits or silently retries."
                      (status (cond (pending? 'pending)
                                    ((and compare? (equal? before (cached-desktop-body))) 'unchanged)
                                    (else 'applied)))
-                     (response (freeze-result (result id status value #f))))
+                     (response (seal-result (result id status value #f))))
                 (vector-set! entry 1 response)
                 (vector-set! entry 2 (and pending? completion))
-                (freeze-result response)))))))
+                (copy-datum response)))))))
       (lambda (key . args)
         (let* ((known? (and (memq key '(control-error command-validation-error ipc-data-error))
                             (pair? args)))
@@ -617,9 +691,31 @@ This procedure never waits or silently retries."
                (response (error-result id code stage details)))
           ;; A conflicting duplicate must not overwrite the original receipt.
           (when (and entry reserved?)
-            (vector-set! entry 1 (freeze-result response))
+            (vector-set! entry 1 response)
             (vector-set! entry 2 #f))
-          response)))))
+          (if (and entry reserved?) (copy-datum response) response))))))
+
+(define (replay-event entry redact?)
+  (catch #t
+    (lambda ()
+      (let* ((port (open-input-string (cadr entry)))
+             (datum (read port)))
+        (and (pair? datum)
+             ;; Journal records normally end at the datum. Use the reader if
+             ;; there is trailing input so comments and whitespace still work.
+             (or (eof-object? (peek-char port)) (eof-object? (read port)))
+             (let* ((name (car datum)) (args (cdr datum))
+                    (payload (if redact? (event-redact-args name args) args)))
+               (and payload
+                    `((sequence . ,(car entry)) (name . ,name)
+                      (arguments . ,(list->vector payload))))))))
+    (lambda _ #f)))
+
+(define (event-page events redact?)
+  (if (or (not events) (null? events))
+      #()
+      (with-fluids ((read-eval? #f))
+        (list->vector (filter-map (lambda (entry) (replay-event entry redact?)) events)))))
 
 (define* (events-since sequence #:key (session %session) (redact? #f))
   "Returns sequenced journal events or an explicit resynchronization gap.
@@ -630,24 +726,7 @@ Query-time lock redaction also applies to events recorded before locking."
          (redact? (or redact? (rust-call-if-bound 'wm-session-locked?)))
          (gap? (or (not (equal? session %session)) (not reply) (assq-ref reply 'gap)))
          (events (and reply (not gap?) (assq-ref reply 'events))))
-    `((schema-version . 1) (session . ,%session)
+    `((schema-version . 1) (session . ,(string-copy %session))
       (sequence . ,(if reply (assq-ref reply 'sequence) 0))
       (gap . ,gap?)
-      (events . ,(list->vector
-                   (filter-map
-                    (lambda (entry)
-                      (catch #t
-                        (lambda ()
-                          (let* ((datum (with-fluids ((read-eval? #f))
-                                          (call-with-input-string (cadr entry)
-                                            (lambda (p)
-                                              (let ((datum (read p)))
-                                                (unless (eof-object? (read p)) (fail 'invalid-event))
-                                                datum)))))
-                                 (name (car datum)) (args (cdr datum))
-                                 (payload (if redact? (event-redact-args name args) args)))
-                            (and payload
-                                 `((sequence . ,(car entry)) (name . ,name)
-                                   (arguments . ,(list->vector payload))))))
-                        (lambda _ #f)))
-                    (or events '())))))))
+      (events . ,(event-page events redact?)))))
