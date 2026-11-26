@@ -24,7 +24,12 @@ while getopts ':t:' option; do
 done
 shift "$((OPTIND - 1))"
 [ "$#" -gt 0 ] || usage_error
-# The sentinel preserves trailing newlines through command substitution.
-text=$(printf '%s.' "$*" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
-text=${text%.}
+text="$*"
+case $text in
+  *\"*|*\\*)
+    # The sentinel preserves trailing newlines through command substitution.
+    text=$(printf '%s.' "$text" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+    text=${text%.}
+    ;;
+esac
 exec "$(dirname "$0")/minde-cmd" "(wm-message \"$text\"$timeout)"

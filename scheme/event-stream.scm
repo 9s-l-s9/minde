@@ -14,10 +14,9 @@
 ;;; -- and handed to the wm-publish-event gsubr, which fans it out. Rust appends
 ;;; the terminating newline.
 ;;;
-;;; Writable-data guarantee: each payload value is passed through
-;;; `ipc-writable-datum' (from ipc-reply.scm), so a live #<...> irritant that
-;;; slipped into a payload is bounded to a string rather than emitted as an
-;;; unparseable line, exactly as the eval reply path guarantees.
+;;; Writable-data guarantee: payload values outside the ordinary scalar path
+;;; pass through `ipc-writable-datum' (from ipc-reply.scm), so a live #<...>
+;;; irritant that slipped into a payload is bounded to a readable string.
 ;;;
 ;;; Every publication is also retained in Rust's bounded event journal, even
 ;;; with no socket subscriber. A snapshot's journal cursor plus events-since
@@ -33,15 +32,24 @@
 
 (use-modules ((minde event-policy) #:prefix events:))
 
+(define (event-writable-payload? payload)
+  (and (list? payload)
+       (let loop ((args payload))
+         (or (null? args)
+             (and (ipc-writable-leaf? (car args)) (loop (cdr args)))))))
+
 (define (event->line name args locked?)
   "Returns the readable one-line s-expression for event NAME with payload ARGS,
-or #f when the event is suppressed under LOCKED?. Each payload value honors the
-writable-data guarantee via ipc-writable-datum."
+or #f when the event is suppressed under LOCKED?. Payload values honor the same
+type and budget checks as ipc-writable-datum."
   (let ((payload (if locked? (events:event-redact-args name args) args)))
     (and payload
          (call-with-output-string
            (lambda (port)
-             (write (cons name (map ipc-writable-datum payload)) port))))))
+             (write (cons name (if (event-writable-payload? payload)
+                                   payload
+                                   (map ipc-writable-datum payload)))
+                    port))))))
 
 (define %session-locked?
   (if (defined? 'wm-session-locked?) wm-session-locked? (lambda () #f)))
