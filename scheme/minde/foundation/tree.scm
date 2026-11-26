@@ -22,10 +22,10 @@
   (second split-second))
 
 (define (tree-leaves tree)
-  (if (leaf? tree)
-      (list tree)
-      (append (tree-leaves (split-first tree))
-              (tree-leaves (split-second tree)))))
+  (let walk ((node tree) (tail '()))
+    (if (leaf? node)
+        (cons node tail)
+        (walk (split-first node) (walk (split-second node) tail)))))
 
 (define (tree-map procedure tree)
   (if (leaf? tree)
@@ -42,11 +42,14 @@
        (tree-fold leaf-procedure split-procedure (split-first tree))
        (tree-fold leaf-procedure split-procedure (split-second tree)))))
 
+(define (valid-split-fields? orientation ratio)
+  (and (memq orientation '(horizontal vertical))
+       (number? ratio) (< 0 ratio 1)))
+
 (define (tree-valid? tree)
   (or (leaf? tree)
       (and (split? tree)
-           (memq (split-orientation tree) '(horizontal vertical))
-           (number? (split-ratio tree)) (< 0 (split-ratio tree) 1)
+           (valid-split-fields? (split-orientation tree) (split-ratio tree))
            (tree-valid? (split-first tree))
            (tree-valid? (split-second tree)))))
 
@@ -60,7 +63,9 @@
   (match sexp
     (('leaf value) (make-leaf value))
     (('split orientation ratio first second)
-     (let ((tree (make-split orientation ratio
-                             (sexp->tree first) (sexp->tree second))))
-       (if (tree-valid? tree) tree (error "invalid split tree" sexp))))
+     (let* ((left (sexp->tree first))
+            (right (sexp->tree second)))
+       (if (valid-split-fields? orientation ratio)
+           (make-split orientation ratio left right)
+           (error "invalid split tree" sexp))))
     (_ (error "invalid split tree" sexp))))

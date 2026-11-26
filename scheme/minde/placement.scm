@@ -46,12 +46,15 @@
 
 (define (normalize-placement-rules rules)
   ;; Canonical matcher order makes equivalent hand-written rules deduplicate.
-  (delete-duplicates
-   (map (lambda (rule)
-          (cons (filter-map (lambda (key) (assq key (car rule)))
-                            '(app-id title legacy))
-                (cdr rule)))
-        rules)))
+  (let ((seen (make-hash-table)))
+    (filter-map
+     (lambda (rule)
+       (let ((canonical (cons (filter-map (lambda (key) (assq key (car rule)))
+                                          '(app-id title legacy))
+                              (cdr rule))))
+         (and (not (hash-ref seen canonical))
+              (begin (hash-set! seen canonical #t) canonical))))
+     rules)))
 
 (define (migrate-placement-rules version rules)
   (unless (and (= version 1) (list? rules)
@@ -103,20 +106,30 @@ Keeps duplicates so diagnostics refer to the original file's rule positions."
                 (or (not title)
                     (and other-title (string-contains other-title title))))))))
 
+(define (shadow-index rules end rule)
+  (let ((locked? (list-ref rule 4)))
+    (let loop ((rest rules) (index 1))
+      (and (not (eq? rest end))
+           (let ((prior (car rest)))
+             (if (and (or (not locked?) (list-ref prior 4))
+                      (matcher-covers? (car prior) (car rule)))
+                 index
+                 (loop (cdr rest) (+ index 1))))))))
+
+(define (shadow-warning index prior)
+  (format #f "placement rule ~a is shadowed for initial placement by earlier rule ~a"
+          index prior))
+
+(define (appended-rule-warning rules rule)
+  (let ((prior (shadow-index rules '() rule)))
+    (and prior (shadow-warning (+ 1 (length rules)) prior))))
+
 (define (placement-rule-warnings rules)
   "Returns diagnostics for rules shadowed during initial placement.
 Unlocked earlier rules do not shadow locked rules at map time."
-  (let loop ((remaining rules) (earlier '()) (index 1) (warnings '()))
-    (if (null? remaining) (reverse warnings)
-        (let* ((rule (car remaining))
-               (shadow (find (lambda (entry)
-                               (let ((prior (cdr entry)))
-                                 (and (or (list-ref prior 4) (not (list-ref rule 4)))
-                                      (matcher-covers? (car prior) (car rule)))))
-                             earlier)))
-          (loop (cdr remaining) (append earlier (list (cons index rule)))
-                (+ index 1)
-                (if shadow
-                    (cons (format #f "placement rule ~a is shadowed for initial placement by earlier rule ~a"
-                                  index (car shadow)) warnings)
+  (let loop ((rest rules) (index 1) (warnings '()))
+    (if (null? rest) (reverse warnings)
+        (let ((prior (shadow-index rules rest (car rest))))
+          (loop (cdr rest) (+ index 1)
+                (if prior (cons (shadow-warning index prior) warnings)
                     warnings))))))

@@ -5,7 +5,7 @@
   #:use-module (srfi srfi-9)
   #:export (make-frame frame-node? frame-x set-frame-x! frame-y set-frame-y!
             frame-w set-frame-w! frame-h set-frame-h!
-            frame-window-ids set-frame-window-ids!
+            frame-window-ids set-frame-window-ids! frame-leaf-list
             frame-current-window set-frame-current-window!
             make-split split-node? split-orientation split-ratio set-split-ratio!
             split-child-a set-split-child-a! split-child-b set-split-child-b!
@@ -24,7 +24,15 @@
   (x frame-x set-frame-x!) (y frame-y set-frame-y!)
   (w frame-w set-frame-w!) (h frame-h set-frame-h!)
   (window-ids frame-window-ids set-frame-window-ids!)
-  (current-window frame-current-window set-frame-current-window!))
+  (current-window frame-current-window set-frame-current-window!)
+  (leaves %frame-leaves set-frame-leaves!))
+
+(define (frame-leaf-list frame)
+  ;; Keep the singleton with its owner so both can be collected together.
+  (or (%frame-leaves frame)
+      (let ((leaves (list frame)))
+        (set-frame-leaves! frame leaves)
+        leaves)))
 
 (define-record-type <split>
   (make-split orientation ratio child-a child-b)

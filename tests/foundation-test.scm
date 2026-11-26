@@ -27,6 +27,13 @@
   (check "tree leaf order" (map leaf-value (tree-leaves decoded)) '(a b))
   (check "tree serialization round trip" (tree->sexp decoded) encoded))
 
+(let ((bad-child '(split diagonal 1/2 (leaf a) (leaf b))))
+  (check "decoder reports the invalid descendant before its parent"
+         (catch 'misc-error
+           (lambda () (sexp->tree (list 'split 'invalid 0 bad-child '(leaf c))))
+           (lambda (key proc message arguments . rest) (car (last-pair arguments))))
+         bad-child))
+
 (check "datum string round trip"
        (string->datum (datum->string '(version 1 (a . b))))
        '(version 1 (a . b)))
@@ -57,7 +64,27 @@
   (hook:add-hook! registry 'event (lambda (_) (error "expected")))
   (hook:run-hook! registry 'event (lambda _ (set! errors (+ errors 1))) 'payload)
   (check "hook survives callback error" seen '(payload))
-  (check "hook reports callback error" errors 1))
+  (check "hook reports callback error" errors 1)
+  (hook:add-hook! registry 'success (lambda () (set! seen '(success))))
+  (hook:run-hook! registry 'success #f)
+  (check "successful hook does not need an error handler" seen '(success)))
+
+(for-each
+ (lambda (registry)
+   (let* ((seen '())
+          (old (lambda () (set! seen (cons 'old seen))))
+          (new (lambda () (set! seen (cons 'new seen))))
+          (change (lambda ()
+                    (hook:remove-hook! registry 'event old)
+                    (hook:add-hook! registry 'event new))))
+     (hook:add-hook! registry 'event old)
+     (hook:add-hook! registry 'event old)
+     (hook:add-hook! registry 'event change)
+     (hook:run-hook! registry 'event error)
+     (check "mutating hook keeps this firing's ordered duplicates" seen '(old old))
+     (hook:run-hook! registry 'event error)
+     (check "next hook firing sees added and removed handlers" seen '(new old old))))
+ (list (hook:make-hook-registry) (cons 'hook-registry '())))
 
 (for-each
  (lambda (case)

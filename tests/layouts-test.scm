@@ -34,7 +34,7 @@
 (when (file-exists? %layouts-file) (delete-file %layouts-file))
 
 (use-modules (minde compositor frames))
-(use-modules (minde layouts))
+(use-modules (minde layouts) (minde compositor model))
 
 ;; ---------------------------------------------------------------------
 ;; Tiny assertion helpers
@@ -147,6 +147,34 @@
 (check "a refused save leaves the file untouched"
        (read-versioned-datum-file %layouts-file 'minde-layouts 1)
        '(("old-user" vsplit 1/2 leaf leaf)))
+
+(let* ((shared (list 'vsplit 1/2 'leaf 'leaf))
+       (spec (list 'hsplit 1/2 shared shared)))
+  (check-true "layout validation accepts a shared subtree" (valid-layout-spec? spec))
+  (apply-layout-spec! spec)
+  (let ((fs (frame-leaves (current-tree))))
+    (check "shared specs build independent frame records"
+           (length (delete-duplicates fs eq?)) 4))
+  (set-car! (cddr shared) spec)
+  (check "layout validation rejects a child cycle" (valid-layout-spec? spec) #f))
+(let ((cyclic-spine (list 'hsplit 1/2 'leaf 'leaf)))
+  (set-cdr! (last-pair cyclic-spine) cyclic-spine)
+  (check "layout validation rejects a cdr cycle" (valid-layout-spec? cyclic-spine) #f))
+
+(update-output-geometry! -11 13 101 79)
+(apply-layout-spec! '(hsplit 1/2 leaf (vsplit 1/2 leaf leaf)))
+(check "dump uses the exact rounded widths and heights on an offset head"
+       (dump-layout-spec) '(hsplit 50/101 leaf (vsplit 40/79 leaf leaf)))
+
+(apply-layout-spec! 'leaf)
+(set-frame-window-ids! (current-frame) '(1 2 1 1 3 4))
+(set-frame-current-window! (current-frame) 4)
+(apply-layout-spec! '(hsplit 1/2 leaf leaf))
+(check "redistribution keeps first occurrences on each leaf and preserves mirrored IDs"
+       (cdr (dump-frames)) '(((4 2 1) (1 3)) (4 1) 0))
+(restore-frames! '((hsplit 1/2 leaf leaf) ((91 4 4)) (91) 8))
+(check "restore preserves duplicate live orphans, pads missing stacks and clamps selection"
+       (cdr (dump-frames)) '(((4 4 2 1 1 3) ()) (4 #f) 1))
 
 (delete-file %layouts-file)
 

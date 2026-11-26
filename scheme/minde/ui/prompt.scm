@@ -63,8 +63,14 @@ current value, allowing this module to run without a compositor."
 
 (define %current #f)
 
-;; Per-prompt histories, most recent first (StumpWM's *input-history*,
-;; in-memory only).
+;; Store entries oldest first so new submissions append and navigation
+;; can index from the end in most-recent-first order.
+(define-record-type <history>
+  (make-history lines length)
+  history?
+  (lines history-lines set-history-lines!)
+  (length history-length set-history-length!))
+
 (define %histories (make-hash-table))
 
 (define (input-active?)
@@ -171,13 +177,17 @@ newlines collapse to spaces since the prompt is a single line."
     (unless (in-comp-matches i)
       (let ((prefix (in-buffer i)))
         (set-in-comp-matches!
-         i (filter (lambda (s) (string-prefix? prefix s)) (completion-candidates)))
+         i (list->vector
+            (filter (lambda (s) (string-prefix? prefix s))
+                    (completion-candidates))))
         (set-in-comp-index! i (if (> dir 0) -1 0))))
-    (let ((matches (in-comp-matches i)))
-      (when (pair? matches)
-        (set-in-comp-index! i (modulo (+ (in-comp-index i) dir) (length matches)))
-        (set-in-buffer! i (list-ref matches (in-comp-index i)))
-        (set-in-cursor! i (string-length (in-buffer i)))))))
+    (let* ((matches (in-comp-matches i))
+           (count (vector-length matches)))
+      (when (> count 0)
+        (let ((index (modulo (+ (in-comp-index i) dir) count)))
+          (set-in-comp-index! i index)
+          (set-in-buffer! i (vector-ref matches index))
+          (set-in-cursor! i (string-length (in-buffer i))))))))
 
 (define (reset-completion!)
   (set-in-comp-matches! %current #f))
@@ -186,17 +196,27 @@ newlines collapse to spaces since the prompt is a single line."
 ;; History
 ;; ---------------------------------------------------------------------
 
-(define (history-ref key) (or (hash-ref %histories key) '()))
-
 (define (history-push! key line)
   (unless (string-null? line)
-    (let ((h (history-ref key)))
-      (unless (and (pair? h) (string=? (car h) line))
-        (hash-set! %histories key (cons line h))))))
+    (let ((history (hash-ref %histories key)))
+      (unless history
+        (set! history (make-history (make-vector 8) 0))
+        (hash-set! %histories key history))
+      (let ((lines (history-lines history))
+            (count (history-length history)))
+        (unless (and (> count 0) (string=? (vector-ref lines (- count 1)) line))
+          (when (= count (vector-length lines))
+            (let ((next (make-vector (* 2 count))))
+              (vector-copy! next 0 lines)
+              (set-history-lines! history next)
+              (set! lines next)))
+          (vector-set! lines count line)
+          (set-history-length! history (+ count 1)))))))
 
 (define (history-move! dir)
   (let* ((i %current)
-         (h (history-ref (in-history-key i)))
+         (history (hash-ref %histories (in-history-key i)))
+         (count (if history (history-length history) 0))
          (pos (+ (in-history-pos i) dir)))
     (when (= (in-history-pos i) -1)
       (set-in-saved! i (in-buffer i)))
@@ -206,9 +226,9 @@ newlines collapse to spaces since the prompt is a single line."
       (set-in-history-pos! i -1)
       (set-in-buffer! i (in-saved i))
       (set-in-cursor! i (string-length (in-buffer i))))
-     ((< pos (length h))
+     ((< pos count)
       (set-in-history-pos! i pos)
-      (set-in-buffer! i (list-ref h pos))
+      (set-in-buffer! i (vector-ref (history-lines history) (- count pos 1)))
       (set-in-cursor! i (string-length (in-buffer i)))))))
 
 ;; ---------------------------------------------------------------------

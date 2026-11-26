@@ -1,7 +1,7 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Structured status schema and atomic publication tests.
 
-(use-modules (ice-9 rdelim) (srfi srfi-1))
+(use-modules (ice-9 ftw) (ice-9 rdelim) (srfi srfi-1))
 
 (define %focused #f)
 (define (wm-place-window . arguments) #t)
@@ -13,7 +13,8 @@
 (define (wm-outputs)
   (set! %output-queries (+ %output-queries 1))
   '((7 0 0 1280 720 "eDP-1")))
-(define (wm-runtime-info) '("winit" "ready" 2 1234))
+(define %uptime 1234)
+(define (wm-runtime-info) (list "winit" "ready" 2 %uptime))
 (define %logs '())
 (define (wm-log message) (set! %logs (cons message %logs)) #t)
 
@@ -26,6 +27,15 @@
   (unless value
     (set! failures (+ failures 1))
     (format #t "FAIL - ~a~%" description)))
+
+(define (check-json-projection description redact?)
+  (let* ((json (current-state-json #:redact? redact?))
+         (prefix "\"generated_at_ms\":")
+         (start (+ (string-contains json prefix) (string-length prefix)))
+         (end (string-index json #\, start))
+         (timestamp (string->number (substring json start end)))
+         (state (current-state #:redact? redact? #:generated-at-ms timestamp)))
+    (check description (string=? json ((@@ (minde status) json-value) state)))))
 
 ;; Resolve paths without touching a live session or a shared /tmp file.
 (let* ((names '("XDG_RUNTIME_DIR" "TMPDIR" "MINDE_STATUS_PATH"))
@@ -63,6 +73,7 @@
 (setenv "MINDE_STATUS_PATH" test-path)
 
 (update-output-geometry! 0 0 1280 720)
+(check-json-projection "schema writer matches generic JSON without focus" #f)
 (handle-window-map! 42 "private title" "secret.app")
 
 (let ((json (current-state-json)))
@@ -80,27 +91,44 @@
   (check "report state omits app id" (not (string-contains redacted "secret.app")))
   (check "report state retains focused id" (string-contains redacted "\"id\":42")))
 
+(let ((title (string-append (make-string 512 #\a) "Grüße \"世界\\\n"
+                            (list->string (map integer->char (iota 32)))
+                            " 🪟" (make-string 512 #\z))))
+  (update-window-title! 42 title "secret.app")
+  (check-json-projection "schema writer matches generic JSON with UTF-8 and escaping" #f)
+  (check-json-projection "schema writer matches generic redacted JSON" #t)
+  (update-window-title! 42 "private title" "secret.app"))
+
 (check "JSON encoder escapes remaining control characters"
        (string=? ((@@ (minde status) json-string)
                   (string #\a (integer->char 8) #\b))
                  "\"a\\u0008b\""))
 
-(for-each
- (lambda (value)
-   (check "bulk JSON strings match the escaping writer"
-          (string=? ((@@ (minde status) json-string) value)
-                    (call-with-output-string
-                     (lambda (port)
-                       ((@@ (minde status) write-escaped-json-string) value port))))))
- (append (list "" "ordinary ASCII title" "Grüße 世界 🪟" "quote\"slash\\")
-         (map (lambda (code) (string #\a (integer->char code) #\b))
-              (iota 32))))
+(check "generic JSON retains arbitrary keys, types, order and escapes"
+       (string=? ((@@ (minde status) json-value)
+                  '(("quote\"slash\\" . #("Grüße 世界 🪟" #t #f null -7 ()))
+                    (duplicate . "first")
+                    (duplicate . "second")))
+                 "{\"quote\\\"slash\\\\\":[\"Grüße 世界 🪟\",true,false,null,-7,{}],\"duplicate\":\"first\",\"duplicate\":\"second\"}"))
+
+(let ((expected (string-append "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007"
+                               "\\u0008\\t\\n\\u000b\\u000c\\r\\u000e\\u000f"
+                               "\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017"
+                               "\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\"")))
+  (check "JSON encoder escapes every control character exactly"
+         (string=? ((@@ (minde status) json-string)
+                    (list->string (map integer->char (iota 32))))
+                   expected)))
 
 (set! %output-queries 0)
 (let ((first-sequence (publish-status!)))
   (check "publication queries its output snapshot once" (= %output-queries 1))
   (check "status file is created" (file-exists? test-path))
+  (set! %uptime (+ %uptime 1))
   (check "unchanged status is not republished" (= first-sequence (publish-status!)))
+  (check "uptime-only changes leave no status publication"
+         (call-with-input-file test-path
+           (lambda (port) (string-contains (read-string port) "\"uptime_ms\":1234"))))
   (call-with-input-file test-path
     (lambda (port)
       (let ((contents (read-string port)))
@@ -146,6 +174,27 @@
        (call-with-input-file test-path
          (lambda (port) (string-contains (read-string port) "44"))))
 
+(let ((sequence (publish-status!)))
+  (update-window-title! 42 "transient title" "secret.app")
+  (check "A to B advances the sequence" (= (publish-status!) (+ sequence 1)))
+  (update-window-title! 42 "changed title" "secret.app")
+  (check "B to A advances the sequence again" (= (publish-status!) (+ sequence 2)))
+  (check "the inverse title change uses the existing timer" (= (length %deferred) 1))
+  (run-deferred!))
+
+(let ((previous (umask #o777)))
+  (dynamic-wind
+    (lambda () #t)
+    (lambda ()
+      (update-window-title! 42 "restrictive umask" "secret.app")
+      (publish-status!)
+      (run-deferred!)
+      (for-each (lambda (path)
+                  (check "status files have exact 0600 under a restrictive umask"
+                         (= (stat:perms (stat path)) #o600)))
+                (list test-path (string-append test-directory "/minde-status"))))
+    (lambda () (umask previous))))
+
 ;; An existing directory at a file destination makes rename fail even when
 ;; the test runs with elevated permissions. Repair that same destination and
 ;; retry without a desktop change, in both immediate and deferred modes.
@@ -168,6 +217,8 @@
      (let ((sequence (publish-status!)))
        (run-deferred!)
        (check "write failure is logged and swallowed" (= (length %logs) (+ logged 1)))
+       (check "failed rename removes its private temporary file"
+              (null? (scandir directory (lambda (name) (string-contains name ".tmp.")))))
        (check "failed write does not arm a retry loop" (null? %deferred))
        (check "retry while still blocked retains the sequence" (= (publish-status!) sequence))
        (run-deferred!)
@@ -198,9 +249,7 @@
                   (equal? inodes (map (lambda (path) (stat:ino (stat path))) (list json-path legacy-path)))))))
      (for-each
       (lambda (path)
-        (when (file-exists? path) (delete-file path))
-        (let ((temporary (string-append path ".tmp." (number->string (getpid)))))
-          (when (file-exists? temporary) (delete-file temporary))))
+        (when (file-exists? path) (delete-file path)))
       (list json-path legacy-path))
      (rmdir directory)))
  '((#f "status.json" #f) (#f "minde-status" #f)
@@ -260,6 +309,9 @@
 (let ((legacy-path (string-append test-directory "/minde-status")))
   (when (file-exists? legacy-path) (delete-file legacy-path)))
 (when (file-exists? test-directory) (rmdir test-directory))
+
+(mark-dynamic! (current-group))
+(check-json-projection "schema writer matches generic JSON for a dynamic layout" #f)
 
 (if (zero? failures)
     (format #t "all status tests passed~%")
