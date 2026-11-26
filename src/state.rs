@@ -416,7 +416,7 @@ pub struct MindeState {
         smithay::wayland::image_capture_source::OutputCaptureSourceState,
     pub image_copy_capture_state: smithay::wayland::image_copy_capture::ImageCopyCaptureState,
     pub capture_sessions: Vec<smithay::wayland::image_copy_capture::Session>,
-    pub pending_captures: Vec<crate::handlers::screencopy::PendingCapture>,
+    pub pending_captures: crate::handlers::screencopy::PendingCaptures,
     pub capture_cache: crate::handlers::screencopy::CaptureCache,
 
     /// Active `wlr-gamma-control-unstable-v1` controls, one per output
@@ -450,7 +450,10 @@ pub struct MindeState {
     /// render surface instead).
     pub winit_powered_off: bool,
     /// Coalesced wake-up for the nested backend; absent on DRM.
-    pub winit_redraw_ping: Option<smithay::reexports::calloop::ping::Ping>,
+    pub winit_redraw_ping: Option<(
+        smithay::output::Output,
+        smithay::reexports::calloop::ping::Ping,
+    )>,
 
     /// `zwp_pointer_constraints_v1` global state (pointer lock/confinement)
     /// and `zwp_relative_pointer_manager_v1` global state (raw relative
@@ -830,7 +833,7 @@ impl MindeState {
             output_capture_source_state,
             image_copy_capture_state,
             capture_sessions: Vec::new(),
-            pending_captures: Vec::new(),
+            pending_captures: Default::default(),
             capture_cache: Default::default(),
             gamma_controls: Default::default(),
             foreign_toplevel,
@@ -1445,16 +1448,13 @@ impl MindeState {
         if size.w <= 0 || size.h <= 0 {
             return fail(token);
         }
-        self.pending_captures
-            .push(crate::handlers::screencopy::PendingCapture::new(
-                output,
-                crate::handlers::screencopy::CaptureFrame::File { destination, token },
-                false,
-                origin,
-                size,
-            ));
-        // Captures are satisfied by the next composite; make sure one runs.
-        self.schedule_redraw();
+        self.enqueue_capture(crate::handlers::screencopy::PendingCapture::new(
+            output,
+            crate::handlers::screencopy::CaptureFrame::File { destination, token },
+            false,
+            origin,
+            size,
+        ));
     }
 
     /// Warps the pointer to a global logical position (clamped to the

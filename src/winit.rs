@@ -105,7 +105,7 @@ pub fn init_winit(
     let last_redraw = Rc::new(Cell::new(Instant::now()));
     let interval = Duration::from_nanos(1_000_000_000 / 60);
     let (ping, source) = make_ping()?;
-    state.winit_redraw_ping = Some(ping);
+    state.winit_redraw_ping = Some((output.clone(), ping));
     let redraw_backend = backend.clone();
     let redraw_pending = pending.clone();
     let redraw_time = last_redraw.clone();
@@ -139,6 +139,7 @@ pub fn init_winit(
     // Persistent buffers for the 4 border edges (stable element ids keep
     // damage tracking incremental).
     let mut border_buffers = BorderBuffers::default();
+    let mut cursor_visible = None;
 
     event_loop
         .handle()
@@ -183,7 +184,7 @@ pub fn init_winit(
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
                     if let Err((stage, error)) = render_frame(
-                        &mut backend, state, &output, &mut damage_tracker, &mut border_buffers,
+                        &mut backend, state, &output, &mut damage_tracker, &mut border_buffers, &mut cursor_visible,
                     ) {
                         // Rendering can advance the damage history before a
                         // failed swap. The replacement EGL surface needs a
@@ -226,8 +227,12 @@ fn render_frame(
     output: &Output,
     damage_tracker: &mut OutputDamageTracker,
     border_buffers: &mut BorderBuffers,
+    cursor_visible: &mut Option<bool>,
 ) -> Result<(), (&'static str, SwapBuffersError)> {
-    backend.window().set_cursor_visible(!state.locked);
+    if *cursor_visible != Some(!state.locked) {
+        backend.window().set_cursor_visible(!state.locked);
+        *cursor_visible = Some(!state.locked);
+    }
     if state.locked || !state.output_enabled(output) || state.winit_powered_off {
         // Locks take precedence over disabled/DPMS-off outputs. Draw only the
         // lock surface, or solid black until one exists. An unlocked disabled
@@ -302,6 +307,7 @@ fn render_frame(
             &mut *renderer,
             output,
             output_geo,
+            crate::state::output_has_fullscreen(&state.space, output_geo),
             (0, 0).into(),
             scale,
             &state.space,
@@ -323,18 +329,17 @@ fn render_frame(
             )
             .map_err(|error| ("render", render_error(error)))?
             .damage
-            .cloned()
     };
     // Submit only what changed (tracked against the buffer
     // age); an unchanged scene skips the swap entirely.
     if let Some(damage) = damage {
         backend
-            .submit(Some(&damage))
+            .submit(Some(damage))
             .map_err(|error| ("submit", error))?;
     }
 
     // Update shared capture images and satisfy queued buffers for this output.
-    if !state.pending_captures.is_empty() {
+    if !state.pending_captures.for_output(output).is_empty() {
         let time = Clock::<Monotonic>::new().now();
         crate::handlers::screencopy::satisfy_output_captures(
             backend.renderer(),
@@ -360,7 +365,7 @@ fn render_frame(
     let frames = crate::frame_callbacks::FrameCallbacks::new(&state.space, output, |o| {
         state.output_can_render(o)
     });
-    if frames.send_visible(output, now) {
+    if frames.send_visible(output, now, &state.parked_frames) {
         state.parked_frames.schedule(&state.handle, now);
     }
 

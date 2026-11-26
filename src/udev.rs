@@ -75,7 +75,7 @@ use smithay::{
     },
     desktop::utils::{
         OutputPresentationFeedback, surface_presentation_feedback_flags_from_states,
-        surface_primary_scanout_output, update_surface_primary_scanout_output,
+        update_surface_primary_scanout_output,
     },
     output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -144,6 +144,30 @@ const SUPPORTED_FORMATS: &[Fourcc] = &[
     Fourcc::Argb8888,
 ];
 
+enum RedrawTargets<'a> {
+    All,
+    Outputs(&'a [Output]),
+    Cursor(&'a [Point<f64, Logical>]),
+}
+
+impl RedrawTargets<'_> {
+    fn includes(
+        &self,
+        output: &Output,
+        geometry: impl FnOnce() -> Option<smithay::utils::Rectangle<i32, Logical>>,
+    ) -> bool {
+        if let Self::Outputs(outputs) = self
+            && !outputs.contains(output)
+        {
+            return false;
+        }
+        geometry().is_some_and(|geo| match self {
+            Self::Cursor(points) => points.iter().any(|p| geo.to_f64().contains(*p)),
+            _ => true,
+        })
+    }
+}
+
 /// Where an output's repaint loop stands. Transitions live in
 /// `schedule_redraw` (dirtying), `render_now` (rendering), `frame_finish`
 /// (vblank) and the two timer callbacks; see the module docs.
@@ -163,6 +187,16 @@ enum RedrawState {
 }
 
 impl RedrawState {
+    /// Coalesce damage while a repaint or flip is already pending.
+    fn request(&mut self, dirty: &mut bool, paused: bool) -> bool {
+        *dirty = true;
+        if !paused && matches!(self, Self::Idle) {
+            *self = Self::Scheduled;
+            return true;
+        }
+        false
+    }
+
     /// Consume only the watchdog belonging to the completed flip. A forced
     /// repaint may already have replaced it with a timer or idle callback.
     fn finish_vblank(&mut self) -> Option<RegistrationToken> {
@@ -1747,30 +1781,43 @@ impl MindeState {
     /// overlays, output configuration, queued captures. Wakes winit through its
     /// coalescing ping source.
     pub fn schedule_redraw(&mut self) {
-        self.schedule_redraw_where(|_, _| true);
+        self.schedule_redraw_targets(RedrawTargets::All);
     }
 
     /// Like [`schedule_redraw`](Self::schedule_redraw), but only for the
     /// outputs whose geometry contains one of `points` -- the pointer's old
     /// and new location on motion, or its location on a cursor image change.
     pub fn schedule_redraw_at(&mut self, points: &[Point<f64, Logical>]) {
-        self.schedule_redraw_where(|_, geo| points.iter().any(|p| geo.to_f64().contains(*p)));
+        self.schedule_redraw_targets(RedrawTargets::Cursor(points));
     }
 
     /// A content commit can affect only its current and previous outputs.
     /// Do not wake the nested backend for an empty (hidden) surface footprint.
     pub(crate) fn schedule_redraw_outputs(&mut self, outputs: &[Output]) {
         if !outputs.is_empty() {
-            self.schedule_redraw_where(|output, _| outputs.contains(output));
+            self.schedule_redraw_targets(RedrawTargets::Outputs(outputs));
         }
     }
 
-    fn schedule_redraw_where(
-        &mut self,
-        mut wanted: impl FnMut(&Output, smithay::utils::Rectangle<i32, Logical>) -> bool,
-    ) {
-        if let Some(ping) = &self.winit_redraw_ping {
-            ping.ping();
+    fn schedule_redraw_targets(&mut self, targets: RedrawTargets<'_>) {
+        if let Some((output, ping)) = &self.winit_redraw_ping {
+            let wake = match targets {
+                RedrawTargets::All => true,
+                RedrawTargets::Outputs(outputs) => outputs.contains(output),
+                // The host paints the unlocked pointer. Move grabs and
+                // surface commits schedule their own desktop damage.
+                RedrawTargets::Cursor(_) => {
+                    self.locked
+                        || self
+                            .pending_captures
+                            .for_output(output)
+                            .iter()
+                            .any(|c| c.draw_cursor)
+                }
+            };
+            if wake {
+                ping.ping();
+            }
         }
         let Some(udev) = self.udev_data.as_mut() else {
             return;
@@ -1782,15 +1829,9 @@ impl MindeState {
                 let Some(surface) = entry.surface.as_mut() else {
                     continue;
                 };
-                let Some(geo) = self.space.output_geometry(&entry.output) else {
-                    continue;
-                };
-                if !wanted(&entry.output, geo) {
-                    continue;
-                }
-                surface.dirty = true;
-                if !paused && matches!(surface.redraw, RedrawState::Idle) {
-                    surface.redraw = RedrawState::Scheduled;
+                if targets.includes(&entry.output, || self.space.output_geometry(&entry.output))
+                    && surface.redraw.request(&mut surface.dirty, paused)
+                {
                     to_schedule.push((*node, *crtc));
                 }
             }
@@ -1840,6 +1881,13 @@ impl MindeState {
         if surface.dirty {
             self.render_now(node, crtc);
         }
+    }
+
+    /// wlr advertises a single fixed format when the primary renderer is available.
+    pub(crate) fn dmabuf_capture_available(&mut self) -> bool {
+        self.udev_data
+            .as_mut()
+            .is_some_and(|udev| udev.gpus.single_renderer(&udev.primary_gpu).is_ok())
     }
 
     /// Dmabuf capture constraints for `ext-image-copy-capture-v1`: the
@@ -2284,7 +2332,7 @@ impl MindeState {
         let interval = refresh_interval(&output);
 
         let started = std::time::Instant::now();
-        let captures = self.pending_captures.len();
+        let captures = self.pending_captures.for_output(&output).len();
         let rendered = self.render_surface(node, crtc);
         crate::timing::record_with(crate::timing::Probe::Render, started, || {
             let outcome = match &rendered {
@@ -2470,6 +2518,7 @@ impl MindeState {
             &mut renderer,
             &output,
             output_geo,
+            crate::state::output_has_fullscreen(&self.space, output_geo),
             (0, 0).into(),
             scale,
             &self.space,
@@ -2500,64 +2549,28 @@ impl MindeState {
                 _ => SwapBuffersError::AlreadySwapped,
             })?;
 
-        // wp-presentation-time: collect the feedback owed to every surface
-        // scanned out on this output. `update_surface_primary_scanout_output`
-        // records which output each surface landed on (needed by
-        // `surface_primary_scanout_output`), and the render report flags
-        // zero-copy scanout. The feedback rides along as the queued frame's
-        // user-data and is delivered on the matching vblank in `frame_finish`.
-        // `output_scene_elements` released its layer-map guard; open one here
-        // for the feedback and frame-callback walks (a second guard on the
-        // same output panics -- see the frame-callback NOTE below).
+        // The feedback walk visits the window/layer tree and its popups.
+        // Select each surface's primary output while collecting its feedback.
         let layer_map = smithay::desktop::layer_map_for_output(&output);
         let mut presentation_feedback = OutputPresentationFeedback::new(&output);
-        // Use the cached membership directly: querying outputs_for_element
-        // for each window repeatedly scans Space and allocates a Vec.
+        let primary = |surface: &_, states: &_| {
+            update_surface_primary_scanout_output(
+                surface,
+                &output,
+                states,
+                None,
+                &render_result.states,
+                default_primary_scanout_output_compare,
+            )
+        };
+        let flags = |surface: &_, _: &_| {
+            surface_presentation_feedback_flags_from_states(surface, None, &render_result.states)
+        };
         for window in self.space.elements_for_output(&output) {
-            window.with_surfaces(|surface, states| {
-                update_surface_primary_scanout_output(
-                    surface,
-                    &output,
-                    states,
-                    None,
-                    &render_result.states,
-                    default_primary_scanout_output_compare,
-                );
-            });
-            window.take_presentation_feedback(
-                &mut presentation_feedback,
-                surface_primary_scanout_output,
-                |surface, _| {
-                    surface_presentation_feedback_flags_from_states(
-                        surface,
-                        None,
-                        &render_result.states,
-                    )
-                },
-            );
+            window.take_presentation_feedback(&mut presentation_feedback, primary, flags);
         }
-        for layer_surface in layer_map.layers() {
-            layer_surface.with_surfaces(|surface, states| {
-                update_surface_primary_scanout_output(
-                    surface,
-                    &output,
-                    states,
-                    None,
-                    &render_result.states,
-                    default_primary_scanout_output_compare,
-                );
-            });
-            layer_surface.take_presentation_feedback(
-                &mut presentation_feedback,
-                surface_primary_scanout_output,
-                |surface, _| {
-                    surface_presentation_feedback_flags_from_states(
-                        surface,
-                        None,
-                        &render_result.states,
-                    )
-                },
-            );
+        for layer in layer_map.layers() {
+            layer.take_presentation_feedback(&mut presentation_feedback, primary, flags);
         }
 
         let queued = !render_result.is_empty;
@@ -2579,7 +2592,7 @@ impl MindeState {
 
         // Only the selected rendering output services parked windows.
         let now = self.start_time.elapsed();
-        if frame_callbacks.send_visible(&output, now) {
+        if frame_callbacks.send_visible(&output, now, &self.parked_frames) {
             self.parked_frames.schedule(&self.handle, now);
         }
         // Layer surfaces need frame callbacks too, or clients like fuzzel
@@ -2605,7 +2618,7 @@ impl MindeState {
         // live guards on the same output's RefCell panic (see the frame-
         // callback NOTE above).
         drop(layer_map);
-        if !self.pending_captures.is_empty() {
+        if !self.pending_captures.for_output(&output).is_empty() {
             let time = Clock::<Monotonic>::new().now();
             crate::handlers::screencopy::satisfy_output_captures(
                 &mut renderer,
@@ -2647,6 +2660,217 @@ mod tests {
                 serial_number: "1".into(),
             },
         )
+    }
+
+    #[test]
+    fn fused_feedback_selects_the_same_surfaces_and_zero_copy_flags() {
+        use crate::frame_callbacks::tests::TestSurfaceTree;
+        use smithay::{
+            backend::renderer::element::{
+                RenderElementPresentationState as Stage, RenderElementState, RenderElementStates,
+            },
+            desktop::utils::{
+                surface_primary_scanout_output, take_presentation_feedback_surface_tree,
+                with_surfaces_surface_tree,
+            },
+        };
+        let trees = [TestSurfaceTree::new(), TestSurfaceTree::new()];
+        let heads = [monitor(), monitor()];
+        for head in &heads {
+            head.change_current_state(Some(wl(200, 150, 60_000)), None, None, None);
+        }
+        // Move the direct scanout from A to B, then occlude the tree on A.
+        for (head, areas) in [
+            (&heads[0], [100, 12, 0]),
+            (&heads[1], [400, 0, 3]),
+            (&heads[0], [0, 0, 0]),
+        ] {
+            let [legacy, fused] = std::array::from_fn(|variant| {
+                let tree = &trees[variant];
+                let mut states = RenderElementStates::default();
+                for (surface, area) in tree.surfaces.iter().zip(areas) {
+                    if area != 0 {
+                        states.states.insert(
+                            surface.into(),
+                            RenderElementState {
+                                visible_area: area,
+                                presentation_state: if area >= 100 {
+                                    Stage::ZeroCopy
+                                } else {
+                                    Stage::Rendering { reason: None }
+                                },
+                                needs_capture: false,
+                            },
+                        );
+                    }
+                }
+                let root = &tree.surfaces[0];
+                let primary = |surface: &_, data: &_| {
+                    update_surface_primary_scanout_output(
+                        surface,
+                        head,
+                        data,
+                        None,
+                        &states,
+                        default_primary_scanout_output_compare,
+                    )
+                };
+                let visits = std::cell::Cell::new(0);
+                if variant == 0 {
+                    with_surfaces_surface_tree(root, |surface, data| {
+                        visits.set(visits.get() + 1);
+                        primary(surface, data);
+                    });
+                }
+                let mut selected = Vec::new();
+                let mut flags = Vec::new();
+                take_presentation_feedback_surface_tree(
+                    root,
+                    &mut OutputPresentationFeedback::new(head),
+                    |surface, data| {
+                        visits.set(visits.get() + 1);
+                        let output = if variant == 0 {
+                            surface_primary_scanout_output(surface, data)
+                        } else {
+                            primary(surface, data)
+                        };
+                        selected.push(output.clone());
+                        output
+                    },
+                    |surface, _| {
+                        let kind =
+                            surface_presentation_feedback_flags_from_states(surface, None, &states);
+                        flags.push((
+                            tree.surfaces.iter().position(|s| s == surface).unwrap(),
+                            kind,
+                        ));
+                        kind
+                    },
+                );
+                (selected, flags, visits.get())
+            });
+            assert_eq!(legacy.0, fused.0);
+            assert_eq!(legacy.1, fused.1);
+            assert_eq!((legacy.2, fused.2), (6, 3));
+        }
+    }
+
+    struct CaptureReplay {
+        space: smithay::desktop::Space<smithay::desktop::Window>,
+        outputs: [Output; 3],
+    }
+
+    impl CaptureReplay {
+        fn new() -> Self {
+            let mut space = smithay::desktop::Space::default();
+            let outputs = std::array::from_fn(|i| {
+                let output = monitor();
+                output.change_current_state(Some(wl(200, 150, 60_000)), None, None, None);
+                space.map_output(&output, (200 * i as i32, 0));
+                output
+            });
+            Self { space, outputs }
+        }
+
+        // One recording request per dispatch, and one independent commit
+        // on the second head in the middle of the recording.
+        fn run(&self, targeted: bool) -> ([usize; 3], usize) {
+            let mut attempts = [0; 3];
+            let mut geometry_reads = 0;
+            for frame in 0..1000 {
+                let mut states = [RedrawState::Idle, RedrawState::Idle, RedrawState::Idle];
+                let mut dirty = [false; 3];
+                let mut schedule = |targets: RedrawTargets<'_>| {
+                    for (i, output) in self.outputs.iter().enumerate() {
+                        let mut geometry = || {
+                            geometry_reads += 1;
+                            self.space.output_geometry(output)
+                        };
+                        let selected = if targeted {
+                            targets.includes(output, geometry)
+                        } else {
+                            // The old scheduler fetched every head's geometry
+                            // before consulting the all/explicit predicate.
+                            geometry().is_some()
+                                && match targets {
+                                    RedrawTargets::All => true,
+                                    RedrawTargets::Outputs(outputs) => outputs.contains(output),
+                                    RedrawTargets::Cursor(_) => unreachable!(),
+                                }
+                        };
+                        if selected && states[i].request(&mut dirty[i], false) {
+                            attempts[i] += 1;
+                        }
+                    }
+                };
+                schedule(if targeted {
+                    RedrawTargets::Outputs(std::slice::from_ref(&self.outputs[0]))
+                } else {
+                    RedrawTargets::All
+                });
+                if frame == 500 {
+                    schedule(RedrawTargets::Outputs(std::slice::from_ref(
+                        &self.outputs[1],
+                    )));
+                }
+            }
+            (attempts, geometry_reads)
+        }
+    }
+
+    #[test]
+    fn capture_targeting_preserves_independent_damage_and_coalesces_pending_flips() {
+        let replay = CaptureReplay::new();
+        assert_eq!(replay.run(false), ([1000, 1000, 1000], 3003));
+        assert_eq!(replay.run(true), ([1000, 1, 0], 1001));
+
+        // Parked/disabled heads have no OutputSurface. For a live target
+        // already awaiting vblank, preserve the flip and just mark it dirty.
+        let event_loop = EventLoop::<()>::try_new().unwrap();
+        let watchdog = event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, _| {
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        let mut state = RedrawState::WaitingForVblank { watchdog };
+        let mut dirty = false;
+        assert!(!state.request(&mut dirty, false));
+        assert!(dirty);
+        assert_eq!(state.finish_vblank(), Some(watchdog));
+    }
+
+    #[test]
+    #[ignore = "GPU-free capture scheduling benchmark"]
+    fn measure_capture_scheduling() {
+        let replay = CaptureReplay::new();
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for variant in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                let (attempts, reads) = std::hint::black_box(&replay).run(variant == 1);
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(
+                    (attempts, reads),
+                    if variant == 0 {
+                        ([1000, 1000, 1000], 3003)
+                    } else {
+                        ([1000, 1, 0], 1001)
+                    }
+                );
+                if round >= 2 {
+                    samples[variant].push(elapsed);
+                }
+            }
+        }
+        let median = samples.map(|mut ns| {
+            ns.sort_unstable();
+            (ns[4] + ns[5]) as f64 / 2000.0
+        });
+        eprintln!(
+            "capture scheduling, 1000 requests + 1 independent commit, median µs/batch: {:.2} -> {:.2}, render attempts 3000 -> 1001, geometry reads 3003 -> 1001",
+            median[0], median[1]
+        );
     }
 
     #[test]
