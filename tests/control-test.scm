@@ -1,7 +1,8 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Exercise the public control loop against real Scheme policy and Rust fakes.
 
-(use-modules (srfi srfi-1))
+(use-modules (srfi srfi-1) (rnrs bytevectors)
+             ((rnrs base) #:select (vector-map)))
 (define %placements (make-hash-table))
 (define %focused #f)
 (define %closed '())
@@ -29,7 +30,15 @@
 (define (wm-log text) #t)
 (define (wm-output-geometry) '(0 0 1280 720))
 (define %outputs '((0 0 0 1280 720 "headless")))
-(define (wm-outputs) %outputs)
+(define %output-reads 0)
+(define (wm-outputs)
+  (set! %output-reads (+ %output-reads 1))
+  %outputs)
+(define %metadata (make-hash-table))
+(define %metadata-reads 0)
+(define (wm-window-title id)
+  (set! %metadata-reads (+ %metadata-reads 1))
+  (hashv-ref %metadata id))
 (define %geometry-reads 0)
 (define (wm-window-geometry id)
   (set! %geometry-reads (+ %geometry-reads 1))
@@ -459,6 +468,33 @@
     (check "annotating queried receipt cannot mutate stored value"
            (assq-ref (action-status id) 'value) expected)))
 
+(let* ((request (new-action-request))
+       (id (assq-ref request 'request-id))
+       (ready (action-status id)))
+  (string-set! (assq-ref request 'session) 0 #\X)
+  (string-set! (assq-ref ready 'request-id) 0 #\X)
+  (string-set! (assq-ref ready 'session) 0 #\X)
+  (check "receipt allocation and ready replies own their strings"
+         (status (action-status id)) 'ready))
+
+;; A sealed receipt owns strings and bytevectors from both the command and callers.
+(define mutable-result (vector (string-copy "title") (u8-list->bytevector '(1 2))))
+(register-command! 'mutable-result! (lambda () mutable-result)
+ #:parameters '() #:category 'test #:summary "Return mutable wire data")
+(let* ((reply (act 'mutable-result! '()))
+       (id (assq-ref reply 'request-id))
+       (value (assq-ref reply 'value)))
+  (string-set! (vector-ref mutable-result 0) 0 #\M)
+  (bytevector-u8-set! (vector-ref mutable-result 1) 0 9)
+  (string-set! (assq-ref reply 'session) 0 #\X)
+  (string-set! (vector-ref value 0) 0 #\X)
+  (bytevector-u8-set! (vector-ref value 1) 0 8)
+  (let ((polled (assq-ref (action-status id) 'value)))
+    (check "stored receipt owns mutable command and reply data" polled '#("title" #vu8(1 2)))
+    (bytevector-u8-set! (vector-ref polled 1) 1 7)
+    (check "settled polls detach bytevectors" (assq-ref (action-status id) 'value)
+           '#("title" #vu8(1 2)))))
+
 ;; Hooks can alter context during focus; do not split the replacement group.
 (switch-to-group! " I ")
 (split-frame-horizontal!)
@@ -543,10 +579,16 @@
 (check "session mismatch supplies no potentially misapplied events"
        (assq-ref (events-since 0 #:session "other") 'events) '#())
 (define %reader-effect? #f)
-(set! %journal '((1 "#.(begin (set! %reader-effect? #t) '(focus-window 1))")))
-(set! %cursor 1)
-(with-fluids ((read-eval? #t)) (events-since 0))
-(check "replaying event data never invokes read-time evaluation" %reader-effect? #f)
+(set! %journal '((1 "#.(begin (set! %reader-effect? #t) '(focus-window 1))")
+                  (2 "(focus-window 2) (focus-window 3)")
+                  (3 "(focus-window 4) ; trailing comment")
+                  (4 "(focus-window 5)")))
+(set! %cursor 4)
+(let ((page (with-fluids ((read-eval? #t)) (events-since 0))))
+  (check "replaying event data never invokes read-time evaluation" %reader-effect? #f)
+  (check "a malformed entry does not hide later valid events"
+         (vector-map (lambda (e) (assq-ref e 'sequence)) (assq-ref page 'events))
+         '#(3 4)))
 
 ;; Aliases must not execute a mutation, reserve its receipt, or retain bulk
 ;; caller text. A later canonical submission and replay still execute once.
@@ -639,6 +681,38 @@
   (check-true "snapshot mutation cannot corrupt cached window facts"
               (not (equal? (vector-ref (assq-ref snapshot 'windows) 0)
                            (vector-ref (assq-ref (desktop-snapshot) 'windows) 0)))))
+(let ((app-id (string-copy "live.app")))
+  (hashv-set! %metadata 20 (cons "" app-id))
+  (note-desktop-change!)
+  (let* ((metadata-before %metadata-reads)
+         (geometry-before %geometry-reads)
+         (outputs-before %output-reads)
+         (snapshot (desktop-snapshot))
+         (windows (assq-ref snapshot 'windows)))
+    (check "cold snapshots sample outputs once" (- %output-reads outputs-before) 1)
+    (check "cold snapshots read metadata once per window"
+           (- %metadata-reads metadata-before) (vector-length windows))
+    (check "cold snapshots only read geometry for visible window records"
+           (- %geometry-reads geometry-before)
+           (count (lambda (w) (assq-ref w 'visible)) (vector->list windows)))
+    (check "empty live title falls back to live app ID" (assq-ref (window 20) 'title) "live.app")
+    (string-set! app-id 0 #\X)
+    (check "cached metadata owns its strings" (assq-ref (window 20) 'app-id) "live.app"))
+  (rename-window! "local rename")
+  (let ((w (window 20)))
+    (check "title override wins over live metadata" (assq-ref w 'title) "local rename")
+    (check "title override does not hide live app ID" (assq-ref w 'app-id) "Xive.app")))
+(let* ((procedure (command-procedure (command-ref 'windows)))
+       (projected (assq-ref (procedure) 'windows))
+       (expected (assq-ref (desktop-snapshot) 'windows)))
+  (check "narrow windows projection matches desktop" projected expected)
+  (vector-set! projected 0 'changed)
+  (check "narrow windows projection detaches caller mutations"
+         (assq-ref (procedure) 'windows) expected)
+  (set! %locked? #t)
+  (check "narrow windows projection also redacts under lock"
+         (assq-ref (procedure) 'windows) (assq-ref (desktop-snapshot) 'windows))
+  (set! %locked? #f))
 (let ((before (desktop-snapshot)))
   (create-group-in-background! "cache-background")
   (check "background group creation invalidates cached facts"

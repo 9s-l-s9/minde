@@ -37,9 +37,12 @@ same-named saved layouts on load. Does not persist; see save-layout!."
   (set! %defined-layout-names (cons name (delete name %defined-layout-names)))
   (register-layout! name spec))
 
+;; Internal read-only enumeration for the control snapshot.
+(define (layout-entries) %layouts)
+
 (define (layout-names)
   "Returns registered layout names in stable insertion order."
-  (map car %layouts))
+  (map car (layout-entries)))
 
 (define (layout-spec name)
   "Returns the frame-tree specification registered as NAME, or #f."

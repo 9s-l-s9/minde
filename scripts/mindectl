@@ -313,7 +313,7 @@ A11Y_HELP
                     exit 1
                 }
                 exec "$GUILE" -q --no-auto-compile -c "$client_prelude"'
-                  (use-modules (ice-9 rdelim))
+                  (use-modules (ice-9 binary-ports) (ice-9 textual-ports) (rnrs bytevectors))
                   (let* ((args (cdr (member "--" (command-line))))
                          (ipc-path (car args))
                          (events-path (cadr args))
@@ -321,46 +321,84 @@ A11Y_HELP
                          (events (and (unix-socket? events-path)
                                       (false-if-exception
                                        (connect-private events-path))))
-                         (interval (if events 2 1)))
+                         (event-buffer (and events (make-bytevector 8192)))
+                         (interval (if events 2 1))
+                         (next-poll 0)
+                         (last-file #f)
+                         (last-bytes #f))
+                    (define (microseconds)
+                      (quotient (* (get-internal-real-time) 1000000)
+                                internal-time-units-per-second))
+                    (define (same-file? current previous)
+                      (and previous
+                           (= (stat:dev current) (stat:dev previous))
+                           (= (stat:ino current) (stat:ino previous))
+                           (= (stat:size current) (stat:size previous))
+                           (= (stat:mtime current) (stat:mtime previous))
+                           (= (stat:mtimensec current) (stat:mtimensec previous))
+                           (= (stat:ctime current) (stat:ctime previous))
+                           (= (stat:ctimensec current) (stat:ctimensec previous))))
                     (define (current-status)
                       (false-if-exception
                        (call-with-input-file status-path
                          (lambda (port)
-                           (let ((text (read-string port)))
-                             (and (string? text)
-                                  (not (string-null? text))
-                                  (string-trim-right text #\newline)))))))
+                           (let* ((opened (stat port))
+                                  (bytes (get-bytevector-all port)))
+                             ;; A rename may race the path stat. Remember the
+                             ;; file we actually read, even if it was empty.
+                             (set! last-file opened)
+                             (and (bytevector? bytes)
+                                  (not (and last-bytes (bytevector=? bytes last-bytes)))
+                                  (let ((text (call-with-input-bytevector bytes
+                                                (lambda (input)
+                                                  (set-port-encoding! input (port-encoding port))
+                                                  (set-port-conversion-strategy!
+                                                   input (port-conversion-strategy port))
+                                                  (get-string-all input)))))
+                                    (set! last-bytes bytes)
+                                    (and (string? text)
+                                         (not (string-null? text))
+                                         (string-trim-right text #\newline)))))))))
                     (define (emit-if-changed last)
                       (let ((current (current-status)))
                         (if (and current (not (equal? current last)))
                             (begin (display current) (newline) (force-output)
                                    current)
                             last)))
+                    (define (poll-status last)
+                      (set! next-poll (+ (microseconds) (* interval 1000000)))
+                      (emit-if-changed last))
                     ;; An event line arrives from the sync path, but the
                     ;; compositor writes status.json from a deferred timer
-                    ;; a moment later; reading at once would re-emit the
-                    ;; previous document and leave the real change to the
-                    ;; safety poll.  Give the write up to 300 ms to land.
+                    ;; a moment later. Give the write up to 300 ms to land
+                    ;; and re-read only when the file metadata changes.
                     (define (emit-after-event last)
                       (let retry ((left 12))
-                        (let ((now (emit-if-changed last)))
+                        (let ((now (if (>= (microseconds) next-poll)
+                                       (poll-status last)
+                                       (let ((current (false-if-exception (stat status-path))))
+                                         (if (and current (not (same-file? current last-file)))
+                                             (emit-if-changed last)
+                                             last)))))
                           (if (or (not (eq? now last)) (zero? left))
                               now
                               (begin (usleep 25000) (retry (- left 1)))))))
-                    (let loop ((last (emit-if-changed #f)))
+                    (let loop ((last (poll-status #f)))
                       (when (unix-socket? ipc-path)
                         (if events
-                            (let ((ready (car (select (list events) (quote ())
-                                                      (quote ()) interval))))
-                              (when (and (pair? ready)
-                                         (eof-object? (read-line events)))
-                                (exit 0))
-                              (loop (if (pair? ready)
-                                        (emit-after-event last)
-                                        (emit-if-changed last))))
+                            (let* ((remaining (max 0 (- next-poll (microseconds))))
+                                   (ready (car (select (list events) (quote ()) (quote ())
+                                                       (quotient remaining 1000000)
+                                                       (modulo remaining 1000000)))))
+                              (if (pair? ready)
+                                  ;; Wakeup bytes need no decoding. Read one
+                                  ;; bounded batch so floods cannot delay polls.
+                                  (unless (zero? (recv! events event-buffer))
+                                    (loop (emit-after-event last)))
+                                  (loop (poll-status last))))
                             (begin
                               (sleep interval)
-                              (loop (emit-if-changed last))))))))' \
+                              (loop (emit-if-changed last)))))))' \
                     -- "$socket_path" "$events_socket_path" "$status_path"
                 ;;
             *)

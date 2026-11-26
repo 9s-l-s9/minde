@@ -26,8 +26,8 @@
 ;; An older init defined this at top level. Reloading must use the module's
 ;; policy even when that local binding still shadows an unprefixed import.
 (define (event-redact-args name args) args)
-(load-from-path "ipc-reply.scm")
-(load-from-path "event-stream.scm")
+(load-from-path "ipc-reply")
+(load-from-path "event-stream")
 
 (define failures 0)
 (define (check description value)
@@ -67,6 +67,18 @@
        (datum (parse-line line)))
   (check "unwritable payload value is bounded to a string"
          (and (eq? (car datum) 'message) (string? (cadr datum)))))
+
+(let ((args '(42 -3 #f #t "λ\n\"" #\雪 () sym)))
+  (check "ordinary scalar payload preserves the writer's exact output"
+         (string=? (event->line 'message args #f)
+                   (call-with-output-string (lambda (port) (write (cons 'message args) port))))))
+
+(let ((args (list (make-string (- %ipc-reply-max-chars 1) #\x)
+                  (make-string %ipc-reply-max-chars #\x)
+                  '(#(42) 1/3))))
+  (check "event budgets are per argument and still sanitize oversized values"
+         (equal? (parse-line (event->line 'message args #f))
+                 (list 'message (car args) "<result-too-large>" '(#(42) 1/3)))))
 
 ;; --- Lock privacy mirrors (minde status)'s redact? policy ---------------
 

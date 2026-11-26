@@ -1,6 +1,6 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Observe batches at the primitive boundary, including cache invalidation.
-(use-modules (minde compositor frames))
+(use-modules (minde compositor frames) (minde compositor model))
 (define last-batch #f)
 (define rejected '())
 (define (wm-place-windows placements)
@@ -33,4 +33,49 @@
 (set! rejected '())
 (place! (list missing))
 (expect "failed placement is retried" last-batch (list missing))
+
+;; Two mirrored frame entries compare against one pre-pass cache. Updating
+;; it while planning would discard the second occurrence on the first sync.
+(let ((leaf (current-tree)))
+  (set-frame-window-ids! leaf '(21 21 22))
+  (set-frame-current-window! leaf 22)
+  (sync-frames!)
+  (expect "first sync preserves duplicate ID order" (map car last-batch) '(21 21 22))
+  (sync-frames!)
+  (expect "unchanged sync sends an observable empty batch" last-batch '())
+  (set-frame-current-window! leaf 21)
+  (set! rejected '(21))
+  (sync-frames!)
+  (expect "both visible duplicates change against the old cached rect"
+          (map car last-batch) '(21 21 22))
+  (set! rejected '())
+  (sync-frames!)
+  (expect "both rejected occurrences retry" (map car last-batch) '(21 21))
+  (unmaximize!)
+  (sync-frames!)
+  (expect "unchanged unmaximized duplicates are always sent"
+          (map (lambda (p) (list (car p) (list-ref p 5))) last-batch)
+          '((21 #f) (21 #f))))
+
+;; Exercise the per-entry fallback with both placement kinds, including a
+;; failed tiled placement. A false batch result also selects this path.
+(define singles '())
+(define (wm-place-window id x y w h)
+  (set! singles (cons (list id x y w h #t) singles))
+  (not (memv id rejected)))
+(define (wm-place-float id x y w h)
+  (set! singles (cons (list id x y w h #f) singles))
+  #t)
+(set! wm-place-windows (lambda (entries) #f))
+(let ((tiled '(30 1 2 3 4 #t)) (floating '(31 5 6 7 8 #f)))
+  (set! rejected '(30))
+  (expect "single primitive reports rejected tiled ID"
+          (place! (list tiled floating)) '(30))
+  (expect "fallback preserves order and placement kind"
+          (reverse singles) (list tiled floating))
+  (set! singles '())
+  (set! rejected '())
+  (place! (list tiled floating))
+  (expect "fallback retries rejection and always sends float"
+          (reverse singles) (list tiled floating)))
 (display "placement cache: all checks passed\n")

@@ -51,6 +51,8 @@ wire datums fail in full rather than becoming malformed Scheme."
                       (vector (lambda (char) (emit (string char))) emit
                               (lambda () #t) #f (lambda () #t))
                       "w")))
+          ;; Coalesce the printer's small writes before accounting for them.
+          (setvbuf port 'block 4096)
           (writer port)
           (force-output port)))
       (lambda _ #f))
@@ -65,7 +67,7 @@ wire datums fail in full rather than becoming malformed Scheme."
   "Copies supported VALUE into bounded wire data. SANITIZE? substitutes short
 strings for opaque/cyclic values, for error irritants and legacy event payloads.
 Node, depth, and aggregate content budgets bound traversal before printing."
-  (let ((active (make-hash-table)) (nodes 0) (content 0))
+  (let ((active #f) (nodes 0) (content 0))
     (define (charge! amount)
       (set! content (+ content amount))
       (when (> content %ipc-reply-max-chars)
@@ -105,6 +107,7 @@ Node, depth, and aggregate content budgets bound traversal before printing."
        ((bytevector? value)
         (charge! (* 4 (bytevector-length value))) value)
        ((or (pair? value) (vector? value))
+        (unless active (set! active (make-hash-table)))
         (if (hashq-ref active value)
             (unsupported 'cyclic-result)
             (begin
@@ -127,11 +130,23 @@ Node, depth, and aggregate content budgets bound traversal before printing."
        (else (unsupported 'unreadable-result))))
     (walk value 0)))
 
+(define (ipc-writable-leaf? value)
+  ;; A quick budget check for the common leaves. Other values use the full
+  ;; normalizer, which also handles larger and non-integer numbers.
+  (cond
+   ((exact-integer? value) (<= (+ 3 (integer-length value)) %ipc-reply-max-chars))
+   ((string? value) (< (string-length value) %ipc-reply-max-chars))
+   ((or (boolean? value) (char? value) (null? value)) #t)
+   ((symbol? value) (< (string-length (symbol->string value)) %ipc-reply-max-chars))
+   (else #f)))
+
 (define (ipc-writable-datum value)
   "Sanitizes diagnostic/event data without invoking opaque object printers."
-  (catch 'ipc-data-error
-    (lambda () (ipc-normalize-datum value #t))
-    (lambda (_ code) (string-append "<" (symbol->string code) ">"))))
+  (if (ipc-writable-leaf? value)
+      value
+      (catch 'ipc-data-error
+        (lambda () (ipc-normalize-datum value #t))
+        (lambda (_ code) (string-append "<" (symbol->string code) ">")))))
 
 (define (ipc-print-datum value)
   "Writes normalized VALUE to a bounded port; throws on limit overflow."
@@ -153,24 +168,24 @@ Node, depth, and aggregate content budgets bound traversal before printing."
                (when subr (format port "~a: " subr))
                ;; Only interpret the basic Guile condition directives. An
                ;; arbitrary format width or iteration is not a printing budget.
-               (let loop ((i 0) (args (if (list? message-args) message-args '())))
-                 (when (< i (string-length message))
-                   (let ((char (string-ref message i)))
-                     (if (and (char=? char #\~)
-                              (< (+ i 1) (string-length message)))
-                         (let ((directive (string-ref message (+ i 1))))
-                           (cond
-                            ((and (memv directive '(#\a #\A #\s #\S))
-                                  (pair? args))
-                             ((if (memv directive '(#\a #\A)) display write)
-                              (car args) port)
-                             (loop (+ i 2) (cdr args)))
-                            ((char=? directive #\%)
-                             (newline port) (loop (+ i 2) args))
-                            ((char=? directive #\~)
-                             (write-char #\~ port) (loop (+ i 2) args))
-                            (else (write-char char port) (loop (+ i 1) args))))
-                         (begin (write-char char port) (loop (+ i 1) args)))))))
+               (let ((length (string-length message)))
+                 (let loop ((start 0) (args (if (list? message-args) message-args '())))
+                   (let* ((tilde (string-index message #\~ start))
+                          (end (or tilde length)))
+                     (when (< start end)
+                       (display (substring/shared message start end) port))
+                     (when tilde
+                       (let* ((next (+ tilde 1))
+                              (directive (and (< next length) (string-ref message next))))
+                         (cond
+                          ((and (memv directive '(#\a #\A #\s #\S)) (pair? args))
+                           ((if (memv directive '(#\a #\A)) display write) (car args) port)
+                           (loop (+ next 1) (cdr args)))
+                          ((eqv? directive #\%)
+                           (newline port) (loop (+ next 1) args))
+                          ((eqv? directive #\~)
+                           (write-char #\~ port) (loop (+ next 1) args))
+                          (else (write-char #\~ port) (loop next args)))))))))
              (format port "~a ~s" key arguments)))
        %ipc-message-max-chars #t))
     (lambda _ "exception (diagnostic formatting failed)")))

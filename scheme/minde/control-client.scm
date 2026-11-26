@@ -6,13 +6,13 @@
   #:use-module (rnrs bytevectors)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
-  #:use-module (minde control-json)
-  #:use-module (minde config)
   #:export (control-client-main ipc-request read-one-datum build-control-expression
             emit-reply wait-for-action watch-desktop))
 
 (define %max-reply-bytes (* 1024 1024))
 (define %max-request-bytes (* 64 1024))
+(define %json-projector
+  (delay (module-ref (resolve-interface '(minde control-json)) 'control-json)))
 (define (milliseconds)
   (quotient (* (get-internal-real-time) 1000) internal-time-units-per-second))
 (define (read-one-datum text)
@@ -100,20 +100,24 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
           (sigaction SIGPIPE SIG_IGN)
           (fcntl sock F_SETFL (logior O_NONBLOCK (fcntl sock F_GETFL)))
           (connect-before-deadline sock path deadline)
-          (let send-loop ((offset 0))
-            (when (< offset (bytevector-length request))
-              (wait-ready sock #t deadline)
-              (let* ((remaining (- (bytevector-length request) offset))
-                     (bytes (make-bytevector remaining)))
-                (bytevector-copy! request offset bytes 0 remaining)
+          (let send-loop ((bytes request))
+            (let ((remaining (bytevector-length bytes)))
+              (unless (zero? remaining)
+                (wait-ready sock #t deadline)
                 (let ((n (catch 'system-error
                            (lambda () (send sock bytes))
                            (lambda args
                              (if (would-block? args) 0 (apply throw args))))))
                   ;; EAGAIN/EINTR deliver no bytes. Any positive partial write
                   ;; makes a subsequent failure an unknown action outcome.
-                  (when (positive? n) (set! sent? #t))
-                  (send-loop (+ offset n))))))
+                  (if (zero? n)
+                      (send-loop bytes)
+                      (begin
+                        (set! sent? #t)
+                        (unless (= n remaining)
+                          (let ((suffix (make-bytevector (- remaining n))))
+                            (bytevector-copy! bytes n suffix 0 (- remaining n))
+                            (send-loop suffix)))))))))
           (shutdown sock 1)
           (let ((buffer (make-bytevector 8192)))
             (let receive-loop ((chunks '()) (total 0))
@@ -174,6 +178,14 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
   (append (if (option options "--session" #f) (list #:session (option options "--session" #f)) '())
           (if (option options "--revision" #f) (list #:if-revision (option options "--revision" #f)) '())
           (if (option options "--request-id" #f) (list #:request-id (option options "--request-id" #f)) '())))
+(define (parse-call arguments)
+  (match arguments
+    ((name source)
+     (list 'perform-action! (quote-datum (string->symbol name))
+           (quote-datum (read-one-datum source))))
+    (_ (throw 'client-error "invalid command or arguments; run mindectl --help"))))
+(define (call-expression call options)
+  (scheme-string (append call (optional-keywords options))))
 (define (build-control-expression command arguments options)
   "Build code from typed datums and quoted literals, never interpolate strings."
   (match (cons command arguments)
@@ -182,12 +194,11 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
     (("help" name) (scheme-string `(describe-action ',(string->symbol name))))
     (("search" query) (scheme-string `(search-actions ,query)))
     (("query" "desktop") "(desktop-snapshot)")
-    (("query" "windows") "(let ((s (desktop-snapshot))) (list (cons 'windows (assq-ref s 'windows))))")
+    (("query" "windows")
+     "(let ((project (module-ref (resolve-module '(minde control)) 'windows-snapshot #f)))
+        (if project (project) (list (cons 'windows (assq-ref (desktop-snapshot) 'windows)))))")
     (("request") "(new-action-request)")
-    (("call" name arguments)
-     (scheme-string (append (list 'perform-action! (quote-datum (string->symbol name))
-                                 (quote-datum (read-one-datum arguments)))
-                            (optional-keywords options))))
+    (("call" . arguments) (call-expression (parse-call arguments) options))
     (("events-since" sequence)
      (let ((number (string->number sequence)))
        (unless (and (exact-integer? number) (>= number 0)) (throw 'client-error "sequence must be a nonnegative integer"))
@@ -201,8 +212,9 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
   "Machine modes keep errors on stdout; diagnostics never contaminate it."
   (cond
    ((eq? mode 'json)
-    (display (control-json (if (eq? (car reply) 'error) reply (cadr reply))
-                           (if (eq? (car reply) 'error) 'ipc-error kind))) (newline))
+    (display ((force %json-projector)
+              (if (eq? (car reply) 'error) reply (cadr reply))
+              (if (eq? (car reply) 'error) 'ipc-error kind))) (newline))
    ((eq? mode 'scheme) (write reply) (newline))
    ((eq? (car reply) 'ok) (write (cadr reply)) (newline))
    (else
@@ -218,7 +230,8 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
   ;; session has a different working directory. Never load the user's init.
   (catch #t
     (lambda ()
-      (let ((datum (read-configuration file)))
+      (let* ((config (resolve-interface '(minde config)))
+             (datum ((module-ref config 'read-configuration) file)))
         (if live?
             (ipc-request path
                          (scheme-string
@@ -227,9 +240,10 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
                                   #t))
                          #:timeout-ms timeout-ms)
             (begin
-              ((@ (minde command-catalog) register-builtin-command-schemas!))
-              ((@ (minde control) register-control-commands!))
-              (check-configuration-datum datum)
+              ((module-ref (resolve-interface '(minde command-catalog))
+                           'register-builtin-command-schemas!))
+              ((module-ref (resolve-interface '(minde control)) 'register-control-commands!))
+              ((module-ref config 'check-configuration-datum) datum)
               '(ok #t)))))
     (lambda (key . args)
       `(error invalid-configuration ()
@@ -267,7 +281,10 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
         (catch #t
           (lambda ()
             (wait-ready sock #f (min deadline (+ (milliseconds) 2000)))
-            (let ((buffer (make-bytevector 8192)))
+            (let ((buffer (or (vector-ref wake 2)
+                              (let ((buffer (make-bytevector 8192)))
+                                (vector-set! wake 2 buffer)
+                                buffer))))
               (let drain ((left 8) (seen? #f))
                 (let ((n (catch 'system-error
                            (lambda () (recv! sock buffer))
@@ -284,14 +301,15 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
 (define* (wait-for-action path id #:key (session #f) (timeout-ms 10000))
   "Observe receipts using event wakeups, with bounded polling fallback.
 Expiry stops observation, never the action."
-  (let ((deadline (+ (milliseconds) timeout-ms)) (wake (vector #f 0)))
+  (let* ((deadline (+ (milliseconds) timeout-ms))
+         (wake (vector #f 0 #f))
+         (expression (scheme-string `(action-status ,id ,@(if session (list #:session session) '())))))
     (dynamic-wind
         (lambda () (connect-event-wakeup! wake path deadline))
         (lambda ()
           (let loop ((delay 50))
             (let* ((remaining (max 1 (- deadline (milliseconds))))
-                   (reply (ipc-request path (scheme-string `(action-status ,id ,@(if session (list #:session session) '())))
-                                       #:timeout-ms (min 2000 remaining))))
+                   (reply (ipc-request path expression #:timeout-ms (min 2000 remaining))))
               (cond
                ((eq? (car reply) 'error) reply)
                ((not (memq (assq-ref (cadr reply) 'status) '(ready pending))) reply)
@@ -311,11 +329,11 @@ reconnection always obtains a fresh snapshot, never retries an action."
   (define (publish reply kind)
     (cond ((eq? mode 'json)
            (display (string-append "{\"type\":\"" (symbol->string kind)
-                                   "\",\"data\":" (control-json (cadr reply) kind) "}"))
+                                   "\",\"data\":" ((force %json-projector) (cadr reply) kind) "}"))
            (newline))
           (else (write `(ok ((type . ,kind) (data . ,(cadr reply))))) (newline)))
     (force-output))
-  (let ((wake (vector #f 0)))
+  (let ((wake (vector #f 0 #f)))
     (dynamic-wind
         (lambda () (connect-event-wakeup! wake path (+ (milliseconds) 200)))
         (lambda ()
@@ -492,9 +510,10 @@ reconnection always obtains a fresh snapshot, never retries an action."
                 (if (null? args) (repl path) (throw 'client-error "repl accepts no positional arguments")))
                (else
                   (let* ((deadline (+ (milliseconds) (option options "--timeout-ms" 2000)))
-                         (expression (and (not (string=? command "wait"))
+                         (call (and (string=? command "call") (parse-call args)))
+                         (expression (and (not call) (not (string=? command "wait"))
                                           (build-control-expression command args options)))
-                         (allocation (and (string=? command "call")
+                         (allocation (and call
                                           (not (option options "--request-id" #f))
                                           (request-before-deadline path "(new-action-request)" deadline))))
                     (when (and allocation (eq? (car allocation) 'ok))
@@ -503,8 +522,7 @@ reconnection always obtains a fresh snapshot, never retries an action."
                         (unless (option options "--session" #f)
                           (set! options (acons "--session" (assq-ref receipt 'session) options)))
                         (unless (option options "--revision" #f)
-                          (set! options (acons "--revision" (assq-ref receipt 'revision) options)))
-                        (set! expression (build-control-expression command args options))))
+                          (set! options (acons "--revision" (assq-ref receipt 'revision) options)))))
                     (let ((reply
                            (cond
                             ((and allocation (eq? (car allocation) 'error)) allocation)
@@ -512,8 +530,10 @@ reconnection always obtains a fresh snapshot, never retries an action."
                              (unless (= (length args) 1) (throw 'client-error "wait requires a receipt ID"))
                              (wait-for-action path (car args) #:session (option options "--session" #f)
                                               #:timeout-ms (option options "--timeout-ms" 10000)))
-                            (else (request-before-deadline path expression deadline)))))
-                      (when (and (string=? command "call") (eq? (car reply) 'error)
+                            (else
+                             (request-before-deadline path (if call (call-expression call options) expression)
+                                                      deadline)))))
+                      (when (and call (eq? (car reply) 'error)
                                  (> (length reply) 5) (option options "--request-id" #f))
                         (set! reply (append (take reply 5)
                                             (list (append (list-ref reply 5)
