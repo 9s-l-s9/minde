@@ -15,6 +15,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-11)
+  #:use-module (rnrs bytevectors)
   #:use-module (ice-9 regex)
   #:use-module (minde foundation geometry)
   #:use-module ((minde foundation keys) #:prefix key:)
@@ -311,11 +312,8 @@
 ;; zones, e.g. a docked eww bar), applied to a group's tree whenever it
 ;; becomes active (so a group created/hidden before a resize doesn't show
 ;; up with stale geometry the first time it's synced).
-;; The head whose usable rectangle (x y w h) frame geometry is currently
-;; computed against. A parameter rather than four globals: the outer-gap
-;; test in frame-display-rect and every resize-subtree! call read it, so a
-;; multi-head sync rebinds it per head with parameterize instead of
-;; saving and restoring mutable state by hand.
+;; The loaded head's usable rectangle (x y w h). Placement planning takes
+;; each head's bounds explicitly while walking the group's trees.
 (define current-head-rect (make-parameter (list 0 0 1280 720)))
 (define (head-rect-x) (car (current-head-rect)))
 (define (head-rect-y) (cadr (current-head-rect)))
@@ -395,6 +393,28 @@
   "Returns every frame tree owned by G, with its loaded tree first."
   (cons (if (eq? g %active-group) %frame-tree (group-tree g))
         (hash-map->list (lambda (hid pair) (car pair)) (group-heads g))))
+
+(define (group-contains-tiled-id? group id)
+  (define (contains? tree)
+    (if (frame-node? tree)
+        (member id (frame-window-ids tree))
+        (or (contains? (split-child-a tree))
+            (contains? (split-child-b tree)))))
+  (or (contains? (if (eq? group %active-group) %frame-tree (group-tree group)))
+      (hash-fold (lambda (head pair found) (or found (contains? (car pair))))
+                 #f (group-heads group))))
+
+(define (group-contains-id? group id)
+  (or (member id (group-floats group)) (group-contains-tiled-id? group id)))
+
+(define (for-each-group-id proc group)
+  (define (visit tree)
+    (if (frame-node? tree)
+        (for-each proc (frame-window-ids tree))
+        (begin (visit (split-child-a tree)) (visit (split-child-b tree)))))
+  (visit (if (eq? group %active-group) %frame-tree (group-tree group)))
+  (hash-for-each (lambda (head pair) (visit (car pair))) (group-heads group))
+  (for-each proc (group-floats group)))
 
 ;; (rect . tree) pairs for every head tree of the ACTIVE group, where
 ;; rect is that head's (x y w h) -- used by sync-frames-now! so gap
@@ -657,6 +677,20 @@ and 'span (one tree over the union of all monitors)."
 ;; reported by handle-window-move!, and every head change.
 (define %placed-rects (make-hash-table))
 
+((@@ (minde compositor rust) define-rust-calls) #t
+ (native-place-window (wm-place-window id x y w h))
+ (native-place-float (wm-place-float id x y w h))
+ (native-raise-window (wm-raise-window id))
+ (wm-focus-window (wm-focus-window id))
+ (wm-close-window (wm-close-window id))
+ (wm-clear-focus (wm-clear-focus))
+ (wm-focus-rect (wm-focus-rect x y w h)))
+
+((@@ (minde compositor rust) define-rust-calls) #f
+ (native-window-title (wm-window-title id))
+ (native-place-windows (wm-place-windows entries))
+ (native-transient-ids (wm-transient-ids)))
+
 (define (forget-placement! id)
   (hash-remove! %placed-rects id))
 
@@ -667,13 +701,13 @@ and 'span (one tree over the union of all monitors)."
   (let ((rect (list x y w h)))
     (unless (equal? (hash-ref %placed-rects id) rect)
       (hash-set! %placed-rects id rect)
-      (rust-call 'wm-place-window id x y w h))))
+      (native-place-window id x y w h))))
 
 (define (rust-place-float! id x y w h)
   "Places window ID without the tiled states (CSD corners return); the
 next tiled placement is always resent since Rust's state changed."
   (forget-placement! id)
-  (rust-call 'wm-place-float id x y w h))
+  (native-place-float id x y w h))
 
 ;; The most recent echoes, newest first (StumpWM lastmsg).
 (define %message-history '())
@@ -692,10 +726,6 @@ wm-message (or under the test stubs)."
   (if (rust-bound? 'wm-message)
       (rust-call 'wm-message text)
       (rust-call 'wm-log text)))
-(define (wm-focus-window id) (rust-call 'wm-focus-window id))
-(define (wm-close-window id) (rust-call 'wm-close-window id))
-(define (wm-clear-focus) (rust-call 'wm-clear-focus))
-(define (wm-focus-rect x y w h) (rust-call 'wm-focus-rect x y w h))
 
 ;; ---------------------------------------------------------------------
 ;; Tree walking helpers
@@ -703,9 +733,10 @@ wm-message (or under the test stubs)."
 
 ;; frame-leaves is walked repeatedly per key (active-leaves, all-window-ids,
 ;; frame-of-window, head-of-window, hidden-window-ids, window-id-by-number)
-;; on trees that rarely restructure. Cache each node's leaf list by eq?
-;; identity; the only mutators that change an existing node's leaves in
-;; place are the three set-split-child-a!/b! call sites (split-frame!,
+;; on trees that rarely restructure. Cache split roots by eq? identity.
+;; A leaf's singleton belongs to the leaf, since a weak table value
+;; pointing back to its own key would pin it. The only mutators that
+;; change a node's leaves in place are the set-split-child-a!/b! calls (split-frame!,
 ;; remove-split!, split-equally!), which clear the cache below.
 (define %frame-leaves-cache (make-weak-key-hash-table))
 
@@ -715,7 +746,8 @@ wm-message (or under the test stubs)."
 ;; Collects all leaf frames, left/top-to-right/bottom-most first.
 (define (frame-leaves node)
   "Returns NODE's leaf frames in top-to-bottom, left-to-right tree order."
-  (or (hashq-ref %frame-leaves-cache node)
+  (or (and (frame-node? node) (frame-leaf-list node))
+      (hashq-ref %frame-leaves-cache node)
       (let ((result
              (let walk ((node node) (tail '()))
                (if (frame-node? node)
@@ -756,7 +788,7 @@ wm-message (or under the test stubs)."
 (define (client-title id)
   "The (title . app-id) pair the client set on window ID, straight from
 the compositor (Rust owns that fact), or #f without a compositor."
-  (let ((pair (rust-call-if-bound 'wm-window-title id)))
+  (let ((pair (native-window-title id)))
     (and (pair? pair) pair)))
 
 (define (window-title id)
@@ -774,15 +806,18 @@ falling back to remembered client metadata (tests, REPL thread)."
      (e (if (string-null? (car e)) (cdr e) (car e)))
      (else (format #f "window ~a" id)))))
 
+(define (window-client-metadata id)
+  (or (client-title id) (hash-ref %window-titles id)))
+
 (define (window-client-title id)
   "Returns window ID's client title, or #f if unknown, without display
 renames or app-id fallback. An explicitly empty title stays empty."
-  (let ((e (or (client-title id) (hash-ref %window-titles id))))
+  (let ((e (window-client-metadata id)))
     (and e (car e))))
 
 (define (window-app-id id)
   "The window's app-id (X11 class), or #f if unknown."
-  (let ((e (or (client-title id) (hash-ref %window-titles id))))
+  (let ((e (window-client-metadata id)))
     (and e (not (string-null? (cdr e))) (cdr e))))
 
 (define (mirror-drift)
@@ -869,18 +904,37 @@ Returns the previously reported raw (title . app-id) pair, or #f."
       (append-map tree-window-ids tree)
       (append-map frame-window-ids (frame-leaves tree))))
 
-(define (used-numbers-in tree except-id)
-  (filter-map (lambda (id)
-                (and (not (equal? id except-id))
-                     (hash-ref %window-numbers id)))
-              (tree-window-ids tree)))
-
-(define (smallest-free used)
-  (let loop ((n 0)) (if (memv n used) (loop (+ n 1)) n)))
+(define (choose-window-number id tree current)
+  ;; With N resident IDs the first unused number is at most N. Check
+  ;; CURRENT independently: a move can carry a number much larger than N.
+  (define (visit-leaves proc node)
+    (cond ((null? node) #t)
+          ((pair? node) (for-each (lambda (t) (visit-leaves proc t)) node))
+          (else (for-each proc (frame-leaves node)))))
+  (let ((count 0) (collision? #f))
+    (visit-leaves (lambda (f) (set! count (+ count (length (frame-window-ids f)))))
+                  tree)
+    (let ((used (make-bytevector (+ count 1) 0)))
+      (visit-leaves
+       (lambda (f)
+         (for-each
+          (lambda (other)
+            (unless (equal? other id)
+              (let ((n (hash-ref %window-numbers other)))
+                (when n
+                  (when (eqv? n current) (set! collision? #t))
+                  (when (and (exact-integer? n) (<= 0 n count))
+                    (bytevector-u8-set! used n 1))))))
+          (frame-window-ids f)))
+       tree)
+      (if (and current (not collision?))
+          current
+          (let scan ((n 0))
+            (if (zero? (bytevector-u8-ref used n)) n (scan (+ n 1))))))))
 
 (define (assign-window-number! id tree)
   "Gives ID the smallest number not used by another window of TREE."
-  (hash-set! %window-numbers id (smallest-free (used-numbers-in tree id))))
+  (hash-set! %window-numbers id (choose-window-number id tree #f)))
 
 (define (forget-window-number! id)
   "Removes the group-local selection number assigned to window ID."
@@ -890,8 +944,9 @@ Returns the previously reported raw (title . app-id) pair, or #f."
   "Keeps ID's number if free within TREE (its new group), else assigns a
 fresh one -- for windows moved between groups."
   (let ((n (hash-ref %window-numbers id)))
-    (when (or (not n) (memv n (used-numbers-in tree id)))
-      (assign-window-number! id tree))))
+    (let ((chosen (choose-window-number id tree n)))
+      (unless (eqv? n chosen)
+        (hash-set! %window-numbers id chosen)))))
 
 (define (window-id-by-number n)
   (find (lambda (id) (eqv? n (hash-ref %window-numbers id)))
@@ -966,6 +1021,25 @@ current window, - the previous one (other-window!'s target)."
               ids)
          "  "))))
 
+(define (select-frame-window! id frame)
+  (select-fullscreen-focus! id)
+  (clear-float-focus!)
+  (set! %current-frame frame)
+  (set-frame-current-window! frame id)
+  (sync-frames!)
+  #t)
+
+(define (frame-with-id tree id)
+  (find (lambda (frame) (memv id (frame-window-ids frame)))
+        (frame-leaves tree)))
+
+(define (focus-window-on-head! id head)
+  ;; Switching heads synchronizes and runs user hooks. They may have
+  ;; changed the group or replaced the tree, so resolve the frame anew.
+  (focus-head! head)
+  (let ((frame (frame-with-id %frame-tree id)))
+    (and frame (select-frame-window! id frame))))
+
 (define (focus-window-by-id! id)
   "Jumps to window ID wherever it lives in the active group -- switching
 heads if needed: its frame becomes current and it is raised. A floating
@@ -975,30 +1049,19 @@ could not be resolved in the active group (stale mirrors: a float
 missing from the group's float list, or a tiled id on no known head or
 frame), in which case nothing was synced and the caller decides whether
 to run its own sync-frames!."
-  (if (window-floating? id)
-      (and (member id (group-floats %active-group))
-           (begin
-             (select-fullscreen-focus! id)
-             (set-group-floats! %active-group
-                                (cons id (delete id (group-floats %active-group))))
-             (set! %focused-float id)
-             (sync-frames!)
-             #t))
-      (let ((hid (head-of-window id)))
-        (and hid
-             (begin
-               (unless (eqv? hid %current-head-id)
-                 (focus-head! hid))
-               (let ((f (find (lambda (fr) (member id (frame-window-ids fr)))
-                              (frame-leaves %frame-tree))))
-                 (and f
-                      (begin
-                        (select-fullscreen-focus! id)
-                        (clear-float-focus!)
-                        (set! %current-frame f)
-                        (set-frame-current-window! f id)
-                        (sync-frames!)
-                        #t))))))))
+  (cond
+   ((window-floating? id)
+    (and (member id (group-floats %active-group))
+         (begin
+           (select-fullscreen-focus! id)
+           (set-group-floats! %active-group
+                              (cons id (delete id (group-floats %active-group))))
+           (set! %focused-float id)
+           (sync-frames!)
+           #t)))
+   ((frame-with-id %frame-tree id) => (lambda (f) (select-frame-window! id f)))
+   ((saved-head-of-window id) => (lambda (head) (focus-window-on-head! id head)))
+   (else #f)))
 
 (define (frame-add-window! frame id)
   "Adds window ID to FRAME once and selects it, preserving existing order.
@@ -1174,7 +1237,7 @@ otherwise put a tiled window above the floats)."
      (let ((r (hash-ref %floating id)))
        (when (and r (not (equal? id (fullscreen-window))))
          (rust-place-float! id (car r) (cadr r) (caddr r) (cadddr r))
-         (rust-call 'wm-raise-window id))))
+         (native-raise-window id))))
    (reverse (group-floats %active-group))))
 
 (define (update-floating-window-geometry! id x y w h)
@@ -1234,13 +1297,24 @@ authoritative and treat the dragged float as focused/topmost."
   (set! %ontop-windows (delete id %ontop-windows)))
 
 (define (raise-ontop!)
-  (unless (null? %ontop-windows)
-    (let ((ids (all-window-ids)))
-      (for-each
-       (lambda (id)
-         (when (member id ids)
-           (rust-call 'wm-raise-window id)))
-       %ontop-windows))))
+  (when (pair? %ontop-windows)
+    (if (null? (cdr %ontop-windows))
+        (let ((id (car %ontop-windows)))
+          (when (group-contains-id? %active-group id)
+            (native-raise-window id)))
+        (let ((wanted (make-hash-table)))
+          ;; Snapshot membership before the first raise. Only the requested
+          ;; IDs need table entries, even when the group has a deep stack.
+          (for-each (lambda (id) (hash-set! wanted id 'pending)) %ontop-windows)
+          (for-each-group-id
+           (lambda (id)
+             (when (eq? (hash-ref wanted id) 'pending)
+               (hash-set! wanted id #t)))
+           %active-group)
+          (for-each
+           (lambda (id)
+             (when (eq? (hash-ref wanted id) #t) (native-raise-window id)))
+           %ontop-windows)))))
 
 ;; ---------------------------------------------------------------------
 ;; Always-show (StumpWM toggle-always-show): a sticky window follows
@@ -1543,12 +1617,14 @@ frame is the whole tree (nothing to remove)."
 
 ;; The nearest ancestor <split> of NODE with the given orientation, or #f.
 (define (find-oriented-ancestor node orientation)
-  (let loop ((node node))
-    (let-values (((parent side) (find-parent %frame-tree node)))
-      (cond
-       ((not parent) #f)
-       ((eq? (split-orientation parent) orientation) parent)
-       (else (loop parent))))))
+  (let walk ((tree %frame-tree) (nearest #f))
+    (cond ((eq? tree node) nearest)
+          ((frame-node? tree) #f)
+          (else
+           (let ((nearest (if (eq? orientation (split-orientation tree))
+                              tree nearest)))
+             (or (walk (split-child-a tree) nearest)
+                 (walk (split-child-b tree) nearest)))))))
 
 (define (resize-frame! dir step)
   "Moves the divider of the nearest split in direction DIR ('left 'right
@@ -1570,12 +1646,12 @@ encloses the current frame. Ratio is clamped to [1/10, 9/10]."
   "Resets every split's ratio so all leaf frames get equal shares
 (weighted by leaf count on each side), StumpWM's balance-frames."
   (let balance! ((node %frame-tree))
-    (unless (frame-node? node)
-      (let ((la (length (frame-leaves (split-child-a node))))
-            (lb (length (frame-leaves (split-child-b node)))))
-        (set-split-ratio! node (/ la (+ la lb)))
-        (balance! (split-child-a node))
-        (balance! (split-child-b node)))))
+    (if (frame-node? node)
+        1
+        (let* ((left (balance! (split-child-a node)))
+               (total (+ left (balance! (split-child-b node)))))
+          (set-split-ratio! node (/ left total))
+          total)))
   (resize-subtree! %frame-tree (head-rect-x) (head-rect-y)
                    (head-rect-w) (head-rect-h))
   (sync-frames!))
@@ -1589,14 +1665,22 @@ encloses the current frame. Ratio is clamped to [1/10, 9/10]."
 
 (define (valid-layout-spec? spec)
   "Recognizes finite layout trees with real split ratios strictly between 0 and 1."
-  (let valid? ((node spec) (parents '()))
-    (or (eq? node 'leaf)
-        (and (list? node) (= (length node) 4)
-             (not (memq node parents))
-             (memq (car node) '(hsplit vsplit))
-             (real? (cadr node)) (< 0 (cadr node) 1)
-             (valid? (caddr node) (cons node parents))
-             (valid? (cadddr node) (cons node parents))))))
+  (define (valid? node state)
+    (cond
+     ((eq? node 'leaf) #t)
+     ((not (and (list? node) (= (length node) 4))) #f)
+     (else
+      (case (hashq-ref state node)
+        ((done) #t)
+        ((active) #f)
+        (else
+         (hashq-set! state node 'active)
+         (and (memq (car node) '(hsplit vsplit))
+              (real? (cadr node)) (< 0 (cadr node) 1)
+              (valid? (caddr node) state)
+              (valid? (cadddr node) state)
+              (begin (hashq-set! state node 'done) #t)))))))
+  (or (eq? spec 'leaf) (valid? spec (make-hash-table))))
 
 (define (spec->tree spec)
   (unless (valid-layout-spec? spec) (error "bad layout spec" spec))
@@ -1618,17 +1702,35 @@ Floating windows and other heads' trees are left unchanged."
          (ordered (if (and cur (member cur ids)) (cons cur (delete cur ids)) ids)))
     (resize-subtree! tree (head-rect-x) (head-rect-y)
                      (head-rect-w) (head-rect-h))
-    (let loop ((ids ordered) (i 0))
-      (unless (null? ids)
-        (frame-add-window! (list-ref leaves (modulo i (length leaves))) (car ids))
-        (loop (cdr ids) (+ i 1))))
-    ;; Round-robin appends, so a leaf's *first* window should be visible,
-    ;; not whichever landed there last.
-    (for-each
-     (lambda (f)
-       (unless (null? (frame-window-ids f))
-         (set-frame-current-window! f (car (frame-window-ids f)))))
-     leaves)
+    (let ((seen (make-hash-table)))
+      ;; The new frames are private until the whole redistribution is
+      ;; complete. Build each stack backwards using a wrapping leaf cursor.
+      (let loop ((ids ordered) (cursor leaves))
+        (unless (null? ids)
+          (let ((id (car ids)) (f (car cursor)))
+            (unless (and (exact-integer? id) (>= id 0))
+              (error "window id must be an exact nonnegative integer" id))
+            (set-frame-window-ids! f (cons id (frame-window-ids f)))
+            (loop (cdr ids) (if (null? (cdr cursor)) leaves (cdr cursor))))))
+      (for-each
+       (lambda (f)
+         ;; A duplicate is suppressed only within the same leaf.
+         (let ((ids (filter! (lambda (id)
+                               (and (not (eq? (hashv-ref seen id) f))
+                                    (begin (hashv-set! seen id f) #t)))
+                             (reverse! (frame-window-ids f)))))
+           (set-frame-window-ids! f ids)
+           (unless (null? ids) (set-frame-current-window! f (car ids)))))
+       leaves)
+      ;; Explicit placements cancel return to an unplugged head. Filter
+      ;; each saved assignment once for the entire batch.
+      (hash-for-each
+       (lambda (g table)
+         (hash-for-each
+          (lambda (hid saved)
+            (set-cdr! saved (remove (lambda (id) (hashv-ref seen id)) (cdr saved))))
+          table))
+       %parked-heads))
     (set! %frame-tree tree)
     (set! %current-frame (car leaves))
     (sync-frames!)))
@@ -1636,19 +1738,19 @@ Floating windows and other heads' trees are left unchanged."
 (define (tree-spec tree)
   "TREE as a layout spec; ratios are derived from the actual pixel
 rectangles so manual resizes survive a dump/apply round-trip."
-  (let node->spec ((node tree))
+  (define (walk node)
     (if (frame-node? node)
-        'leaf
-        (let* ((ra (subtree-rect (split-child-a node)))
-               (rr (subtree-rect node))
-               (horizontal? (eq? (split-orientation node) 'horizontal))
-               (ratio (if horizontal?
-                          (/ (caddr ra) (caddr rr))
-                          (/ (cadddr ra) (cadddr rr)))))
-          (list (if horizontal? 'hsplit 'vsplit)
-                ratio
-                (node->spec (split-child-a node))
-                (node->spec (split-child-b node)))))))
+        (let ((x (frame-x node)) (y (frame-y node)))
+          (values 'leaf x y (+ x (frame-w node)) (+ y (frame-h node))))
+        (let-values (((a ax ay ar ab) (walk (split-child-a node)))
+                     ((b bx by br bb) (walk (split-child-b node))))
+          (let ((x (min ax bx)) (y (min ay by))
+                (right (max ar br)) (bottom (max ab bb)))
+            (values (if (eq? (split-orientation node) 'horizontal)
+                        (list 'hsplit (/ (- ar ax) (- right x)) a b)
+                        (list 'vsplit (/ (- ab ay) (- bottom y)) a b))
+                    x y right bottom)))))
+  (let-values (((spec x y right bottom) (walk tree))) spec))
 
 (define (dump-layout-spec)
   "The active group's live tree as a layout spec."
@@ -1678,47 +1780,37 @@ current-frame-index)."
       (dump-frames)
       (dump-tree (group-tree g) (group-current-frame g))))
 
-(define (pad-list lst n fill)
-  (let ((l (if (> (length lst) n) (list-head lst n) lst)))
-    (append l (make-list (- n (length l)) fill))))
-
-;; Rebuilds a tree from a dump-frames snapshot, keeping only window ids
-;; in LIVE (stale ids dropped); LIVE windows the dump doesn't mention
-;; are appended to the first leaf. Returns (values tree current-leaf).
-(define (build-tree-from-dump dump live)
-  (let* ((spec (car dump))
-         (window-lists (cadr dump))
-         (currents (caddr dump))
-         (cur-idx (cadddr dump))
-         (tree (spec->tree spec))
+;; Rebuild the requested stacks in dump order. LIVE may contain repeated
+;; IDs: only membership comes from the table, never the order or count.
+(define* (build-tree-from-dump dump live #:optional (rect (current-head-rect)))
+  (let* ((tree (spec->tree (car dump)))
          (leaves (frame-leaves tree))
-         (placed '()))
-    (resize-subtree! tree (head-rect-x) (head-rect-y)
-                     (head-rect-w) (head-rect-h))
-    (for-each
-     (lambda (leaf ids cur)
-       (let ((keep (filter (lambda (id) (member id live)) ids)))
-         (set-frame-window-ids! leaf keep)
-         (set! placed (append placed keep))
-         (set-frame-current-window!
-          leaf (if (and cur (member cur keep))
-                   cur
-                   (if (null? keep) #f (car keep))))))
-     leaves
-     (pad-list window-lists (length leaves) '())
-     (pad-list currents (length leaves) #f))
+         (membership (make-hash-table)))
+    (apply resize-subtree! tree rect)
+    (for-each (lambda (id) (hash-set! membership id 'live)) live)
+    (let loop ((fs leaves) (lists (cadr dump)) (currents (caddr dump)))
+      (unless (null? fs)
+        (let* ((f (car fs))
+               (cur (and (pair? currents) (car currents)))
+               (keep (if (null? lists) '()
+                         (filter (lambda (id)
+                                   (and (hash-ref membership id)
+                                        (begin (hash-set! membership id 'placed) #t)))
+                                 (car lists)))))
+          (set-frame-window-ids! f keep)
+          (set-frame-current-window! f (if (and cur (member cur keep)) cur
+                                           (and (pair? keep) (car keep))))
+          (loop (cdr fs) (if (pair? lists) (cdr lists) '())
+                (if (pair? currents) (cdr currents) '())))))
     (let ((orphans (filter (lambda (id)
-                             (and (not (member id placed))
+                             (and (eq? (hash-ref membership id) 'live)
                                   (not (window-floating? id))))
                            live))
           (f (car leaves)))
-      (for-each
-       (lambda (id)
-         (set-frame-window-ids! f (append (frame-window-ids f) (list id)))
-         (unless (frame-current-window f)
-           (set-frame-current-window! f id)))
-       orphans))
-    (values tree (list-ref leaves (min cur-idx (- (length leaves) 1))))))
+      (unless (null? orphans)
+        (set-frame-window-ids! f (append (frame-window-ids f) orphans))
+        (unless (frame-current-window f) (set-frame-current-window! f (car orphans)))))
+    (values tree (list-ref leaves (min (cadddr dump) (- (length leaves) 1))))))
 
 (define (restore-frames! dump)
   "Replaces the active tree with a dump-frames snapshot (stale window
@@ -1748,10 +1840,8 @@ each head's geometry. Does not switch groups, change heads or synchronize."
   (define (rebuild hid tree cur)
     (call-with-values
         (lambda () (build-tree-from-dump (proc hid (dump-tree tree cur))
-                                        (tree-window-ids tree)))
-      (lambda (rebuilt selected)
-        (apply resize-subtree! rebuilt (subtree-rect tree))
-        (cons rebuilt selected))))
+                                        (tree-window-ids tree) (subtree-rect tree)))
+      cons))
   (let* ((active? (eq? g %active-group))
          (loaded (rebuild (if active? %current-head-id (group-loaded-head g))
                           (if active? %frame-tree (group-tree g))
@@ -1935,19 +2025,16 @@ without a snapshot for the current group and head."
   "Removes window ID's unmaximized gravity state."
   (hash-remove! %unmaximized id))
 
-(define (unmaximized-rect frame id)
-  (let* ((r (frame-display-rect frame))
-         (x (car r)) (y (cadr r)) (w (caddr r)) (h (cadddr r))
-         (uw (max 100 (quotient (* 2 w) 3)))
+(define (unmaximized-placement id grav x y w h)
+  (let* ((uw (max 100 (quotient (* 2 w) 3)))
          (uh (max 80 (quotient (* 2 h) 3)))
-         (grav (or (hash-ref %unmaximized id) 'center))
          (gx (cond ((memq grav '(left top-left bottom-left)) x)
                    ((memq grav '(right top-right bottom-right)) (- (+ x w) uw))
                    (else (+ x (quotient (- w uw) 2)))))
          (gy (cond ((memq grav '(top top-left top-right)) y)
                    ((memq grav '(bottom bottom-left bottom-right)) (- (+ y h) uh))
                    (else (+ y (quotient (- h uh) 2))))))
-    (list gx gy uw uh)))
+    (list id gx gy uw uh #f)))
 
 (define (unmaximize!)
   "Toggles the focused tiled window between filling its frame and a 2/3
@@ -1997,14 +2084,13 @@ rect positioned by its gravity (StumpWM unmaximize)."
   "Cycles the current window shown within the current frame ('other
 window')."
   (clear-float-focus!)
-  (let* ((ids (frame-window-ids %current-frame))
-         (n (length ids)))
-    ;; n = 1 with nothing shown (after clear-current-frame!) should re-show it too.
-    (when (and (> n 0) (or (> n 1) (not (frame-current-window %current-frame))))
-      (let* ((cur (frame-current-window %current-frame))
-             ;; cur can be #f after clear-current-frame!; start from the front then.
-             (idx (or (list-index (lambda (i) (equal? i cur)) ids) -1)))
-        (set-frame-current-window! %current-frame (list-ref ids (modulo (+ idx 1) n))))))
+  (let ((ids (frame-window-ids %current-frame))
+        (cur (frame-current-window %current-frame)))
+    (when (and (pair? ids) (or (pair? (cdr ids)) (not cur)))
+      (let ((tail (memv cur ids)))
+        (set-frame-current-window! %current-frame
+                                   (if (and tail (pair? (cdr tail)))
+                                       (cadr tail) (car ids))))))
   (sync-frames!))
 
 ;; All window ids in the active group, in frame order. This is the
@@ -2023,38 +2109,83 @@ window')."
 ;; The head id whose tree holds window ID in the active group, or #f.
 (define (head-of-window id)
   "Returns the active-group head containing tiled window ID, or #f."
-  (if (find (lambda (f) (member id (frame-window-ids f)))
-            (frame-leaves %frame-tree))
-      %current-head-id
-      (let ((found #f))
-        (hash-for-each
-         (lambda (hid pair)
-           (when (and (not found)
-                      (find (lambda (f) (member id (frame-window-ids f)))
-                            (frame-leaves (car pair))))
-             (set! found hid)))
-         (group-heads %active-group))
-        found)))
+  (if (frame-with-id %frame-tree id) %current-head-id (saved-head-of-window id)))
+
+(define (saved-head-of-window id)
+  (hash-fold (lambda (hid entry found)
+               (or found (and (frame-with-id (car entry) id) hid)))
+             #f (group-heads %active-group)))
+
+;; Visit nonempty window stacks in all-window-ids order, stopping on
+;; the first true result. Saved heads keep hash-map->list's ordering.
+(define (any-window-stack proc)
+  (define (visit head tree)
+    (any (lambda (frame)
+           (let ((ids (frame-window-ids frame)))
+             (and (pair? ids) (proc head frame ids))))
+         (frame-leaves tree)))
+  (or (visit %current-head-id %frame-tree)
+      (any (lambda (entry) (visit (car entry) (cdr entry)))
+           (hash-map->list (lambda (hid pair) (cons hid (car pair)))
+                           (group-heads %active-group)))
+      (let ((floats (group-floats %active-group)))
+        (and (pair? floats) (proc #f #f floats)))))
+
+(define (cycle-window! forward?)
+  (let ((current (focused-window-id))
+        (first #f) (first-head #f) (first-frame #f)
+        (prev #f) (prev-head #f) (prev-frame #f)
+        (matched? #f) (locations #f))
+    (define (choose id head frame)
+      ;; Mirrored IDs select their first loaded-head frame even when the
+      ;; cycling cursor landed on a later copy. The first stack already
+      ;; has its IDs available without building a table for the common
+      ;; single-stack case.
+      (cond
+       ((window-floating? id) (focus-window-by-id! id))
+       ((and first-frame (eqv? first-head %current-head-id)
+             (or (eq? frame first-frame) (memv id (frame-window-ids first-frame))))
+        (select-frame-window! id first-frame))
+       ((and locations (hashv-ref locations id))
+        => (lambda (f) (select-frame-window! id f)))
+       ((and frame (eqv? head %current-head-id)) (select-frame-window! id frame))
+       ((and head (= 1 (hash-count (const #t) (group-heads %active-group))))
+        (focus-window-on-head! id head))
+       ;; More than one saved head can mirror an ID. Resolve its owner
+       ;; in head-of-window order, which differs from cycling order.
+       (else (focus-window-by-id! id))))
+    (define (finish id head frame)
+      (unless (choose id head frame) (sync-frames!))
+      #t)
+    (define (visit head frame ids)
+      (unless first
+        (set! first (car ids)) (set! first-head head) (set! first-frame frame))
+      (let ((index? (and frame (eqv? head %current-head-id)
+                         (not (eq? frame first-frame)))))
+        (when (and index? (not locations)) (set! locations (make-hash-table)))
+        (let loop ((rest ids))
+          (and (pair? rest)
+               (let ((id (car rest)))
+                 (when index? (hashv-create-handle! locations id frame))
+                 (cond
+                  ((and forward? matched?) (finish id head frame))
+                  ((and (not forward?) (not matched?) (eqv? id current) prev)
+                   (finish prev prev-head prev-frame))
+                  (else
+                   (when (eqv? id current) (set! matched? #t))
+                   (set! prev id) (set! prev-head head) (set! prev-frame frame)
+                   (loop (cdr rest)))))))))
+    (unless (or (any-window-stack visit)
+                (and first (if forward? (finish first first-head first-frame)
+                               (finish prev prev-head prev-frame))))
+      (sync-frames!))))
 
 (define (focus-next-window!)
   "StumpWM's `next`: cycles through ALL windows of the group (the way
 emacs cycles buffers), not just the current frame's stack. Focus moves to
 wherever the next window lives -- its frame becomes current and the window
 is raised in it if it was hidden."
-  (let* ((ids (all-window-ids))
-         (n (length ids))
-         (cur (focused-window-id)))
-    (when (> n 0)
-      (let* ((idx (or (and cur (list-index (lambda (i) (equal? i cur)) ids)) -1))
-             (next-id (list-ref ids (modulo (+ idx 1) n))))
-        ;; focus-window-by-id! handles a window on another head and
-        ;; syncs itself; if it could not resolve the id (stale mirrors)
-        ;; run the sync anyway so placements, the status line and hooks
-        ;; still self-heal. An empty group gets the sync for the same
-        ;; reason.
-        (unless (focus-window-by-id! next-id)
-          (sync-frames!))))
-    (unless (> n 0) (sync-frames!))))
+  (cycle-window! #t))
 
 ;; Windows not currently visible: everything that isn't its frame's
 ;; current window.
@@ -2069,13 +2200,27 @@ is raised in it if it was hidden."
   "StumpWM's `pull` (pull-hidden-next): moves the next HIDDEN window of
 the group into the current frame and shows it. Never steals a window that
 is visible in another frame; a no-op when nothing is hidden."
-  (let ((hidden (hidden-window-ids)))
-    (unless (null? hidden)
-      (let* ((id (car hidden))
-             (f (frame-of-window id)))
-        (take-window-out! f id)
-        (frame-add-window! %current-frame id)
-        (sync-frames!)))))
+  (let ((earlier-visible #f))
+    (when (any-window-stack
+           (lambda (head frame ids)
+             (and frame
+                  (let* ((shown (frame-current-window frame))
+                         (id (find (lambda (id) (not (eqv? id shown))) ids)))
+                    (if id
+                        (begin
+                          (take-window-out! (or (and earlier-visible
+                                                     (hashv-ref earlier-visible id))
+                                                frame)
+                                            id)
+                          (frame-add-window! %current-frame id)
+                          #t)
+                        (begin
+                          ;; A mirrored hidden ID may be visible in an
+                          ;; earlier frame. Preserve first-owner selection.
+                          (unless earlier-visible (set! earlier-visible (make-hash-table)))
+                          (hashv-create-handle! earlier-visible shown frame)
+                          #f))))))
+      (sync-frames!))))
 
 (define (pull-window-from-other-frame!)
   "Finds the next window (round-robin, starting just after the current
@@ -2084,18 +2229,20 @@ frame as its new current window. A no-op if there is only one frame or no
 other frame holds any window. A cleared source contributes its first
 hidden window, leaving the remaining windows hidden."
   (let* ((leaves (frame-leaves %frame-tree))
-         (n (length leaves))
-         (idx (list-index (lambda (f) (eq? f %current-frame)) leaves)))
-    (when (and idx (> n 1))
-      (let loop ((i 1))
-        (when (<= i (- n 1))
-          (let ((candidate (list-ref leaves (modulo (+ idx i) n))))
-            (if (pair? (frame-window-ids candidate))
-                (let ((id (or (frame-current-window candidate)
-                              (car (frame-window-ids candidate)))))
-                  (take-window-out! candidate id)
-                  (frame-add-window! %current-frame id))
-                (loop (+ i 1))))))))
+         (here (memq %current-frame leaves)))
+    (define (occupied? frame) (pair? (frame-window-ids frame)))
+    (when here
+      (let ((candidate
+             (or (find occupied? (cdr here))
+                 (let loop ((rest leaves))
+                   (and (not (eq? rest here))
+                        (if (occupied? (car rest)) (car rest)
+                            (loop (cdr rest))))))))
+        (when candidate
+          (let ((id (or (frame-current-window candidate)
+                        (car (frame-window-ids candidate)))))
+            (take-window-out! candidate id)
+            (frame-add-window! %current-frame id))))))
   (sync-frames!))
 
 (define (focus-previous-frame!)
@@ -2111,26 +2258,21 @@ hidden window, leaving the remaining windows hidden."
 (define (focus-previous-window-in-frame!)
   "Cycles the current frame's shown window backwards."
   (clear-float-focus!)
-  (let* ((ids (frame-window-ids %current-frame))
-         (n (length ids)))
-    (when (and (> n 0) (or (> n 1) (not (frame-current-window %current-frame))))
-      (let* ((cur (frame-current-window %current-frame))
-             (idx (or (list-index (lambda (i) (equal? i cur)) ids) 0))) ; #f -> wrap to last
-        (set-frame-current-window! %current-frame (list-ref ids (modulo (- idx 1) n))))))
+  (let ((ids (frame-window-ids %current-frame))
+        (cur (frame-current-window %current-frame)))
+    (when (and (pair? ids) (or (pair? (cdr ids)) (not cur)))
+      (set-frame-current-window!
+       %current-frame
+       (if (eqv? cur (car ids)) (last ids)
+           (let loop ((rest (cdr ids)) (previous (car ids)))
+             (cond ((null? rest) previous)
+                   ((eqv? cur (car rest)) previous)
+                   (else (loop (cdr rest) (car rest)))))))))
   (sync-frames!))
 
 (define (focus-previous-window!)
   "StumpWM's `prev`: focus-next-window! backwards through the group."
-  (let* ((ids (all-window-ids))
-         (n (length ids))
-         (cur (focused-window-id)))
-    (when (> n 0)
-      (let* ((idx (or (and cur (list-index (lambda (i) (equal? i cur)) ids)) 0))
-             (prev-id (list-ref ids (modulo (- idx 1) n))))
-        ;; Same self-heal fallback as focus-next-window!.
-        (unless (focus-window-by-id! prev-id)
-          (sync-frames!))))
-    (unless (> n 0) (sync-frames!))))
+  (cycle-window! #f))
 
 (define (pull-hidden-previous!)
   "StumpWM's pull-hidden-previous: like pull-hidden-next! but takes the
@@ -2226,11 +2368,31 @@ and clears the marks."
 ;; adjacency is exact edge equality; among frames sharing that edge the
 ;; one with the largest perpendicular overlap wins.
 (define (frame-in-direction dir)
-  (directional-neighbor
-   %current-frame (frame-leaves %frame-tree) dir
-   #:rectangle (lambda (frame)
-                 (list (frame-x frame) (frame-y frame)
-                       (frame-w frame) (frame-h frame)))))
+  (let* ((origin %current-frame)
+         (x (frame-x origin)) (y (frame-y origin))
+         (right (+ x (frame-w origin))) (bottom (+ y (frame-h origin))))
+    (define (best-neighbor score)
+      (let loop ((leaves (frame-leaves %frame-tree)) (best #f) (overlap 0))
+        (if (null? leaves) best
+            (let* ((frame (car leaves))
+                   (n (and (not (eq? frame origin)) (score frame))))
+              (if (and n (> n overlap))
+                  (loop (cdr leaves) frame n)
+                  (loop (cdr leaves) best overlap))))))
+    (define (vertical-overlap f)
+      (rect-overlap y bottom (frame-y f) (+ (frame-y f) (frame-h f))))
+    (define (horizontal-overlap f)
+      (rect-overlap x right (frame-x f) (+ (frame-x f) (frame-w f))))
+    (case dir
+      ((left) (best-neighbor (lambda (f) (and (= x (+ (frame-x f) (frame-w f)))
+                                               (vertical-overlap f)))))
+      ((right) (best-neighbor (lambda (f) (and (= right (frame-x f))
+                                                (vertical-overlap f)))))
+      ((up) (best-neighbor (lambda (f) (and (= y (+ (frame-y f) (frame-h f)))
+                                             (horizontal-overlap f)))))
+      ((down) (best-neighbor (lambda (f) (and (= bottom (frame-y f))
+                                               (horizontal-overlap f)))))
+      (else (error "unknown direction" dir)))))
 
 (define (move-focus! dir)
   "Focuses the frame in direction DIR; at a screen edge, crosses to the
@@ -2392,11 +2554,17 @@ and floating windows."
         (let ((first (quotient (* before budget) total)))
           (values first (- budget first))))))
 
+(define (inset-gap-values x y w h left top right bottom)
+  (let-values (((l r) (fit-gap-pair w left right))
+               ((t b) (fit-gap-pair h top bottom)))
+    (values (+ x l) (+ y t) (- w l r) (- h t b))))
+
 (define (inset-gap-rect rect left top right bottom)
-  (let-values (((l r) (fit-gap-pair (caddr rect) left right))
-               ((t b) (fit-gap-pair (cadddr rect) top bottom)))
-    (list (+ (car rect) l) (+ (cadr rect) t)
-          (- (caddr rect) l r) (- (cadddr rect) t b))))
+  (call-with-values
+      (lambda ()
+        (inset-gap-values (car rect) (cadr rect) (caddr rect) (cadddr rect)
+                          left top right bottom))
+    list))
 
 (define (refresh-gaps!)
   ;; Always derive from backend rectangles, never from already inset heads.
@@ -2451,11 +2619,10 @@ Use configure-gaps! and gaps-on! for StumpWM-style per-edge padding."
   (set! %outer-gap outer)
   (refresh-gaps!))
 
-(define (frame-display-rect frame)
+(define (frame-display-values frame left top right bottom transients)
   (let* ((x (frame-x frame)) (y (frame-y frame))
          (w (frame-w frame)) (h (frame-h frame))
          (id (frame-current-window frame))
-         (transients (current-gap-transients))
          (enabled (and %gaps-enabled?
                        (not (and (eq? %gap-mode 'stumpwm) transients
                                  (hash-ref transients id)))))
@@ -2466,13 +2633,20 @@ Use configure-gaps! and gaps-on! for StumpWM-style per-edge padding."
                    (if (eq? %gap-mode 'legacy) %outer-gap
                        (+ inner %swm-outer-gap)))))
     (if (not enabled)
-        (list x y w h)
-        (inset-gap-rect
-         (list x y w h)
-         (if (= x (head-rect-x)) edge inner)
-         (if (= y (head-rect-y)) edge inner)
-         (if (= (+ x w) (+ (head-rect-x) (head-rect-w))) edge inner)
-         (if (= (+ y h) (+ (head-rect-y) (head-rect-h))) edge inner)))))
+        (values x y w h)
+        (inset-gap-values x y w h
+                          (if (= x left) edge inner)
+                          (if (= y top) edge inner)
+                          (if (= (+ x w) right) edge inner)
+                          (if (= (+ y h) bottom) edge inner)))))
+
+(define (current-frame-display-values frame)
+  (let ((r (current-head-rect)))
+    (frame-display-values frame (car r) (cadr r) (rect-right r) (rect-bottom r)
+                          (current-gap-transients))))
+
+(define (frame-display-rect frame)
+  (call-with-values (lambda () (current-frame-display-values frame)) list))
 
 ;; Called (when set) at the end of every sync-frames! -- (minde
 ;; groups) uses it to keep the status-line file for external bars (eww)
@@ -2482,79 +2656,86 @@ Use configure-gaps! and gaps-on! for StumpWM-style per-edge padding."
   "Sets PROC to run after every completed frame synchronization."
   (set! %sync-hook proc))
 
-(define (frame-placements head-rect tree)
-  "Returns the placements TREE needs under HEAD-RECT as a list of
-(id x y w h tiled?) entries: each frame's current window at the frame's
-display rectangle (or its unmaximized float rectangle), every other window
-of the frame parked off-screen. Pure: nothing is sent to Rust."
-  (parameterize ((current-head-rect head-rect))
-    (append-map
-     (lambda (frame)
-       (let ((cur (frame-current-window frame))
-             (rect (frame-display-rect frame)))
-         (map
-          (lambda (id)
-            (cond
-             ((not (equal? id cur))
-              (list id %offscreen-x %offscreen-y (frame-w frame) (frame-h frame) #t))
-             ;; Unmaximized: 2/3 rect by gravity, placed without the
-             ;; tiled states (wm-place-float) so CSD corners return.
-             ((hash-ref %unmaximized id)
-              (append (list id) (unmaximized-rect frame id) (list #f)))
-             (else
-              (let ((bw (min %border-width
-                             (quotient (max 0 (- (caddr rect) 1)) 2)
-                             (quotient (max 0 (- (cadddr rect) 1)) 2))))
-                (list id
-                      (+ (car rect) bw) (+ (cadr rect) bw)
-                      (- (caddr rect) (* 2 bw)) (- (cadddr rect) (* 2 bw))
-                      #t)))))
-          (frame-window-ids frame))))
-     (frame-leaves tree))))
+(define (placed-at? id x y w h)
+  (let ((r (hash-ref %placed-rects id)))
+    (and r (equal? (car r) x) (equal? (cadr r) y)
+         (equal? (caddr r) w) (equal? (cadddr r) h))))
+
+(define (plan-tiled-placement id x y w h pending)
+  (if (placed-at? id x y w h)
+      pending
+      (cons (list id x y w h #t) pending)))
+
+(define (plan-visible-placement frame id left top right bottom transients pending)
+  (let-values (((x y w h) (frame-display-values frame left top right bottom transients)))
+    (let ((gravity (hash-ref %unmaximized id)))
+      (if gravity
+          (cons (unmaximized-placement id gravity x y w h) pending)
+          (let ((bw (min %border-width
+                         (quotient (max 0 (- w 1)) 2)
+                         (quotient (max 0 (- h 1)) 2))))
+            (plan-tiled-placement id (+ x bw) (+ y bw)
+                                  (- w (* 2 bw)) (- h (* 2 bw)) pending))))))
+
+(define (plan-head-placements bounds tree fullscreen transients pending)
+  ;; Accumulate only changes, in reverse traversal order. Leave the cache
+  ;; untouched until all heads and the focus rectangle have been planned:
+  ;; duplicate IDs must each compare with the same pre-pass geometry.
+  (let ((left (car bounds)) (top (cadr bounds))
+        (right (rect-right bounds)) (bottom (rect-bottom bounds)))
+    (let frames ((rest (frame-leaves tree)) (pending pending))
+      (if (null? rest)
+          pending
+          (let* ((frame (car rest)) (current (frame-current-window frame))
+                 (w (frame-w frame)) (h (frame-h frame)))
+            (let windows ((ids (frame-window-ids frame)) (pending pending))
+              (if (null? ids)
+                  (frames (cdr rest) pending)
+                  (let ((id (car ids)))
+                    (windows
+                     (cdr ids)
+                     (cond ((equal? id fullscreen) pending)
+                           ((equal? id current)
+                            (plan-visible-placement frame id left top right bottom
+                                                    transients pending))
+                           (else (plan-tiled-placement id %offscreen-x %offscreen-y
+                                                       w h pending))))))))))))
+
+(define (send-placements! wanted)
+  (for-each
+   (lambda (p)
+     (if (list-ref p 5)
+         (hash-set! %placed-rects (car p)
+                    (list (cadr p) (caddr p) (cadddr p) (list-ref p 4)))
+         (forget-placement! (car p))))
+   wanted)
+  (let ((failed
+         (or (native-place-windows wanted)
+             ;; Unit tests and older binaries can lack the batch primitive.
+             (filter-map
+              (lambda (p)
+                (let ((place (if (list-ref p 5) native-place-window native-place-float)))
+                  (and (not (place (car p) (cadr p) (caddr p) (cadddr p) (list-ref p 4)))
+                       (car p))))
+              wanted))))
+    (for-each forget-placement! failed)
+    failed))
 
 (define (apply-placements! placements)
-  "Sends PLACEMENTS (see frame-placements) to Rust: one wm-place-windows
-call when that primitive is bound, else one wm-place-window /
-wm-place-float call per entry. Tiled entries whose rectangle Rust already
-has (%placed-rects) are skipped; float entries are always sent and drop
-the cache entry so the next tiled placement is resent. Returns the ids
-Rust reported as unknown, which are also dropped from the cache."
-  (let* ((rect-of (lambda (p) (list (cadr p) (caddr p) (cadddr p) (car (cddddr p)))))
-         (tiled? (lambda (p) (list-ref p 5)))
-         (wanted (filter (lambda (p)
-                           (or (not (tiled? p))
-                               (let ((cached (hash-ref %placed-rects (car p))))
-                                 (not (and cached
-                                           (equal? (car cached) (cadr p))
-                                           (equal? (cadr cached) (caddr p))
-                                           (equal? (caddr cached) (cadddr p))
-                                           (equal? (cadddr cached) (car (cddddr p))))))))
-                         placements)))
-    (for-each (lambda (p)
-                (if (tiled? p)
-                    (hash-set! %placed-rects (car p) (rect-of p))
-                    (forget-placement! (car p))))
-              wanted)
-    (let ((failed
-           (or (rust-call-if-bound 'wm-place-windows wanted)
-               ;; No batch primitive (unit tests, older binaries): send
-               ;; each entry through the single-window primitives.
-               (filter-map
-                (lambda (p)
-                  (and (not (apply rust-call
-                                   (if (tiled? p) 'wm-place-window 'wm-place-float)
-                                   (car p) (rect-of p)))
-                       (car p)))
-                wanted))))
-      (for-each forget-placement! failed)
-      failed)))
+  "Sends changed (id x y w h tiled?) entries to Rust, returning failed IDs.
+Float entries are always sent and invalidate tiled geometry."
+  (send-placements!
+   (filter (lambda (p)
+             (or (not (list-ref p 5))
+                 (not (placed-at? (car p) (cadr p) (caddr p) (cadddr p) (list-ref p 4)))))
+           placements)))
 
 (define (sync-frames-now!)
   "Synchronizes frames with one batch of transient metadata when gaps need it."
   (if (and %gaps-enabled? (eq? %gap-mode 'stumpwm))
-      (let ((transients (make-hash-table)))
-        (for-each (lambda (id) (hash-set! transients id #t))
-                  (or (rust-call-if-bound 'wm-transient-ids) '()))
+      (let* ((ids (native-transient-ids))
+             (transients (and (pair? ids) (make-hash-table))))
+        (when transients (for-each (lambda (id) (hash-set! transients id #t)) ids))
         (parameterize ((current-gap-transients transients))
           (sync-frames-with-gap-state!)))
       (sync-frames-with-gap-state!)))
@@ -2569,19 +2750,18 @@ Runs in three phases so a policy error cannot leave the desktop half
 applied: the whole placement plan is computed first (pure, so an error
 surfaces before anything reaches Rust), then it is applied as one batch,
 then the focus/shown bookkeeping and hooks run."
-  (let* ((plan (append-map
-                (lambda (rect+tree)
-                  (frame-placements (car rect+tree) (cdr rect+tree)))
-                (active-head-trees)))
-         ;; Tell Rust where the selected frame is, so the focus border
-         ;; marks the frame itself (visible even when the frame is empty).
-         (focus-rect (frame-display-rect %current-frame))
+  (let* ((fullscreen (fullscreen-window))
+         (transients (current-gap-transients))
+         (plan (fold (lambda (head pending)
+                       (plan-head-placements (car head) (cdr head) fullscreen
+                                             transients pending))
+                     '() (active-head-trees)))
          (focused (focused-window-id)))
-    ;; Restoring a fullscreen group also lays out its other windows/heads,
-    ;; but never briefly resizes the fullscreen client to a tiled frame.
-    (apply-placements! (filter (lambda (p) (not (equal? (car p) (fullscreen-window))))
-                              plan))
-    (apply wm-focus-rect focus-rect)
+    ;; Keep the border even on an empty frame. Compute it before any
+    ;; native calls, whose callbacks can change the current selection.
+    (let-values (((x y w h) (current-frame-display-values %current-frame)))
+      (send-placements! (reverse! plan))
+      (wm-focus-rect x y w h))
     (if focused
         (wm-focus-window focused)
         ;; Empty current frame: drop keyboard focus so a hidden/unmapped
@@ -2651,8 +2831,7 @@ Returning to a fullscreen group restores its window and focus."
   "Whether ID can be selected from GROUP's floating list or frame trees."
   (if (window-floating? id)
       (member id (group-floats group))
-      (any (lambda (frame) (member id (frame-window-ids frame)))
-           (append-map frame-leaves (group-all-trees group)))))
+      (group-contains-tiled-id? group id)))
 
 (define (prune-fullscreen-owners!)
   ;; Explicit moves/merges/sticky transfers end fullscreen for the moved
@@ -2664,11 +2843,11 @@ Returning to a fullscreen group restores its window and focus."
        (hashq-remove! %group-fullscreens group)
        (forget-placement! (fullscreen-id full))
        (rust-call 'wm-set-fullscreen (fullscreen-id full) #f)))
-   (filter identity
-           (hash-map->list
-            (lambda (group full)
-              (and (not (group-owns-window? group (fullscreen-id full))) group))
-            %group-fullscreens))))
+   (hash-fold
+    (lambda (group full stale)
+      (if (group-owns-window? group (fullscreen-id full))
+          stale (cons group stale)))
+    '() %group-fullscreens)))
 
 (define* (fullscreen-window #:optional (group %active-group))
   "Returns GROUP's fullscreen window identifier, or #f.

@@ -391,13 +391,16 @@
 
 ;; ---------------------------------------------------------------------
 
-(check "empty window set has zero distinct IDs"
-       ((@@ (minde groups) distinct-window-count) '()) 0)
-(check "mirrored and repeated IDs are counted once"
-       ((@@ (minde groups) distinct-window-count) '(1 2 3 2 1 3 3)) 3)
-(check "large numeric window IDs retain equality semantics"
-       ((@@ (minde groups) distinct-window-count)
-        (list (expt 2 80) (+ (expt 2 80) 0) 7)) 2)
+(let* ((group (make-empty-group "count" 100 100))
+       (tree ((@ (minde compositor model) group-tree) group))
+       (count (@@ (minde groups) distinct-window-count)))
+  (check "empty window set has zero distinct IDs" (count group) 0)
+  ((@ (minde compositor model) set-frame-window-ids!) tree '(1 2 3))
+  ((@ (minde compositor model) set-group-floats!) group '(2 1 3 3))
+  (check "mirrored and repeated IDs are counted once" (count group) 3)
+  ((@ (minde compositor model) set-frame-window-ids!) tree (list (expt 2 80)))
+  ((@ (minde compositor model) set-group-floats!) group (list (+ (expt 2 80) 0) 7))
+  (check "large numeric window IDs retain equality semantics" (count group) 2))
 
 ;; Fullscreen is group-local: other groups keep tiling/focus, and coming
 ;; back restores fullscreen without an intermediate tiled-size configure.
