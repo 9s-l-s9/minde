@@ -25,9 +25,11 @@ mod png;
 mod render;
 mod runtime_dir;
 mod screenshot;
+mod socket_line;
 #[cfg(test)]
 mod space_bench;
 mod state;
+mod synthetic_keymap;
 mod timing;
 mod touch;
 mod transfer;

@@ -425,6 +425,9 @@ pub struct UdevBackendData {
     primary_gpu: DrmNode,
     gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     devices: HashMap<DrmNode, DeviceData>,
+    /// Enabled heads with DPMS Off. Updated alongside HeadEntry's enabled
+    /// and power transitions so idle input can test it without a head scan.
+    pub(crate) powered_off: Vec<Output>,
     /// Whether `handle-startup!` has fired (once, on the first output).
     started: bool,
     /// Set while the libseat session is paused (VT switched away): the DRM
@@ -580,6 +583,7 @@ pub fn init_udev(
         primary_gpu,
         gpus,
         devices: HashMap::new(),
+        powered_off: Vec::new(),
         started: false,
         paused: !session.is_active(),
         dmabuf_state: None,
@@ -1015,9 +1019,6 @@ fn scan_connectors(state: &mut MindeState, node: DrmNode, probe: ConnectorProbe)
         state.invalidate_lock_presentation();
         state.space.refresh();
         state.update_usable_area();
-        // A replacement Output can keep the same Scheme head ID and
-        // geometry, so update_usable_area need not detect an association change.
-        state.refresh_foreign_toplevel_outputs();
         state.update_fractional_scales();
         state.reconfigure_lock_surfaces();
         state.absolute_pointer_motion.reset();
@@ -1330,6 +1331,9 @@ fn enable_head_with_power(
         return Err(err);
     }
 
+    if power == PowerState::Off {
+        udev.powered_off.push(output);
+    }
     state.space.refresh();
     if !state.applying_output_config {
         state.update_usable_area();
@@ -1492,6 +1496,9 @@ fn disable_head_inner(
 
     let output = entry.output.clone();
     let global = entry.global.take();
+    if was_powered_off {
+        udev.powered_off.retain(|head| head != &output);
+    }
     info!(?crtc, output = %output.name(), "disabling head");
 
     // The Output and its controls survive disable/enable. Report the reset
@@ -1967,6 +1974,7 @@ impl MindeState {
         if !on {
             info!(?crtc, output = %output.name(), "powering head off");
             entry.power = PowerState::Off;
+            udev.powered_off.push(output.clone());
             // Cancel any pending watchdog/rate-limit timer, then release
             // the CRTC (Drop for DrmOutput); with no surface the damage
             // loop simply stays idle for this head.
@@ -2014,22 +2022,9 @@ impl MindeState {
         {
             entry.power = PowerState::On;
         }
+        udev.powered_off.retain(|head| head != output);
         self.render_now(node, crtc);
         Ok(())
-    }
-
-    /// Whether the udev head for `output` is powered on. `None` if the
-    /// output is not a udev head.
-    pub(crate) fn udev_output_power(&self, output: &Output) -> Option<bool> {
-        let (node, crtc) = self.udev_head_for_output(output)?;
-        let entry = self
-            .udev_data
-            .as_ref()?
-            .devices
-            .get(&node)?
-            .heads
-            .get(&crtc)?;
-        Some(entry.power == PowerState::On)
     }
 
     /// The udev backend's `backend_realize_head`: enables or disables the

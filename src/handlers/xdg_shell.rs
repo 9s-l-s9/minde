@@ -3,7 +3,7 @@
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     desktop::{
-        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
+        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
         WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords,
         layer_map_for_output,
     },
@@ -27,6 +27,10 @@ use smithay::{
         },
     },
 };
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::layer_shell::layer_output;
 
 use crate::{
     MindeState,
@@ -79,6 +83,33 @@ fn request_fullscreen(surface: &ToplevelSurface, id: u64, on: bool) {
     }
 }
 
+#[derive(Default)]
+struct TitleDirty(AtomicBool);
+
+fn mark_title_dirty(surface: &ToplevelSurface) {
+    with_states(surface.wl_surface(), |states| {
+        states.data_map.insert_if_missing(TitleDirty::default);
+        states
+            .data_map
+            .get::<TitleDirty>()
+            .unwrap()
+            .0
+            .store(true, Ordering::Relaxed);
+    });
+}
+
+pub(super) fn take_title_dirty(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states.data_map.get::<TitleDirty>().is_some_and(|dirty| {
+            if !dirty.0.load(Ordering::Relaxed) {
+                return false;
+            }
+            dirty.0.store(false, Ordering::Relaxed);
+            true
+        })
+    })
+}
+
 impl XdgShellHandler for MindeState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -87,6 +118,14 @@ impl XdgShellHandler for MindeState {
     fn new_toplevel(&mut self, _surface: ToplevelSurface) {
         // The role remains in XdgShellState while unmapped. Its first empty
         // commit gets a configure; only a buffer-bearing commit maps it.
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        mark_title_dirty(&surface);
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        mark_title_dirty(&surface);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -338,22 +377,12 @@ fn check_grab(
     Some(start_data)
 }
 
-/// Process popup configure handshakes after `WlSurface::commit`.
-pub fn handle_popup_commit(popups: &mut PopupManager, surface: &WlSurface) {
-    popups.commit(surface);
-    if let Some(popup) = popups.find_popup(surface) {
-        match popup {
-            PopupKind::Xdg(ref xdg) => {
-                if !xdg.is_initial_configure_sent() {
-                    // NOTE: This should never fail as the initial configure is always
-                    // allowed.
-                    if let Err(error) = xdg.send_configure() {
-                        tracing::warn!(%error, "failed to send initial popup configure");
-                    }
-                }
-            }
-            PopupKind::InputMethod(ref _input_method) => {}
-        }
+/// Finish the first xdg popup configure handshake after association.
+pub(super) fn configure_committed_popup(popup: &PopupSurface) {
+    if !popup.is_initial_configure_sent()
+        && let Err(error) = popup.send_configure()
+    {
+        tracing::warn!(%error, "failed to send initial popup configure");
     }
 }
 
@@ -366,23 +395,26 @@ impl MindeState {
         surface: &WlSurface,
         window: Option<Window>,
     ) -> Option<Window> {
+        let has_buffer =
+            with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false);
+        if let Some(window) = window {
+            if has_buffer {
+                window.on_commit();
+                return Some(window);
+            }
+            // Smithay resets the role on unmap. Answer the next empty
+            // commit with the new mapping's initial configure.
+            self.unmap_window(&window);
+            return None;
+        }
         let configured = with_states(surface, |states| {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
                 .map(|data| data.lock().unwrap().initial_configure_sent)
-        });
-        let Some(configured) = configured else {
-            return window;
-        };
-        let has_buffer =
-            with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false);
-        if has_buffer && window.is_some() {
-            return window;
-        }
-        let unmapping = !has_buffer && window.is_some();
-        if unmapping && let Some(window) = &window {
-            self.unmap_window(window);
+        })?;
+        if configured && !has_buffer {
+            return None;
         }
         let toplevel = self
             .xdg_shell_state
@@ -390,9 +422,7 @@ impl MindeState {
             .iter()
             .find(|toplevel| toplevel.wl_surface() == surface)
             .cloned()?;
-        // Smithay resets the role when a null buffer unmaps it. The initial
-        // configure answers the client's next bufferless commit, not this one.
-        if !configured && !unmapping {
+        if !configured {
             toplevel.send_configure();
         }
         if !has_buffer {
@@ -404,6 +434,8 @@ impl MindeState {
         });
         // A fresh Window gives each mapping a new ID. Old foreign handles and
         // automation selectors must never address a remapped toplevel.
+        // Registration seeds the metadata snapshot from the live role.
+        take_title_dirty(surface);
         let window = Window::new_wayland_window(toplevel);
         window.on_commit();
         self.space.map_element(window.clone(), (0, 0), false);
@@ -439,9 +471,9 @@ impl MindeState {
                 )
             })
         } else {
-            self.space.outputs().find_map(|output| {
-                let bounds = self.space.output_geometry(output)?;
-                let map = layer_map_for_output(output);
+            layer_output(&root).and_then(|output| {
+                let bounds = self.space.output_geometry(&output)?;
+                let map = layer_map_for_output(&output);
                 let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
                 let mut geometry = map.layer_geometry(layer)?;
                 // LayerMap positions are output-local, unlike Space windows.

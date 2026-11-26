@@ -14,7 +14,7 @@ use smithay::{
     wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint},
 };
 
-use super::{constraint_region, surface_input_region};
+use super::{region_contains, surface_input_contains};
 use crate::MindeState;
 
 pub(super) struct ConstraintRecord {
@@ -140,25 +140,29 @@ impl MindeState {
                 return None;
             }
             let hint = record.hint?;
+            let active_lock = with_pointer_constraint(&record.surface, pointer, |constraint| {
+                constraint.is_some_and(|constraint| {
+                    constraint.is_active() && matches!(&*constraint, PointerConstraint::Locked(_))
+                })
+            });
+            if !active_lock {
+                return None;
+            }
             let origin = self
                 .surface_under(self.pointer_location)
                 .filter(|(surface, _)| surface == &record.surface)
                 .map(|(_, origin)| origin)
                 .or(record.origin)?;
-            let input = surface_input_region(&record.surface);
-            if !input.iter().any(|rect| rect.to_f64().contains(hint)) {
+            let current = self.pointer_location - origin;
+            if !surface_input_contains(&record.surface, hint)
+                || !surface_input_contains(&record.surface, current)
+            {
                 return None;
             }
-            let active = with_pointer_constraint(&record.surface, pointer, |constraint| {
-                constraint.is_some_and(|constraint| {
-                    constraint.is_active()
-                        && matches!(&*constraint, PointerConstraint::Locked(_))
-                        && constraint_region(&input, constraint.region())
-                            .iter()
-                            .any(|rect| rect.to_f64().contains(self.pointer_location - origin))
-                })
+            let inside = with_pointer_constraint(&record.surface, pointer, |constraint| {
+                constraint.is_some_and(|constraint| region_contains(constraint.region(), current))
             });
-            active.then_some(origin + hint)
+            inside.then_some(origin + hint)
         })();
         Some((record.current, hint))
     }

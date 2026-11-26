@@ -2,13 +2,11 @@
 //! Preferred scale follows a window's committed geometry and its whole family
 //! of popup/subsurface children. Newly assigned roles refresh their own tree.
 use smithay::{
-    desktop::{Space, Window, WindowSurfaceType, find_popup_root_surface, layer_map_for_output},
+    desktop::{Space, Window, layer_map_for_output},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Rectangle},
     wayland::{
-        compositor::{
-            SurfaceData, TraversalAction, get_parent, with_states, with_surface_tree_downward,
-        },
+        compositor::{SurfaceData, TraversalAction, with_states, with_surface_tree_downward},
         fractional_scale::{FractionalScaleHandler, with_fractional_scale},
         seat::WaylandFocus,
     },
@@ -18,6 +16,8 @@ use crate::{
     MindeState,
     state::{largest_output_overlap, window_for_surface},
 };
+
+use super::layer_shell::layer_output;
 
 #[cfg(test)]
 mod tests;
@@ -49,25 +49,12 @@ impl FractionalScaleHandler for MindeState {
 
 impl MindeState {
     pub(crate) fn output_scale_for_surface(&self, surface: &WlSurface) -> f64 {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
-        if let Some(popup) = self.popups.find_popup(&root)
-            && let Ok(parent) = find_popup_root_surface(&popup)
-        {
-            root = parent;
-        }
+        let root = self.surface_root(surface);
         if let Some(window) = window_for_surface(&root) {
             return scale_for_geometry(&self.space, self.space.element_geometry(&window));
         }
-        for output in self.space.outputs() {
-            if layer_map_for_output(output)
-                .layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)
-                .is_some()
-            {
-                return output.current_scale().fractional_scale();
-            }
+        if let Some(output) = layer_output(&root) {
+            return output.current_scale().fractional_scale();
         }
         scale_for_geometry(&self.space, None)
     }
@@ -88,10 +75,14 @@ impl MindeState {
     /// Geometry lookup is immediate: Space's cached output memberships may
     /// still describe the previous placement until its next refresh.
     pub(crate) fn update_window_fractional_scale(&self, window: &Window) {
+        let scale = scale_for_geometry(&self.space, self.space.element_geometry(window));
+        self.apply_window_fractional_scale(window, scale);
+    }
+
+    pub(super) fn apply_window_fractional_scale(&self, window: &Window, scale: f64) {
         let Some(surface) = window.wl_surface() else {
             return;
         };
-        let scale = scale_for_geometry(&self.space, self.space.element_geometry(window));
         let unchanged = with_states(&surface, |states| {
             with_fractional_scale(states, |fractional| {
                 fractional.preferred_scale() == Some(scale)

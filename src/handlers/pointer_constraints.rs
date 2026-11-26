@@ -91,6 +91,13 @@ impl MindeState {
         let Some(surface) = pointer.current_focus() else {
             return (proposed, false);
         };
+        // Check Smithay's live constraint before reading any surface geometry.
+        let Some(locked) = with_pointer_constraint(&surface, &pointer, |constraint| {
+            let constraint = constraint.filter(|constraint| constraint.is_active())?;
+            Some(matches!(&*constraint, PointerConstraint::Locked(_)))
+        }) else {
+            return (proposed, false);
+        };
         let origin = under
             .filter(|(under, _)| under == &surface)
             .map(|(_, origin)| *origin)
@@ -103,36 +110,37 @@ impl MindeState {
             return (proposed, false);
         };
         let current = self.pointer_location;
-        let mut out = (proposed, false);
+        let local = current - origin;
+        // Smithay holds the surface-state lock inside with_pointer_constraint.
+        // Collect input geometry separately; a lock only needs a point query.
+        let (input_contains_point, input_region) = if locked {
+            (surface_input_contains(&surface, local), Vec::new())
+        } else {
+            (false, surface_input_region(&surface))
+        };
         let mut deactivated = false;
-        // Smithay holds the surface-state lock inside with_pointer_constraint;
-        // collect input geometry first, never re-enter with_states there.
-        let input_region = surface_input_region(&surface);
-        with_pointer_constraint(&surface, &pointer, |constraint| {
-            let Some(constraint) = constraint else {
-                return;
+        let out = with_pointer_constraint(&surface, &pointer, |constraint| {
+            let Some(constraint) = constraint.filter(|constraint| constraint.is_active()) else {
+                return (proposed, false);
             };
-            if !constraint.is_active() {
-                return;
-            }
-            let region = constraint_region(&input_region, constraint.region());
-            let local = current - origin;
-            // A committed input/constraint region can exclude the parked
-            // pointer. Release it instead of retaining an impossible grab.
-            if !region.iter().any(|r| r.to_f64().contains(local)) {
-                constraint.deactivate();
-                deactivated = true;
-                return;
-            }
-            match &*constraint {
-                PointerConstraint::Locked(_) => out = (current, true),
-                PointerConstraint::Confined(_) => {
-                    out = (
+            if locked {
+                if input_contains_point && region_contains(constraint.region(), local) {
+                    return (current, true);
+                }
+            } else {
+                let region = constraint_region(input_region, constraint.region());
+                if region.iter().any(|r| r.to_f64().contains(local)) {
+                    return (
                         confine_motion(local, proposed - origin, &region) + origin,
                         false,
                     );
                 }
             }
+            // A committed input/constraint region can exclude the parked
+            // pointer. Release it instead of retaining an impossible grab.
+            constraint.deactivate();
+            deactivated = true;
+            (proposed, false)
         });
         if deactivated
             && let Some(record) = self
@@ -160,25 +168,25 @@ impl MindeState {
         if pointer.current_focus().as_ref() != Some(surface) {
             return;
         }
-        let loc = self.pointer_location;
-        // Smithay holds the surface-state lock inside with_pointer_constraint;
-        // collect input geometry first, never re-enter with_states there.
-        let input_region = surface_input_region(surface);
-        let activated = with_pointer_constraint(surface, &pointer, |constraint| {
-            if let Some(constraint) = constraint
-                && !constraint.is_active()
-            {
-                let local = loc - *origin;
-                let inside = constraint_region(&input_region, constraint.region())
-                    .iter()
-                    .any(|r| r.to_f64().contains(local));
-                if inside {
-                    constraint.activate();
-                    return true;
+        let Some(active) = with_pointer_constraint(surface, &pointer, |constraint| {
+            constraint.map(|constraint| constraint.is_active())
+        }) else {
+            return;
+        };
+        let local = self.pointer_location - *origin;
+        let activated = !active
+            && surface_input_contains(surface, local)
+            && with_pointer_constraint(surface, &pointer, |constraint| {
+                let Some(constraint) = constraint.filter(|constraint| !constraint.is_active())
+                else {
+                    return false;
+                };
+                if !region_contains(constraint.region(), local) {
+                    return false;
                 }
-            }
-            false
-        });
+                constraint.activate();
+                true
+            });
         if let Some(record) = self
             .pointer_constraint_records
             .current_mut(surface, &pointer)
@@ -199,24 +207,49 @@ fn surface_input_region(surface: &WlSurface) -> Vec<Rectangle<i32, Logical>> {
     else {
         return Vec::new();
     };
-    let input = with_states(surface, |states| {
-        states
-            .cached_state
-            .get::<SurfaceAttributes>()
-            .current()
-            .input_region
-            .clone()
-    });
-    region_rectangles(Rectangle::from_size(size), input.as_ref())
+    with_states(surface, |states| {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        region_rectangles(
+            Rectangle::from_size(size),
+            attributes.current().input_region.as_ref(),
+        )
+    })
+}
+
+fn surface_input_contains(surface: &WlSurface, point: Point<f64, Logical>) -> bool {
+    let Some(size) = with_renderer_surface_state(surface, |data| data.surface_size()).flatten()
+    else {
+        return false;
+    };
+    Rectangle::from_size(size).to_f64().contains(point)
+        && with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            region_contains(attributes.current().input_region.as_ref(), point)
+        })
+}
+
+/// For a single point, only the last operation covering it matters.
+fn region_contains(region: Option<&RegionAttributes>, point: Point<f64, Logical>) -> bool {
+    region.is_none_or(|region| {
+        region
+            .rects
+            .iter()
+            .rev()
+            .find(|(_, rect)| rect.to_f64().contains(point))
+            .is_some_and(|(kind, _)| matches!(kind, RectangleKind::Add))
+    })
 }
 
 fn constraint_region(
-    input: &[Rectangle<i32, Logical>],
+    input: Vec<Rectangle<i32, Logical>>,
     constraint: Option<&RegionAttributes>,
 ) -> Vec<Rectangle<i32, Logical>> {
+    let Some(constraint) = constraint else {
+        return input;
+    };
     input
-        .iter()
-        .flat_map(|r| region_rectangles(*r, constraint))
+        .into_iter()
+        .flat_map(|rect| region_rectangles(rect, Some(constraint)))
         .collect()
 }
 
@@ -328,6 +361,113 @@ mod tests {
 
     fn bounds() -> Rectangle<i32, Logical> {
         Rectangle::new((0, 0).into(), (200, 200).into())
+    }
+
+    #[test]
+    fn point_membership_matches_effective_region_with_holes_and_edges() {
+        let input = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, bounds()),
+                (
+                    RectangleKind::Subtract,
+                    Rectangle::new((25, 50).into(), (100, 100).into()),
+                ),
+                (
+                    RectangleKind::Add,
+                    Rectangle::new((50, 50).into(), (25, 25).into()),
+                ),
+            ],
+        };
+        let limit = RegionAttributes {
+            rects: vec![
+                (
+                    RectangleKind::Add,
+                    Rectangle::new((-25, 25).into(), (150, 100).into()),
+                ),
+                (
+                    RectangleKind::Subtract,
+                    Rectangle::new((50, 50).into(), (25, 25).into()),
+                ),
+            ],
+        };
+        for input in [None, Some(&input)] {
+            for limit in [None, Some(&limit)] {
+                let rectangles = constraint_region(region_rectangles(bounds(), input), limit);
+                for x in [
+                    -25.0, 0.0, 24.75, 25.0, 49.75, 50.0, 74.75, 75.0, 124.75, 125.0, 199.75, 200.0,
+                ] {
+                    for y in [-0.25, 25.0, 49.75, 50.0, 74.75, 75.0, 125.0, 149.75, 150.0] {
+                        let point = (x, y).into();
+                        assert_eq!(
+                            bounds().to_f64().contains(point)
+                                && region_contains(input, point)
+                                && region_contains(limit, point),
+                            rectangles.iter().any(|rect| rect.to_f64().contains(point)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_pointer_constraint_geometry() {
+        use std::{cell::Cell, hint::black_box};
+
+        for rectangle_count in [1, 8, 32] {
+            let input = RegionAttributes {
+                rects: (0..rectangle_count)
+                    .map(|x| {
+                        (
+                            RectangleKind::Add,
+                            Rectangle::new((5 * x, 0).into(), (5, 200).into()),
+                        )
+                    })
+                    .collect(),
+            };
+            let bounds = bounds();
+            let point = (2.5, 100.0).into();
+            let builds = Cell::new(0);
+            for active in [false, true] {
+                let legacy = |count| {
+                    // The original path copied the input region out of Smithay state.
+                    let input = black_box(&input).clone();
+                    if count {
+                        builds.set(builds.get() + 1);
+                    }
+                    let region = region_rectangles(bounds, Some(&input));
+                    if !black_box(active) {
+                        return false;
+                    }
+                    // The original constraint_region rebuilt even a null region.
+                    let region: Vec<_> = region
+                        .iter()
+                        .flat_map(|rect| region_rectangles(*rect, None))
+                        .collect();
+                    if count {
+                        builds.set(builds.get() + 1 + rectangle_count);
+                    }
+                    let point = black_box(point);
+                    region.iter().any(|rect| rect.to_f64().contains(point))
+                };
+                let optimized = || {
+                    black_box(active)
+                        && bounds.to_f64().contains(black_box(point))
+                        && region_contains(Some(black_box(&input)), black_box(point))
+                };
+                builds.set(0);
+                assert_eq!(legacy(true), optimized());
+                let before_builds = builds.get();
+                assert_eq!(before_builds, if active { 2 + rectangle_count } else { 1 });
+                let [before, after] =
+                    crate::space_bench::paired_cpu_ns(5_000, || legacy(false), optimized);
+                let constraint = if active { "active lock" } else { "absent" };
+                println!(
+                    "pointer constraint geometry, {constraint}, {rectangle_count} input rectangles: {before:.2} -> {after:.2} CPU ns/motion, {before_builds} -> 0 rectangle-vector builds/motion"
+                );
+            }
+        }
     }
 
     #[test]

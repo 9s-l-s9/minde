@@ -389,7 +389,7 @@ impl MindeState {
             .and_then(|(surface, _)| self.lock_input_root(&surface))
     }
 
-    fn lock_input_root(&self, surface: &WlSurface) -> Option<WlSurface> {
+    pub(crate) fn lock_input_root(&self, surface: &WlSurface) -> Option<WlSurface> {
         if !surface.is_alive() {
             return None;
         }
