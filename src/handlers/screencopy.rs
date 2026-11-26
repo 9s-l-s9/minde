@@ -30,6 +30,8 @@
 //! supply buffer damage; wlr copy-with-damage waits for a scene change. Capture
 //! images and their bounded damage history are shared across matching requests.
 
+use std::collections::HashMap;
+
 mod cache;
 pub use cache::{CaptureCache, CaptureHistory};
 
@@ -122,7 +124,54 @@ pub struct PendingCapture {
     history: Option<CaptureHistory>,
 }
 
+/// Each output owns its waiters, in request order. Servicing a head leaves
+/// every other head's queue in place, including unchanged damage waiters.
+#[derive(Default)]
+pub struct PendingCaptures {
+    by_output: HashMap<Output, Vec<PendingCapture>>,
+}
+
+impl PendingCaptures {
+    pub(crate) fn push(&mut self, capture: PendingCapture) {
+        self.by_output
+            .entry(capture.output.clone())
+            .or_default()
+            .push(capture);
+    }
+
+    pub(crate) fn for_output(&self, output: &Output) -> &[PendingCapture] {
+        self.by_output.get(output).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&PendingCapture) -> bool) {
+        self.by_output.retain(|_, captures| {
+            captures.retain(&mut keep);
+            !captures.is_empty()
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_output.values().map(Vec::len).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_output.is_empty()
+    }
+}
+
 impl PendingCapture {
+    fn variant(&self) -> (i32, i32, i32, i32, bool) {
+        (
+            self.origin.x,
+            self.origin.y,
+            self.size.w,
+            self.size.h,
+            self.draw_cursor,
+        )
+    }
+
     pub fn new(
         output: Output,
         frame: CaptureFrame,
@@ -148,6 +197,11 @@ impl PendingCapture {
 }
 
 impl MindeState {
+    pub(crate) fn enqueue_capture(&mut self, capture: PendingCapture) {
+        self.schedule_redraw_outputs(std::slice::from_ref(&capture.output));
+        self.pending_captures.push(capture);
+    }
+
     pub(crate) fn capture_output_available(&self, output: &Output) -> bool {
         !self.locked && self.output_enabled(output) && self.output_power_is_on(output)
     }
@@ -168,12 +222,24 @@ impl MindeState {
         reason: CaptureFailureReason,
     ) {
         self.capture_cache.clear(output);
-        let pending = std::mem::take(&mut self.pending_captures);
-        for capture in pending {
-            if output.is_none_or(|output| output == &capture.output) {
+        if let Some(output) = output {
+            for capture in self
+                .pending_captures
+                .by_output
+                .remove(output)
+                .into_iter()
+                .flatten()
+            {
                 capture.frame.fail(reason);
-            } else {
-                self.pending_captures.push(capture);
+            }
+        } else {
+            for capture in self
+                .pending_captures
+                .by_output
+                .drain()
+                .flat_map(|(_, frames)| frames)
+            {
+                capture.frame.fail(reason);
             }
         }
     }
@@ -193,16 +259,20 @@ impl MindeState {
 
     /// Called with the final layout after resize, hotplug or configuration.
     pub(crate) fn refresh_capture_constraints(&mut self) {
-        let pending = std::mem::take(&mut self.pending_captures);
-        for capture in pending {
-            if !self.capture_output_available(&capture.output) {
-                capture.frame.fail(CaptureFailureReason::Unknown);
-            } else if capture.geometry != capture_geometry(&capture.output) {
-                capture.frame.fail(CaptureFailureReason::BufferConstraints);
-            } else {
-                self.pending_captures.push(capture);
+        let mut pending = std::mem::take(&mut self.pending_captures);
+        pending.by_output.retain(|output, captures| {
+            let available = self.capture_output_available(output);
+            let geometry = capture_geometry(output);
+            for capture in captures.extract_if(.., |c| !available || c.geometry != geometry) {
+                capture.frame.fail(if available {
+                    CaptureFailureReason::BufferConstraints
+                } else {
+                    CaptureFailureReason::Unknown
+                });
             }
-        }
+            !captures.is_empty()
+        });
+        self.pending_captures = pending;
         let sessions = std::mem::take(&mut self.capture_sessions);
         for session in sessions {
             if let Some(constraints) = self.capture_constraints(&session.source()) {
@@ -302,9 +372,7 @@ impl ImageCopyCaptureHandler for MindeState {
             size,
         );
         capture.history = session.user_data().get::<CaptureHistory>().cloned();
-        self.pending_captures.push(capture);
-        // Captures are satisfied by the next composite; make sure one runs.
-        self.schedule_redraw();
+        self.enqueue_capture(capture);
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
@@ -323,6 +391,22 @@ impl ImageCopyCaptureHandler for MindeState {
 // Scene assembly + buffer rendering
 // ---------------------------------------------------------------------------
 
+/// Space positions the window geometry (which may be inset from its
+/// surface origin) at the mapped location. Both are live before refresh.
+pub(crate) fn window_render_origin<E: smithay::desktop::space::SpaceElement + PartialEq>(
+    space: &Space<E>,
+    window: &E,
+    output_geo: Rectangle<i32, Logical>,
+    base: Point<i32, Logical>,
+    scale: Scale<f64>,
+) -> Option<Point<i32, Physical>> {
+    let loc = space.element_location(window)?;
+    let geometry = window.geometry();
+    Rectangle::new(loc, geometry.size)
+        .overlaps(output_geo)
+        .then(|| (loc - geometry.loc - base).to_physical_precise_round(scale))
+}
+
 /// Builds the render-element list for one output: cursor, message overlay,
 /// positioned overlays, upper layer surfaces, focus border, windows
 /// (front-to-back), then lower layer surfaces. The single scene assembly
@@ -339,6 +423,7 @@ pub(crate) fn output_scene_elements<R>(
     renderer: &mut R,
     output: &Output,
     output_geo: Rectangle<i32, Logical>,
+    fullscreen: bool,
     origin: Point<i32, Logical>,
     scale: Scale<f64>,
     space: &Space<Window>,
@@ -371,7 +456,7 @@ where
         let cursor_phys = (cursor_pos - hotspot.to_f64())
             .to_physical(scale)
             .to_i32_round();
-        all.extend(cursor_state.render_elements(renderer, cursor_phys, scale));
+        cursor_state.append_elements(&mut all, renderer, cursor_phys, scale);
     }
 
     // Centered message overlay.
@@ -405,7 +490,6 @@ where
     // Front-to-back order matches hit-testing: higher levels first, newest
     // mapping first within each level. Borrowed iteration avoids partitions
     // and temporary element lists on every frame and capture.
-    let fullscreen = crate::state::output_has_fullscreen(space, output_geo);
     let layer_map = layer_map_for_output(output);
     let append_layers = |lower: bool, renderer: &mut R, out: &mut Vec<MindeRenderElements<R>>| {
         let levels = if lower {
@@ -444,22 +528,20 @@ where
     {
         let mut local = geo;
         local.loc -= base;
-        all.extend(border_buffers.elements(local, scale, border_color, appearance.border_width));
+        border_buffers.append_elements(
+            &mut all,
+            local,
+            scale,
+            border_color,
+            appearance.border_width,
+        );
     }
 
     // Window surfaces, front-to-back (space yields back-to-front).
     for window in space.elements().rev() {
-        let Some(loc) = space.element_location(window) else {
+        let Some(phys_loc) = window_render_origin(space, window, output_geo, base, scale) else {
             continue;
         };
-        if !space
-            .element_geometry(window)
-            .map(|g| g.overlaps(output_geo))
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let phys_loc = (loc - window.geometry().loc - base).to_physical_precise_round(scale);
         all.extend(AsRenderElements::<R>::render_elements(
             window, renderer, phys_loc, scale, 1.0,
         ));
@@ -476,6 +558,37 @@ pub enum FillOutcome {
     RenderFailed,
 }
 
+/// Retain request order within each scene and first-seen order between scenes.
+fn capture_groups(
+    mut captures: Vec<PendingCapture>,
+    geometry: CaptureGeometry,
+) -> Vec<Vec<PendingCapture>> {
+    for capture in captures.extract_if(.., |capture| capture.geometry != geometry) {
+        capture.frame.fail(CaptureFailureReason::BufferConstraints);
+    }
+    let Some(first) = captures.first() else {
+        return Vec::new();
+    };
+    let first_variant = first.variant();
+    if captures[1..]
+        .iter()
+        .all(|capture| capture.variant() == first_variant)
+    {
+        // A single recorder (or multiple matching clients) can reuse the queue.
+        return vec![captures];
+    }
+    let mut indices = HashMap::new();
+    let mut groups: Vec<Vec<PendingCapture>> = Vec::new();
+    for capture in captures {
+        let index = *indices.entry(capture.variant()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(capture);
+    }
+    groups
+}
+
 /// Update each distinct capture scene once, then fan it out to its clients.
 /// Source damage and client buffer repair are independent: a fresh buffer
 /// still needs all pixels even when the scene itself has not changed.
@@ -486,7 +599,7 @@ pub fn satisfy_output_captures<R>(
     output_geo: Rectangle<i32, Logical>,
     scale: Scale<f64>,
     time: Time<Monotonic>,
-    pending: &mut Vec<PendingCapture>,
+    pending: &mut PendingCaptures,
     cache: &mut CaptureCache,
     space: &Space<Window>,
     cursor_state: &mut CursorState,
@@ -507,30 +620,27 @@ pub fn satisfy_output_captures<R>(
     R::TextureId: Send + Clone + 'static,
     R::Error: Send + Sync + 'static,
 {
-    let (mine, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|c| &c.output == output);
-    *pending = rest;
-    let mut groups: Vec<(cache::Key, Vec<PendingCapture>)> = Vec::new();
-    for capture in mine {
-        if capture.geometry != capture_geometry(output) {
-            capture.frame.fail(CaptureFailureReason::BufferConstraints);
-            continue;
-        }
+    let Some(mine) = pending.by_output.remove(output) else {
+        return;
+    };
+    let geometry = capture_geometry(output);
+    let context = renderer.context_id().erased();
+    let groups = capture_groups(mine, geometry);
+    if groups.is_empty() {
+        return;
+    }
+    let fullscreen = crate::state::output_has_fullscreen(space, output_geo);
+    for captures in groups {
+        let first = &captures[0];
         let key = cache::Key {
             output: output.clone(),
-            geometry: capture.geometry,
+            geometry,
             output_geo,
-            origin: capture.origin,
-            size: capture.size,
-            cursor: capture.draw_cursor,
-            context: renderer.context_id().erased(),
+            origin: first.origin,
+            size: first.size,
+            cursor: first.draw_cursor,
+            context: context.clone(),
         };
-        if let Some((_, frames)) = groups.iter_mut().find(|(existing, _)| existing == &key) {
-            frames.push(capture);
-        } else {
-            groups.push((key, vec![capture]));
-        }
-    }
-    for (key, captures) in groups {
         let mut scene = cache.take(key, scale);
         let cursor = scene
             .key
@@ -540,6 +650,7 @@ pub fn satisfy_output_captures<R>(
             renderer,
             output,
             output_geo,
+            fullscreen,
             scene.key.origin,
             scale,
             space,
@@ -559,26 +670,32 @@ pub fn satisfy_output_captures<R>(
             continue; // Never reuse a partially rendered image/damage history.
         }
         for capture in captures {
-            let damage = scene.changed_since(capture.history.as_ref());
+            let damage = match &capture.frame {
+                CaptureFrame::File { .. } => Vec::new(),
+                _ => scene.changed_since(capture.history.as_ref()),
+            };
             // After a session's first frame the ext protocol lets a capture
             // wait for new content, like a damage-aware wlr copy. Completing
             // it at once would make a recorder request, and this output
             // render, at its own rate on a static screen. A buffer the
             // client marked as damaged still needs its repair now.
-            let waits_for_content = match &capture.frame {
-                CaptureFrame::Wlr(frame) => frame.with_damage,
-                CaptureFrame::Ext(frame) => frame.damage().is_empty(),
-                CaptureFrame::File { .. } => false,
+            let (client_damage, waits) = match &capture.frame {
+                CaptureFrame::Ext(frame) => {
+                    let repair = frame.damage();
+                    let waits = repair.is_empty();
+                    (repair, waits)
+                }
+                CaptureFrame::Wlr(frame) => (Vec::new(), frame.with_damage),
+                CaptureFrame::File { .. } => (Vec::new(), false),
             };
-            if damage.is_empty() && waits_for_content {
+            if damage.is_empty() && waits {
                 pending.push(capture);
-                continue; // Reconsider on the next scene change, without a polling timer.
+                continue;
             }
             match capture.frame {
                 CaptureFrame::Ext(frame) => {
-                    let mut repair = damage.clone();
-                    repair.extend(frame.damage());
-                    match scene.copy(renderer, &frame.buffer(), &repair) {
+                    let repair = damage.iter().copied().chain(client_damage);
+                    match scene.copy(renderer, &frame.buffer(), repair) {
                         FillOutcome::Ok(_) => {
                             scene.delivered(capture.history.as_ref());
                             frame.success(Transform::Normal, damage, time);
@@ -594,7 +711,7 @@ pub fn satisfy_output_captures<R>(
                     // must receive the whole image, but shared CPU pixels need
                     // GPU readback only for the newly damaged source region.
                     let full = Rectangle::from_size((capture.size.w, capture.size.h).into());
-                    let outcome = match scene.copy(renderer, &frame.buffer, &[full]) {
+                    let outcome = match scene.copy(renderer, &frame.buffer, [full]) {
                         FillOutcome::Ok(_) => {
                             scene.delivered(capture.history.as_ref());
                             FillOutcome::Ok(damage)
@@ -607,11 +724,11 @@ pub fn satisfy_output_captures<R>(
                     use crate::automation_dnd::{
                         AutomationOperation, AutomationStatus, record_and_publish,
                     };
-                    match scene.rgba(renderer) {
+                    match scene.snapshot_bgra(renderer) {
                         Ok(pixels) => {
                             let size = capture.size;
                             std::thread::spawn(move || {
-                                let status = match destination.write_rgba(
+                                let status = match destination.write_bgra(
                                     size.w as u32,
                                     size.h as u32,
                                     &pixels,
@@ -638,5 +755,112 @@ pub fn satisfy_output_captures<R>(
             }
         }
         cache.put(scene);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::{
+        output::{PhysicalProperties, Subpixel},
+        reexports::{
+            calloop::{EventLoop, ping::make_ping},
+            wayland_server::Display,
+        },
+    };
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    #[test]
+    fn nested_cursor_motion_wakes_only_a_cursor_consumer() {
+        if !crate::isolated_test::in_child(
+            "handlers::screencopy::tests::nested_cursor_motion_wakes_only_a_cursor_consumer",
+        ) {
+            return;
+        }
+        crate::guile::boot();
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let mut state = MindeState::new(&mut event_loop, Display::new().unwrap()).unwrap();
+        let output = Output::new(
+            "nested".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: "test".into(),
+            },
+        );
+        let destination = crate::screenshot::Destination::prepare(
+            &crate::screenshot::directory().unwrap().join("cursor.png"),
+        )
+        .unwrap();
+        let capture = |draw_cursor| {
+            PendingCapture::new(
+                output.clone(),
+                CaptureFrame::File {
+                    destination: destination.clone(),
+                    token: 1,
+                },
+                draw_cursor,
+                (0, 0).into(),
+                (8, 8).into(),
+            )
+        };
+        let wakes = Rc::new(Cell::new(0));
+        let observed = wakes.clone();
+        let (ping, source) = make_ping().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, move |_, _, _| observed.set(observed.get() + 1))
+            .unwrap();
+        state.winit_redraw_ping = Some((output.clone(), ping));
+        let points = [(0., 0.).into(), (1., 1.).into()];
+        for _ in 0..1000 {
+            state.schedule_redraw_at(&points);
+        }
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 0);
+        // Run the actual enqueue path against two unrelated head identities.
+        // An all-head wake here would ping the observed nested output.
+        for name in ["other-1", "other-2"] {
+            let other = Output::new(name.into(), output.physical_properties());
+            state.enqueue_capture(PendingCapture::new(
+                other,
+                CaptureFrame::File {
+                    destination: destination.clone(),
+                    token: 2,
+                },
+                true,
+                (0, 0).into(),
+                (8, 8).into(),
+            ));
+        }
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(
+            wakes.get(),
+            0,
+            "neither captures nor cursor motion wake another head"
+        );
+        state.enqueue_capture(capture(false));
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 1, "initial capture always wakes the output");
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 1, "a cursor-excluding waiter can stay asleep");
+        state.enqueue_capture(capture(true));
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 3);
+        state.pending_captures.retain(|_| false);
+        state.locked = true;
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 4);
+        state.locked = false;
+        state.schedule_redraw();
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 5, "desktop damage still wakes winit");
     }
 }
