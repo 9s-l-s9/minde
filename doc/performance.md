@@ -1,5 +1,86 @@
 # Performance measurements
 
+## Wave 2B capture and redraw work — 2026-11-26
+
+The baseline is `a827770` on `perf/hillclimb`. GPU-free replays alternate
+the previous and current paths within the same process. The work counts
+below are per workload. Physical DRM presentation latency and DMA-BUF
+throughput require a hardware run.
+
+| Workload | Work counted | Before | After |
+| --- | --- | ---: | ---: |
+| Two opposite 16×12 updates at 3840×2160 | Source bytes read | 33,177,600 | 1,536 |
+| Two ext clients, one additional 7×5 repair | Destination bytes copied | 66,355,200 | 3,212 |
+| One recorder or two matching recorders | Desktop assemblies per display frame | 2 | 1 |
+| Simultaneous cursor-included and cursor-free captures | Desktop assemblies per display frame | 3 | 1 |
+| 64×64 nested crop at 1× and 1.5× | Eligible layer trees imported | 8 | 1 |
+| Nine SHM frames rotating through three warmed 4K targets | Target misses | 9 | 0 |
+| Same nine frames under the 128 MiB cache budget | CPU readback bytes | 298,598,400 | 298,598,400 |
+| 4,000 mixed redraw requests on eight heads | Output geometry reads | 24,553 | 7,857 |
+| Same requests, with identical 7,394 scheduled heads | Staging vector allocations and growths | 3,612 | 0 |
+| 10,000 undamaged frames, 25% dirtied during cooldown | Calloop timer registrations | 10,000 | 2,500 |
+| 1,000 lock redraws at 4K, one 16×12 change every other frame, valid buffer age one | Submitted pixels | 8,294,400,000 | 8,390,208 |
+| Same lock workload | Swaps | 1,000 | 500 |
+| Unchanged 32-mode connector | Mode and preference write calls | 33 | 0 |
+| Selecting a 48×48 cursor from 64 frames | Temporary decoded pixel bytes | 1,179,648 | 0 |
+
+The median CPU times below come from one serial run of the interleaved benchmarks.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Apply prepared 4K mappings and repair two destination buffers | 9,850,447 ns | 6,058 ns |
+| Traverse 128 modeled windows, display only | 7,804 ns | 7,846 ns |
+| Same traversal, one recorder | 15,558 ns | 7,668 ns |
+| Same traversal, two matching recorders | 15,275 ns | 7,689 ns |
+| Same traversal, opposite cursor choices | 23,446 ns | 7,706 ns |
+| 4,000 mixed scheduling requests, eight heads | 3,433.33 µs | 1,354.90 µs |
+| 10,000 cooldown decisions and timer registrations/removals | 1,241.04 µs | 381.81 µs |
+| One unchanged 32-mode scan, userspace mode updates | 1,977 ns | 432 ns |
+| Select a frame from an in-memory 64-frame cursor file | 543,806 ns | 530 ns |
+
+Scene timings use Smithay’s real Space positioning with a point standing
+in for each imported element. The capture timing covers CPU transfers
+from prepared mappings. The cursor timing excludes disk I/O and the
+subsequent construction of the selected render buffer.
+
+The sparse transfer uses two readbacks and five destination rectangles.
+Bounding-box transfer used one readback and two destination rectangles.
+The test compares every byte of both repaired images. New cache images
+start with a full read, and wlr destinations receive a full copy. Each
+damage set holds at most eight rectangles. Merging uses a 64-pixel
+allowance and collapses dense sets at seven-eighths coverage.
+
+Nested probes counted one assembly per redraw for each recorder configuration.
+A 64×64 crop included a popup and a colored subsurface outside the parent
+rectangle. At both scales, every pixel matched the corresponding full-output
+crop. Seven distant layer trees were culled before import.
+
+The pressure replay fits three GPU targets and one 4K CPU image. Alternating
+SHM clients therefore still need full CPU rehydration, while retaining
+targets avoids their reallocation and preserves source damage history.
+The cache accounts for its own image storage and retains the existing
+exception for a single oversized scene.
+
+Point-based redraws account for the remaining geometry reads. Per-render
+Space and popup maintenance is retained because independent Wayland and
+Xwayland events can change surface membership between output renders.
+Cropped captures use live popup and subsurface bounds. X11 surface trees
+and cursor trees remain eligible where conservative early bounds are
+unavailable.
+
+Run the GPU-free replays from the repository root.
+
+```sh
+guix shell -m manifest.scm -- sh -ec '
+  export LD_LIBRARY_PATH="$GUIX_ENVIRONMENT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  for test in benchmark_sparse_capture benchmark_capture_cache_pressure \
+              measure_shared_scene_assembly measure_wave_2b_scheduler measure_lock_damage \
+              benchmark_unchanged_connector_modes benchmark_cursor_selection; do
+    cargo test --locked --bin minde "$test" -- --ignored --nocapture --test-threads=1
+  done
+'
+```
+
 ## Shared screen-capture work — 2026-11-14
 
 The `capture-damage` regression first reproduced full 1280×800 damage on an

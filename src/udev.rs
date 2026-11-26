@@ -43,7 +43,11 @@
 //! client commit dirties the outputs, so a client waiting on a callback is
 //! never starved. A short watchdog covers a vblank that never arrives.
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use smithay::backend::renderer::element::default_primary_scanout_output_compare;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -156,15 +160,12 @@ impl RedrawTargets<'_> {
         output: &Output,
         geometry: impl FnOnce() -> Option<smithay::utils::Rectangle<i32, Logical>>,
     ) -> bool {
-        if let Self::Outputs(outputs) = self
-            && !outputs.contains(output)
-        {
-            return false;
+        match self {
+            Self::All => true,
+            Self::Outputs(outputs) => outputs.contains(output),
+            Self::Cursor(points) => geometry()
+                .is_some_and(|geo| points.iter().any(|point| geo.to_f64().contains(*point))),
         }
-        geometry().is_some_and(|geo| match self {
-            Self::Cursor(points) => points.iter().any(|p| geo.to_f64().contains(*p)),
-            _ => true,
-        })
     }
 }
 
@@ -181,20 +182,39 @@ enum RedrawState {
     /// watchdog timer fires if the vblank never comes (VT switch mid-flip,
     /// driver hiccup) so the loop cannot get stuck here.
     WaitingForVblank { watchdog: RegistrationToken },
-    /// No vblank is expected. Wait one refresh interval after an undamaged
-    /// render, or the retry delay after a failure.
+    /// An undamaged frame finished. The next request is paced until this
+    /// deadline. An idle head has no registered timer.
+    Cooldown { until: Instant },
+    /// A dirty request during cooldown, or a retry after a render failure.
     WaitingForTimer { token: RegistrationToken },
 }
 
 impl RedrawState {
     /// Coalesce damage while a repaint or flip is already pending.
-    fn request(&mut self, dirty: &mut bool, paused: bool) -> bool {
+    fn request(
+        &mut self,
+        dirty: &mut bool,
+        paused: bool,
+        arm_timer: impl FnOnce(Instant) -> Option<RegistrationToken>,
+    ) -> bool {
         *dirty = true;
-        if !paused && matches!(self, Self::Idle) {
-            *self = Self::Scheduled;
-            return true;
+        if paused {
+            return false;
         }
-        false
+        match self {
+            Self::Idle => {}
+            Self::Cooldown { until } => {
+                if *until > Instant::now()
+                    && let Some(token) = arm_timer(*until)
+                {
+                    *self = Self::WaitingForTimer { token };
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        *self = Self::Scheduled;
+        true
     }
 
     /// Consume only the watchdog belonging to the completed flip. A forced
@@ -214,7 +234,7 @@ impl RedrawState {
             Self::WaitingForVblank { watchdog: token } | Self::WaitingForTimer { token } => {
                 handle.remove(token);
             }
-            Self::Idle | Self::Scheduled => {}
+            Self::Idle | Self::Scheduled | Self::Cooldown { .. } => {}
         }
     }
 }
@@ -1082,6 +1102,9 @@ fn set_connector_modes(output: &Output, modes: &[WlMode], preferred: Option<WlMo
     let changed = old.len() != modes.len()
         || old.iter().any(|mode| !modes.contains(mode))
         || output.preferred_mode() != preferred;
+    if !changed {
+        return false;
+    }
     for mode in old {
         if !modes.contains(&mode) {
             output.delete_mode(mode);
@@ -1093,7 +1116,7 @@ fn set_connector_modes(output: &Output, modes: &[WlMode], preferred: Option<WlMo
     if let Some(mode) = preferred {
         output.set_preferred(mode);
     }
-    changed
+    true
 }
 
 fn automatic_mode<M: Copy>(
@@ -1734,7 +1757,8 @@ impl MindeState {
                 .and_then(|udev| udev.devices.get_mut(&node))
                 .and_then(|device| device.heads.get_mut(&crtc))
                 .is_some_and(|entry| {
-                    entry.enabled()
+                    entry.gamma_reapply
+                        && entry.enabled()
                         && entry.power == PowerState::On
                         && entry.surface.as_ref().is_some_and(|surface| {
                             !surface
@@ -1830,30 +1854,45 @@ impl MindeState {
             return;
         };
         let paused = udev.paused;
-        let mut to_schedule = Vec::new();
-        for (node, device) in udev.devices.iter_mut() {
-            for (crtc, entry) in device.heads.iter_mut() {
+        for (&node, device) in &mut udev.devices {
+            for (&crtc, entry) in &mut device.heads {
+                // A live surface belongs to a mapped, powered-on head with
+                // a mode. Only point selection needs the actual rectangle.
                 let Some(surface) = entry.surface.as_mut() else {
                     continue;
                 };
                 if targets.includes(&entry.output, || self.space.output_geometry(&entry.output))
-                    && surface.redraw.request(&mut surface.dirty, paused)
+                    && surface
+                        .redraw
+                        .request(&mut surface.dirty, paused, |deadline| {
+                            Self::arm_redraw_timer(&self.handle, node, crtc, deadline)
+                        })
                 {
-                    to_schedule.push((*node, *crtc));
+                    self.handle.insert_idle(move |state| {
+                        if state
+                            .output_surface_mut(node, crtc)
+                            .is_some_and(|surface| matches!(surface.redraw, RedrawState::Scheduled))
+                        {
+                            state.render_now(node, crtc);
+                        }
+                    });
                 }
             }
         }
-        for (node, crtc) in to_schedule {
-            self.handle.insert_idle(move |state| {
-                let scheduled = state
-                    .output_surface_mut(node, crtc)
-                    .map(|surface| matches!(surface.redraw, RedrawState::Scheduled))
-                    .unwrap_or(false);
-                if scheduled {
-                    state.render_now(node, crtc);
-                }
-            });
-        }
+    }
+
+    fn arm_redraw_timer(
+        handle: &smithay::reexports::calloop::LoopHandle<'_, Self>,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        deadline: Instant,
+    ) -> Option<RegistrationToken> {
+        handle
+            .insert_source(Timer::from_deadline(deadline), move |_, _, state| {
+                state.redraw_timer_fired(node, crtc);
+                TimeoutAction::Drop
+            })
+            .ok()
     }
 
     /// Watchdog: a queued frame's vblank never arrived. Treat it as done so
@@ -2302,8 +2341,8 @@ impl MindeState {
     }
 
     /// Renders one output now and arms the follow-up: the vblank (plus a
-    /// watchdog) when a frame was queued, a refresh-interval timer when
-    /// nothing changed, or a bounded retry timer after a render failure.
+    /// watchdog) when a frame was queued, a refresh-interval cooldown
+    /// when nothing changed, or a bounded retry timer after a render failure.
     /// Paused sessions keep their damage until resume forces a new render.
     fn render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let handle = self.handle.clone();
@@ -2374,14 +2413,13 @@ impl MindeState {
                 })
                 .ok()
                 .map(|watchdog| RedrawState::WaitingForVblank { watchdog })
-        } else {
-            handle
-                .insert_source(Timer::from_duration(delay), move |_, _, state| {
-                    state.redraw_timer_fired(node, crtc);
-                    TimeoutAction::Drop
-                })
-                .ok()
+        } else if surface.dirty {
+            Self::arm_redraw_timer(&handle, node, crtc, Instant::now() + delay)
                 .map(|token| RedrawState::WaitingForTimer { token })
+        } else {
+            Some(RedrawState::Cooldown {
+                until: Instant::now() + delay,
+            })
         };
         // A failed timer insert leaves the loop idle; the next dirtying
         // event restarts it.
@@ -2509,20 +2547,22 @@ impl MindeState {
                 .as_ref()
                 .and_then(|w| self.space.element_geometry(w))
         });
-        let all_elements = crate::handlers::screencopy::output_scene_elements(
-            &mut renderer,
-            &output,
+        let desktop = crate::handlers::screencopy::OutputScene {
+            output: &output,
             output_geo,
-            crate::state::output_has_fullscreen(&self.space, output_geo),
-            (0, 0).into(),
             scale,
-            &self.space,
-            Some((&mut self.cursor_state, self.pointer_location)),
-            self.message.as_ref().filter(|_| message_here),
-            &self.overlays,
+            fullscreen: crate::state::output_has_fullscreen(&self.space, output_geo),
+            space: &self.space,
+            message: self.message.as_ref().filter(|_| message_here),
+            overlays: &self.overlays,
             focus,
-            self.border_color,
-            &self.appearance,
+            border_color: self.border_color,
+            appearance: &self.appearance,
+        };
+        let elements = desktop.elements(
+            &mut renderer,
+            None,
+            Some((&mut self.cursor_state, self.pointer_location)),
             &mut output_surface.border_buffers,
         );
 
@@ -2530,7 +2570,7 @@ impl MindeState {
             .drm_output
             .render_frame(
                 &mut renderer,
-                &all_elements,
+                elements.view(true),
                 self.appearance.background,
                 FrameFlags::DEFAULT,
             )
@@ -2605,34 +2645,24 @@ impl MindeState {
                 |_, _| Some(output.clone()),
             );
         }
-        self.space.refresh();
-        self.popups.cleanup();
-
-        // Satisfy any queued screen-capture frames for this output. Drop the
-        // layer_map guard first: `output_scene_elements` re-opens it, and two
-        // live guards on the same output's RefCell panic (see the frame-
-        // callback NOTE above).
+        // A translated capture assembles layers again. Release the RefCell
+        // guard before dispatching it.
         drop(layer_map);
         if !self.pending_captures.for_output(&output).is_empty() {
             let time = Clock::<Monotonic>::new().now();
             crate::handlers::screencopy::satisfy_output_captures(
                 &mut renderer,
-                &output,
-                output_geo,
-                scale,
+                &desktop,
+                &elements,
                 time,
                 &mut self.pending_captures,
                 &mut self.capture_cache,
-                &self.space,
                 &mut self.cursor_state,
                 self.pointer_location,
-                self.message.as_ref().filter(|_| message_here),
-                &self.overlays,
-                focus,
-                self.border_color,
-                &self.appearance,
             );
         }
+        self.space.refresh();
+        self.popups.cleanup();
 
         let _ = self.display_handle.flush_clients();
 
@@ -2641,10 +2671,13 @@ impl MindeState {
 }
 
 #[cfg(test)]
+mod scheduler_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn monitor() -> Output {
+    pub(super) fn monitor() -> Output {
         Output::new(
             "DP-1".into(),
             PhysicalProperties {
@@ -2793,7 +2826,7 @@ mod tests {
                                     RedrawTargets::Cursor(_) => unreachable!(),
                                 }
                         };
-                        if selected && states[i].request(&mut dirty[i], false) {
+                        if selected && states[i].request(&mut dirty[i], false, |_| unreachable!()) {
                             attempts[i] += 1;
                         }
                     }
@@ -2817,7 +2850,7 @@ mod tests {
     fn capture_targeting_preserves_independent_damage_and_coalesces_pending_flips() {
         let replay = CaptureReplay::new();
         assert_eq!(replay.run(false), ([1000, 1000, 1000], 3003));
-        assert_eq!(replay.run(true), ([1000, 1, 0], 1001));
+        assert_eq!(replay.run(true), ([1000, 1, 0], 0));
 
         // Parked/disabled heads have no OutputSurface. For a live target
         // already awaiting vblank, preserve the flip and just mark it dirty.
@@ -2830,7 +2863,7 @@ mod tests {
             .unwrap();
         let mut state = RedrawState::WaitingForVblank { watchdog };
         let mut dirty = false;
-        assert!(!state.request(&mut dirty, false));
+        assert!(!state.request(&mut dirty, false, |_| unreachable!()));
         assert!(dirty);
         assert_eq!(state.finish_vblank(), Some(watchdog));
     }
@@ -2850,7 +2883,7 @@ mod tests {
                     if variant == 0 {
                         ([1000, 1000, 1000], 3003)
                     } else {
-                        ([1000, 1, 0], 1001)
+                        ([1000, 1, 0], 0)
                     }
                 );
                 if round >= 2 {
@@ -2863,7 +2896,7 @@ mod tests {
             (ns[4] + ns[5]) as f64 / 2000.0
         });
         eprintln!(
-            "capture scheduling, 1000 requests + 1 independent commit, median µs/batch: {:.2} -> {:.2}, render attempts 3000 -> 1001, geometry reads 3003 -> 1001",
+            "capture scheduling, 1000 requests + 1 independent commit, median µs/batch: {:.2} -> {:.2}, render attempts 3000 -> 1001, geometry reads 3003 -> 0",
             median[0], median[1]
         );
     }
@@ -2897,6 +2930,51 @@ mod tests {
         assert_eq!(output.current_mode(), None);
         assert_eq!(output.preferred_mode(), None);
         assert!(output.modes().is_empty());
+    }
+
+    #[test]
+    #[ignore = "GPU-free unchanged connector mode benchmark"]
+    fn benchmark_unchanged_connector_modes() {
+        let modes: Vec<_> = (0..32).map(|i| wl(1920, 1080, 60_000 + i)).collect();
+        let preferred = Some(modes[0]);
+        let output = monitor();
+        assert!(set_connector_modes(&output, &modes, preferred));
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for path in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                for _ in 0..500 {
+                    let advertised = std::hint::black_box(modes.as_slice());
+                    if path == 0 {
+                        let old = output.modes();
+                        std::hint::black_box(
+                            old.len() != advertised.len()
+                                || old.iter().any(|m| !advertised.contains(m))
+                                || output.preferred_mode() != preferred,
+                        );
+                        for m in old {
+                            if !advertised.contains(&m) {
+                                output.delete_mode(m);
+                            }
+                        }
+                        for m in advertised {
+                            output.add_mode(*m);
+                        }
+                        output.set_preferred(modes[0]);
+                    } else {
+                        std::hint::black_box(set_connector_modes(&output, advertised, preferred));
+                    }
+                }
+                if round >= 2 {
+                    times[path].push(start.elapsed().as_nanos() / 500);
+                }
+            }
+        }
+        let [before, after] = times.map(|mut t| {
+            t.sort_unstable();
+            (t[4] + t[5]) / 2
+        });
+        eprintln!("unchanged 32-mode scan: mode write calls 33->0, median ns {before}->{after}");
     }
 
     #[test]
@@ -3128,7 +3206,7 @@ mod tests {
         assert_eq!(calls, 0, "a completed flip must cancel its watchdog");
     }
 
-    fn wl(w: i32, h: i32, refresh: i32) -> WlMode {
+    pub(super) fn wl(w: i32, h: i32, refresh: i32) -> WlMode {
         WlMode {
             size: (w, h).into(),
             refresh,

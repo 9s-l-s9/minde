@@ -407,148 +407,207 @@ pub(crate) fn window_render_origin<E: smithay::desktop::space::SpaceElement + Pa
         .then(|| (loc - geometry.loc - base).to_physical_precise_round(scale))
 }
 
-/// Builds the render-element list for one output: cursor, message overlay,
-/// positioned overlays, upper layer surfaces, focus border, windows
-/// (front-to-back), then lower layer surfaces. The single scene assembly
-/// shared by the on-screen backends (`udev`, `winit`) and the capture
-/// paths, so they cannot drift apart. Renderer-generic.
-///
-/// `border_buffers` should be persistent per output for on-screen use (stable
-/// element ids keep damage tracking incremental); each cached capture scene
-/// retains its own buffers for the same reason.
-/// The returned list borrows nothing: the layer-map guard is released before
-/// returning, so callers may open their own afterwards.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn output_scene_elements<R>(
-    renderer: &mut R,
-    output: &Output,
-    output_geo: Rectangle<i32, Logical>,
-    fullscreen: bool,
-    origin: Point<i32, Logical>,
+/// The desktop state common to display and capture within one output pass.
+/// Region captures use the same stacking and eligibility rules, translating
+/// logical positions before rounding them to the destination's pixel grid.
+pub(crate) struct OutputScene<'a> {
+    pub output: &'a Output,
+    pub output_geo: Rectangle<i32, Logical>,
+    pub scale: Scale<f64>,
+    pub fullscreen: bool,
+    pub space: &'a Space<Window>,
+    pub message: Option<&'a MessageState>,
+    pub overlays: &'a [(Point<i32, Logical>, MessageState)],
+    pub focus: Option<Rectangle<i32, Logical>>,
+    pub border_color: [f32; 4],
+    pub appearance: &'a crate::render::Appearance,
+}
+
+/// Front-to-back, with the whole cursor tree (possibly empty) in a prefix.
+pub(crate) struct SceneElements<E> {
+    all: Vec<E>,
+    cursor_end: usize,
+}
+
+impl<E> SceneElements<E> {
+    pub(crate) fn view(&self, cursor: bool) -> &[E] {
+        &self.all[if cursor { 0 } else { self.cursor_end }..]
+    }
+
+    fn for_capture(&self, origin: Point<i32, Logical>, cursor: bool) -> Option<&[E]> {
+        (origin == (0, 0).into()).then(|| self.view(cursor))
+    }
+}
+
+/// Smithay rounds the popup origin separately from the surface tree edges.
+/// Allow a pixel on each side of the unrounded tree bounds. The supplied
+/// root location already includes the compositor's own physical rounding.
+fn intersects_capture(
+    size: Size<i32, Physical>,
+    root: Point<i32, Physical>,
+    bounds: Rectangle<i32, Logical>,
     scale: Scale<f64>,
-    space: &Space<Window>,
-    cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
-    message: Option<&MessageState>,
-    overlays: &[(Point<i32, Logical>, MessageState)],
-    focus: Option<Rectangle<i32, Logical>>,
-    border_color: [f32; 4],
-    appearance: &crate::render::Appearance,
-    border_buffers: &mut BorderBuffers,
-) -> Vec<MindeRenderElements<R>>
-where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Send + Clone + 'static,
-{
-    // Every element is positioned relative to the output origin; shifting that
-    // origin by the capture `origin` slides the whole scene so a sub-rectangle
-    // (wlr region capture) lands at the top-left of the destination buffer.
-    // Full-output captures pass `(0, 0)` and are unaffected.
-    let base = output_geo.loc + origin;
-    let mut all: Vec<MindeRenderElements<R>> = Vec::new();
+) -> bool {
+    let left = f64::from(root.x) + f64::from(bounds.loc.x) * scale.x;
+    let top = f64::from(root.y) + f64::from(bounds.loc.y) * scale.y;
+    let right = left + f64::from(bounds.size.w) * scale.x;
+    let bottom = top + f64::from(bounds.size.h) * scale.y;
+    let intersects = left - 1.0 < f64::from(size.w)
+        && top - 1.0 < f64::from(size.h)
+        && right + 1.0 > 0.0
+        && bottom + 1.0 > 0.0;
+    tracing::trace!(target: "minde::capture_region", intersects, "surface tree");
+    intersects
+}
 
-    // Cursor at the current pointer location (only when this capture asked
-    // for cursors and the pointer is over this output).
-    if let Some((cursor_state, pointer_location)) = cursor
-        && output_geo.to_f64().contains(pointer_location)
+impl OutputScene<'_> {
+    pub(crate) fn elements<R>(
+        &self,
+        renderer: &mut R,
+        region: Option<(Point<i32, Logical>, Size<i32, Physical>)>,
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
+        border_buffers: &mut BorderBuffers,
+    ) -> SceneElements<MindeRenderElements<R>>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
     {
-        let hotspot = cursor_state.hotspot();
-        let cursor_pos = pointer_location - base.to_f64();
-        let cursor_phys = (cursor_pos - hotspot.to_f64())
-            .to_physical(scale)
-            .to_i32_round();
-        cursor_state.append_elements(&mut all, renderer, cursor_phys, scale);
-    }
+        let _assembly = crate::timing::Measurement::start(crate::timing::Probe::SceneAssembly);
+        let scale = self.scale;
+        let output_geo = self.output_geo;
+        let origin = region.map_or((0, 0).into(), |(origin, _)| origin);
+        // Every element is positioned relative to the output origin; shifting that
+        // origin by the capture `origin` slides the whole scene so a sub-rectangle
+        // (wlr region capture) lands at the top-left of the destination buffer.
+        // Full-output captures pass `(0, 0)` and are unaffected.
+        let base = output_geo.loc + origin;
+        let mut all: Vec<MindeRenderElements<R>> = Vec::new();
 
-    // Centered message overlay.
-    if let Some(msg) = message {
-        let msg = msg.prepare(
-            appearance.message,
-            scale,
-            (output_geo.size.w, output_geo.size.h),
-        );
-        let center = Point::<i32, Logical>::from((
-            (output_geo.size.w - msg.size.0) / 2,
-            (output_geo.size.h - msg.size.1) / 2,
-        ));
-        if let Some(elem) = crate::render::overlay_element(renderer, &msg, center - origin, scale) {
-            all.push(elem);
+        // Cursor at the current pointer location (only when this capture asked
+        // for cursors and the pointer is over this output).
+        if let Some((cursor_state, pointer_location)) = cursor
+            && output_geo.to_f64().contains(pointer_location)
+        {
+            let hotspot = cursor_state.hotspot();
+            let cursor_pos = pointer_location - base.to_f64();
+            let cursor_phys = (cursor_pos - hotspot.to_f64())
+                .to_physical(scale)
+                .to_i32_round();
+            cursor_state.append_elements(&mut all, renderer, cursor_phys, scale);
         }
-    }
 
-    // Positioned overlays landing on this output.
-    for (loc, msg) in overlays.iter().filter(|(l, _)| output_geo.contains(*l)) {
-        let msg = msg.prepare(
-            appearance.message,
-            scale,
-            (output_geo.size.w, output_geo.size.h),
-        );
-        if let Some(elem) = crate::render::overlay_element(renderer, &msg, *loc - base, scale) {
-            all.push(elem);
+        let cursor_end = all.len();
+
+        // Centered message overlay.
+        if let Some(msg) = self.message {
+            let msg = msg.prepare(
+                self.appearance.message,
+                scale,
+                (output_geo.size.w, output_geo.size.h),
+            );
+            let center = Point::<i32, Logical>::from((
+                (output_geo.size.w - msg.size.0) / 2,
+                (output_geo.size.h - msg.size.1) / 2,
+            ));
+            if let Some(elem) =
+                crate::render::overlay_element(renderer, &msg, center - origin, scale)
+            {
+                all.push(elem);
+            }
         }
-    }
 
-    // Front-to-back order matches hit-testing: higher levels first, newest
-    // mapping first within each level. Borrowed iteration avoids partitions
-    // and temporary element lists on every frame and capture.
-    let layer_map = layer_map_for_output(output);
-    let append_layers = |lower: bool, renderer: &mut R, out: &mut Vec<MindeRenderElements<R>>| {
-        let levels = if lower {
-            [WlrLayer::Bottom, WlrLayer::Background]
-        } else {
-            [WlrLayer::Overlay, WlrLayer::Top]
+        // Positioned overlays landing on this output.
+        for (loc, msg) in self
+            .overlays
+            .iter()
+            .filter(|(l, _)| output_geo.contains(*l))
+        {
+            let msg = msg.prepare(
+                self.appearance.message,
+                scale,
+                (output_geo.size.w, output_geo.size.h),
+            );
+            if let Some(elem) = crate::render::overlay_element(renderer, &msg, *loc - base, scale) {
+                all.push(elem);
+            }
+        }
+
+        // Front-to-back order matches hit-testing: higher levels first, newest
+        // mapping first within each level. Borrowed iteration avoids partitions
+        // and temporary element lists on every frame and capture.
+        let layer_map = layer_map_for_output(self.output);
+        let append_layers = |lower: bool,
+                             renderer: &mut R,
+                             out: &mut Vec<MindeRenderElements<R>>| {
+            let levels = if lower {
+                [WlrLayer::Bottom, WlrLayer::Background]
+            } else {
+                [WlrLayer::Overlay, WlrLayer::Top]
+            };
+            for level in levels {
+                if self.fullscreen && level == WlrLayer::Top {
+                    continue;
+                }
+                for surface in layer_map.layers_on(level).rev() {
+                    let loc = layer_map
+                        .layer_geometry(surface)
+                        .map(|geo| geo.loc)
+                        .unwrap_or_default()
+                        - origin;
+                    let physical = loc.to_physical_precise_round(scale);
+                    if let Some((_, size)) = region
+                        && !intersects_capture(size, physical, surface.bbox_with_popups(), scale)
+                    {
+                        continue;
+                    }
+                    out.extend(AsRenderElements::<R>::render_elements::<
+                        MindeRenderElements<R>,
+                    >(
+                        surface, renderer, physical, scale, 1.0
+                    ));
+                }
+            }
         };
-        for level in levels {
-            if fullscreen && level == WlrLayer::Top {
+        append_layers(false, renderer, &mut all);
+
+        // Focus border around the selected frame.
+        if let Some(geo) = self.focus
+            && !self.fullscreen
+            && geo.overlaps(output_geo)
+        {
+            let mut local = geo;
+            local.loc -= base;
+            border_buffers.append_elements(
+                &mut all,
+                local,
+                scale,
+                self.border_color,
+                self.appearance.border_width,
+            );
+        }
+
+        // Window surfaces, front-to-back (space yields back-to-front).
+        for window in self.space.elements().rev() {
+            let Some(phys_loc) = window_render_origin(self.space, window, output_geo, base, scale)
+            else {
+                continue;
+            };
+            // The X11 bbox describes only the root buffer, so keep its tree.
+            if let Some((_, size)) = region
+                && window.is_wayland()
+                && !intersects_capture(size, phys_loc, window.bbox_with_popups(), scale)
+            {
                 continue;
             }
-            for surface in layer_map.layers_on(level).rev() {
-                let loc = layer_map
-                    .layer_geometry(surface)
-                    .map(|geo| geo.loc)
-                    .unwrap_or_default()
-                    - origin;
-                out.extend(AsRenderElements::<R>::render_elements::<
-                    MindeRenderElements<R>,
-                >(
-                    surface,
-                    renderer,
-                    loc.to_physical_precise_round(scale),
-                    scale,
-                    1.0,
-                ));
-            }
+            all.extend(AsRenderElements::<R>::render_elements(
+                window, renderer, phys_loc, scale, 1.0,
+            ));
         }
-    };
-    append_layers(false, renderer, &mut all);
-
-    // Focus border around the selected frame.
-    if let Some(geo) = focus
-        && !fullscreen
-        && geo.overlaps(output_geo)
-    {
-        let mut local = geo;
-        local.loc -= base;
-        border_buffers.append_elements(
-            &mut all,
-            local,
-            scale,
-            border_color,
-            appearance.border_width,
-        );
+        // Background/bottom layers under everything.
+        append_layers(true, renderer, &mut all);
+        tracing::trace!(target: "minde::capture_region", ?origin, elements = all.len(), "assembled");
+        SceneElements { all, cursor_end }
     }
-
-    // Window surfaces, front-to-back (space yields back-to-front).
-    for window in space.elements().rev() {
-        let Some(phys_loc) = window_render_origin(space, window, output_geo, base, scale) else {
-            continue;
-        };
-        all.extend(AsRenderElements::<R>::render_elements(
-            window, renderer, phys_loc, scale, 1.0,
-        ));
-    }
-    // Background/bottom layers under everything.
-    append_layers(true, renderer, &mut all);
-    all
 }
 
 /// Protocol-independent result of copying a capture image.
@@ -593,22 +652,15 @@ fn capture_groups(
 /// Source damage and client buffer repair are independent: a fresh buffer
 /// still needs all pixels even when the scene itself has not changed.
 #[allow(clippy::too_many_arguments)]
-pub fn satisfy_output_captures<R>(
+pub(crate) fn satisfy_output_captures<R>(
     renderer: &mut R,
-    output: &Output,
-    output_geo: Rectangle<i32, Logical>,
-    scale: Scale<f64>,
+    desktop: &OutputScene<'_>,
+    display: &SceneElements<MindeRenderElements<R>>,
     time: Time<Monotonic>,
     pending: &mut PendingCaptures,
     cache: &mut CaptureCache,
-    space: &Space<Window>,
     cursor_state: &mut CursorState,
     pointer_location: Point<f64, Logical>,
-    message: Option<&MessageState>,
-    overlays: &[(Point<i32, Logical>, MessageState)],
-    focus: Option<Rectangle<i32, Logical>>,
-    border_color: [f32; 4],
-    appearance: &crate::render::Appearance,
 ) where
     R: Renderer
         + ImportAll
@@ -620,6 +672,7 @@ pub fn satisfy_output_captures<R>(
     R::TextureId: Send + Clone + 'static,
     R::Error: Send + Sync + 'static,
 {
+    let output = desktop.output;
     let Some(mine) = pending.by_output.remove(output) else {
         return;
     };
@@ -629,40 +682,34 @@ pub fn satisfy_output_captures<R>(
     if groups.is_empty() {
         return;
     }
-    let fullscreen = crate::state::output_has_fullscreen(space, output_geo);
     for captures in groups {
         let first = &captures[0];
         let key = cache::Key {
             output: output.clone(),
             geometry,
-            output_geo,
+            output_geo: desktop.output_geo,
             origin: first.origin,
             size: first.size,
             cursor: first.draw_cursor,
             context: context.clone(),
         };
-        let mut scene = cache.take(key, scale);
-        let cursor = scene
-            .key
-            .cursor
-            .then_some((&mut *cursor_state, pointer_location));
-        let elements = output_scene_elements(
-            renderer,
-            output,
-            output_geo,
-            fullscreen,
-            scene.key.origin,
-            scale,
-            space,
-            cursor,
-            message,
-            overlays,
-            focus,
-            border_color,
-            appearance,
-            &mut scene.borders,
-        );
-        if let Err(err) = scene.render(renderer, &elements, appearance.background) {
+        let mut scene = cache.take(key, desktop.scale);
+        let region;
+        let elements = match display.for_capture(first.origin, first.draw_cursor) {
+            Some(elements) => elements,
+            None => {
+                region = desktop.elements(
+                    renderer,
+                    Some((first.origin, first.size)),
+                    first
+                        .draw_cursor
+                        .then_some((&mut *cursor_state, pointer_location)),
+                    &mut scene.borders,
+                );
+                region.view(first.draw_cursor)
+            }
+        };
+        if let Err(err) = scene.render(renderer, elements, desktop.appearance.background) {
             tracing::warn!(%err, "screencopy: scene render failed");
             for capture in captures {
                 capture.frame.fail(CaptureFailureReason::Unknown);
@@ -769,6 +816,98 @@ mod tests {
         },
     };
     use std::{cell::Cell, rc::Rc, time::Duration};
+
+    #[test]
+    fn fractional_capture_culling_contains_separately_rounded_popup_edges() {
+        // Compare the conservative reject test with the renderer's actual
+        // two rounding steps, including negative and half-pixel offsets.
+        let crop: Size<i32, Physical> = (64, 64).into();
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0].map(Scale::from) {
+            for root in [-200, -100, -40, 0, 40, 100, 200] {
+                for popup in -40..=40 {
+                    for child in -2..=2 {
+                        let origin = root + (f64::from(popup) * scale.x).round() as i32;
+                        let start = (f64::from(origin) + f64::from(child) * scale.x).round() as i32;
+                        let end =
+                            (f64::from(origin) + f64::from(child + 40) * scale.x).round() as i32;
+                        let keep = intersects_capture(
+                            crop,
+                            (root, 0).into(),
+                            Rectangle::new((popup + child, 0).into(), (40, 40).into()),
+                            scale,
+                        );
+                        assert!(keep || start >= crop.w || end <= 0);
+                        if start >= crop.w + 2 || end <= -2 {
+                            assert!(!keep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "GPU-free interleaved desktop scene traversal benchmark"]
+    fn measure_shared_scene_assembly() {
+        use std::{hint::black_box, time::Instant};
+        let (space, [output]) = crate::space_bench::scene::<1>(128);
+        let geo = space.output_geometry(&output).unwrap();
+        // Use the real Smithay Space walk and live window origin lookup.
+        // A located point stands in for each imported surface element.
+        let assemble = |cursor: bool| {
+            let mut all: Vec<Point<i32, Physical>> = Vec::new();
+            if cursor {
+                all.push((16, 24).into());
+            }
+            let cursor_end = all.len();
+            all.extend(
+                space
+                    .elements()
+                    .rev()
+                    .filter_map(|w| window_render_origin(&space, w, geo, geo.loc, 1.5.into())),
+            );
+            SceneElements { all, cursor_end }
+        };
+        for (case, captures) in [
+            ("display", &[][..]),
+            ("one recorder", &[false][..]),
+            // Identical recorders already share one capture key.
+            ("two matching", &[false][..]),
+            ("opposite cursor", &[false, true][..]),
+        ] {
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut visits = [0; 2];
+            for round in 0..11 {
+                for variant in [round % 2, 1 - round % 2] {
+                    let mut assemblies = 0;
+                    let start = Instant::now();
+                    for _ in 0..1000 {
+                        let display = assemble(variant == 1 && captures.contains(&true));
+                        assemblies += 1;
+                        black_box(display.view(false));
+                        for &cursor in captures {
+                            if variant == 0 {
+                                black_box(assemble(cursor));
+                                assemblies += 1;
+                            } else {
+                                black_box(display.for_capture((0, 0).into(), cursor).unwrap());
+                            }
+                        }
+                    }
+                    visits[variant] = assemblies / 1000;
+                    samples[variant].push(start.elapsed().as_nanos() / 1000);
+                }
+            }
+            assert_eq!(visits, [1 + captures.len(), 1]);
+            for sample in &mut samples {
+                sample.sort_unstable();
+            }
+            eprintln!(
+                "scene {case}: {} -> {} assemblies, {} -> {} ns/frame (128 windows, median of 11 alternating rounds)",
+                visits[0], visits[1], samples[0][5], samples[1][5]
+            );
+        }
+    }
 
     #[test]
     fn nested_cursor_motion_wakes_only_a_cursor_consumer() {

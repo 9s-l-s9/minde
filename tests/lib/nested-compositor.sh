@@ -137,7 +137,7 @@ nested_start() {
     unset MINDE_REPL_STARTED WAYLAND_DISPLAY MINDE_FULL_KEYMAP \
         MINDE_E2E_LEGACY_KEYMAP
     export LD_LIBRARY_PATH="${GUIX_ENVIRONMENT:-/nonexistent}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export RUST_LOG=minde=debug,scheme=info
+    export RUST_LOG="minde=debug,scheme=info${MINDE_NESTED_LOG_DIRECTIVES:+,$MINDE_NESTED_LOG_DIRECTIVES}"
 
     if [ -n "${MINDE_NESTED_PACKAGE:-}" ]; then
         NESTED_BINARY="$MINDE_NESTED_PACKAGE/bin/minde"
