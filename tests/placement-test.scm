@@ -19,7 +19,10 @@
 (define %messages '())
 (define (wm-message text . _) (set! %messages (cons text %messages)))
 (define %client-titles (make-hash-table))
-(define (wm-window-title id) (hash-ref %client-titles id))
+(define %metadata-reads 0)
+(define (wm-window-title id)
+  (set! %metadata-reads (+ %metadata-reads 1))
+  (hash-ref %client-titles id))
 
 (define (wm-place-window id x y w h)
   (hash-set! %placements id (list x y w h))
@@ -461,6 +464,16 @@
 (delete-file %rules-path)
 
 ;; ---------------------------------------------------------------------
+
+(clear-placement-rules!)
+(set! %metadata-reads 0)
+(place-existing-windows!)
+(check "reapplying an empty rule list needs no metadata" %metadata-reads 0)
+(for-each (lambda (app) (add-placement-rule! #:app-id app)) '("missing-a" "missing-b"))
+(set! %metadata-reads 0)
+(place-existing-windows!)
+(check "all rule misses share one metadata read per tiled window"
+       %metadata-reads (length (all-window-ids)))
 
 (if (zero? %failures)
     (begin

@@ -146,7 +146,7 @@
 (define (group-has-window? name id)
   "Returns true when group NAME contains window ID in a tree or float list."
   (let ((g (find-group-by-name name)))
-    (and g (member id (group-window-ids g)) #t)))
+    (and g ((@@ (minde compositor frames) group-contains-id?) g id) #t)))
 
 (define (group-window-ids g)
   (append (append-map frame-window-ids
@@ -154,17 +154,18 @@
           (group-floats g)))
 
 (define (window-group id)
-  (find (lambda (g) (member id (group-window-ids g))) %groups))
+  (find (lambda (group)
+          ((@@ (minde compositor frames) group-contains-id?) group id))
+        %groups))
 
-(define (distinct-window-count ids)
-  ;; Mirrored heads can contain the same ID. Count without constructing a
-  ;; deduplicated list or repeatedly comparing each ID with the whole tail.
+(define (distinct-window-count group)
   (let ((seen (make-hash-table)) (count 0))
-    (for-each (lambda (id)
-                (unless (hash-ref seen id)
-                  (hash-set! seen id #t)
-                  (set! count (+ count 1))))
-              ids)
+    ((@@ (minde compositor frames) for-each-group-id)
+     (lambda (id)
+       (unless (hashv-ref seen id)
+         (hashv-set! seen id #t)
+         (set! count (+ count 1))))
+     group)
     count))
 
 (define (group-status-summaries)
@@ -173,7 +174,7 @@ Each tuple is (NAME FOCUSED? WINDOW-COUNT FLOATING? DYNAMIC?)."
   (map (lambda (group)
          (list (group-name group)
                (eq? group (current-group))
-               (distinct-window-count (group-window-ids group))
+               (distinct-window-count group)
                (group-float? group)
                (dynamic-group? group)))
        %groups))
@@ -196,8 +197,7 @@ or clearing focus)."
       ;; target group (from whichever group holds it) before parking.
       (for-each
        (lambda (id)
-         (let ((g (find (lambda (g) (member id (group-window-ids g)))
-                        %groups)))
+         (let ((g (window-group id)))
            (when (and g (not (eq? g target)))
              (move-window-between-groups! id g target))))
        (sticky-windows))
@@ -582,12 +582,18 @@ selected-leaf-index). Selects SELECTED when present, otherwise the master."
 (define (dynamic-frame-dump g hid dump)
   (let* ((st (dynamic-state g hid))
          (tiled (apply append (cadr dump)))
-         (kept (filter (lambda (id) (member id tiled)) (car st)))
-         (order (append (filter (lambda (id) (not (member id kept))) tiled) kept))
+         (membership (make-hash-table))
          (layout (cadr st))
          (ratio (caddr st)))
-    (set-dynamic-state! g hid order layout ratio)
-    (dynamic-dump order layout ratio (list-ref (caddr dump) (cadddr dump)))))
+    (for-each (lambda (id) (hash-set! membership id 'tiled)) tiled)
+    (let* ((kept (filter (lambda (id)
+                           (and (hash-ref membership id)
+                                (begin (hash-set! membership id 'kept) #t)))
+                         (car st)))
+           (new (filter (lambda (id) (eq? (hash-ref membership id) 'tiled)) tiled))
+           (order (append new kept)))
+      (set-dynamic-state! g hid order layout ratio)
+      (dynamic-dump order layout ratio (list-ref (caddr dump) (cadddr dump))))))
 
 (define (retile-dynamic!)
   "Recomputes the current head's master/stack tiling for the current
@@ -750,12 +756,10 @@ the current frame and push the browser window offscreen."
                     group frame (or follow? raise?) lock? float?)))
     (unless (valid-placement-rules? (list rule)) (error "invalid placement rule" rule))
     (unless (member rule %placement-rules)
-      (let* ((candidate (append %placement-rules (list rule)))
-             (new-warnings (lset-difference string=?
-                            (placement-rule-warnings candidate)
-                            (placement-rule-warnings %placement-rules))))
-        (set! %placement-rules candidate)
-        (for-each (lambda (warning) (rust-call-if-bound 'wm-log warning)) new-warnings)))))
+      (let ((warning ((@@ (minde placement) appended-rule-warning)
+                      %placement-rules rule)))
+        (set! %placement-rules (append %placement-rules (list rule)))
+        (when warning (rust-call-if-bound 'wm-log warning))))))
 
 (define (rule-lock? rule)
   (list-ref rule 4))
@@ -846,10 +850,7 @@ Refuses windows without an app-id instead of remembering a transient title."
 
 (define (window-in-active-group? id)
   "True when ID is tiled in one of the active group's frame trees."
-  (any (lambda (tree)
-         (any (lambda (leaf) (and (member id (frame-window-ids leaf)) #t))
-              (frame-leaves tree)))
-       (group-all-trees (current-group))))
+  (and ((@@ (minde compositor frames) group-contains-tiled-id?) (current-group) id) #t))
 
 (define (rule-matches? rule title app-id)
   (placement-rule-matches? rule title app-id))
@@ -894,16 +895,18 @@ are left alone; a window already in its rule's target frame stays put.
 Float rules and floating target groups float matching tiled windows.
 Affected dynamic groups retile every head immediately."
   (let ((moved 0))
-    (for-each
-     (lambda (id)
-       (unless (window-floating? id)
-         (let* ((title (window-client-title id))
-                (rule (find (lambda (r)
-                              (rule-matches? r title (window-app-id id)))
-                            %placement-rules)))
-           (when (and rule (apply-rule-to-mapped! id rule))
-             (set! moved (+ moved 1))))))
-     (all-window-ids))
+    (unless (null? %placement-rules)
+      (for-each
+       (lambda (id)
+         (unless (window-floating? id)
+           (let* ((pair ((@@ (minde compositor frames) window-client-metadata) id))
+                  (title (and pair (car pair)))
+                  (app-id (and pair (cdr pair)))
+                  (rule (find (lambda (r) (rule-matches? r title app-id))
+                              %placement-rules)))
+             (when (and rule (apply-rule-to-mapped! id rule))
+               (set! moved (+ moved 1))))))
+       (all-window-ids)))
     (sync-frames!)
     (echo (format #f "placed ~a window(s)" moved))))
 
@@ -1094,14 +1097,13 @@ first becomes known."
     ;; Picture-in-Picture window may initially map with empty strings. Only
     ;; newly matching rules float it, so unfloating by hand isn't
     ;; overridden by later retitles.
-    (when (and (not (window-floating? id))
-               (window-in-active-group? id))
+    (unless (window-floating? id)
       (let ((rule (find (lambda (r) (and (rule-lock? r) (rule-float? r)
                                          (rule-matches? r title app-id)
                                          (not (rule-matches? r old-title
                                                              old-app-id))))
                         %placement-rules)))
-        (when rule
+        (when (and rule (window-in-active-group? id))
           (float-window! id)
           (retile-group-heads! (current-group)))))
     (when (and first-app-id? (not (window-floating? id)))

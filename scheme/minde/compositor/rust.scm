@@ -42,6 +42,26 @@
   (let ((var (rust-variable name)))
     (and var (variable-bound? var) #t)))
 
+(define (report-missing-call name)
+  (unless (hashq-ref %reported-missing-rust-calls name)
+    (hashq-set! %reported-missing-rust-calls name #t)
+    (format #t "minde: ~a unbound, ignoring call~%" name))
+  #f)
+
+;; Literal hot calls can keep the cell at the call site and pass arguments
+;; in registers. Retrying a miss and dereferencing every hit allow live
+;; definitions and replacements, just as for the public variadic bridge.
+(define-syntax-rule (define-rust-calls required? (binding (name arg ...)) ...)
+  (begin
+    (define binding
+      (let ((cell #f))
+        (lambda (arg ...)
+          (unless cell (set! cell (rust-variable 'name)))
+          (if cell
+              ((variable-ref cell) arg ...)
+              (and required? (report-missing-call 'name))))))
+    ...))
+
 (define (rust-call name . args)
   "Applies the top-level procedure NAME to ARGS; returns #f when unbound.
 Unit tests intentionally omit capabilities irrelevant to the behavior under
@@ -50,11 +70,7 @@ without burying real failures in repeated noise."
   (let ((var (rust-variable name)))
     (if var
         (apply (variable-ref var) args)
-        (begin
-          (unless (hash-ref %reported-missing-rust-calls name)
-            (hash-set! %reported-missing-rust-calls name #t)
-            (format #t "minde: ~a unbound, ignoring call~%" name))
-          #f))))
+        (report-missing-call name))))
 
 (define (rust-call-if-bound name . args)
   "Like rust-call, but a missing NAME is silently ignored (returns #f)."
