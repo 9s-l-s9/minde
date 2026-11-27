@@ -160,6 +160,88 @@ pub(crate) struct HeadFacts {
     pub adaptive_sync: Option<bool>,
 }
 
+/// Effective per-head state used to classify what an apply changed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OutputSig {
+    pub name: String,
+    pub enabled: bool,
+    pub mode: Option<(i32, i32, i32)>,
+    pub scale: u64,
+    pub transform: smithay::utils::Transform,
+    pub location: (i32, i32),
+    pub explicit: bool,
+    pub powered: bool,
+    pub adaptive_sync: Option<bool>,
+}
+
+/// Post-apply steps that must run, by the state each depends on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PostApplyWork {
+    pub lock_presentation: bool,
+    pub usable_area: bool,
+    pub fractional_scales: bool,
+    pub lock_surfaces: bool,
+    pub pointer: bool,
+    pub parked_gate: bool,
+    pub redraw: bool,
+}
+
+impl PostApplyWork {
+    const ALL: Self = Self {
+        lock_presentation: true,
+        usable_area: true,
+        fractional_scales: true,
+        lock_surfaces: true,
+        pointer: true,
+        parked_gate: true,
+        redraw: true,
+    };
+
+    pub(crate) fn count(&self) -> u64 {
+        [
+            self.lock_presentation,
+            self.usable_area,
+            self.fractional_scales,
+            self.lock_surfaces,
+            self.pointer,
+            self.parked_gate,
+            self.redraw,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count() as u64
+    }
+}
+
+/// Decide which post-apply steps the effective change requires. Unknown
+/// prior state or a different head set runs everything.
+pub(crate) fn classify_apply(before: Option<&[OutputSig]>, after: &[OutputSig]) -> PostApplyWork {
+    let Some(before) = before else {
+        return PostApplyWork::ALL;
+    };
+    if before.len() != after.len() || before.iter().zip(after).any(|(b, a)| b.name != a.name) {
+        return PostApplyWork::ALL;
+    }
+    let mut work = PostApplyWork::default();
+    for (b, a) in before.iter().zip(after) {
+        let geometry = b.enabled != a.enabled
+            || b.mode != a.mode
+            || b.scale != a.scale
+            || b.transform != a.transform
+            || b.location != a.location;
+        let power = b.powered != a.powered;
+        let policy = b.explicit != a.explicit || b.adaptive_sync != a.adaptive_sync;
+        work.lock_presentation |= geometry || power;
+        work.usable_area |= geometry || policy;
+        work.fractional_scales |= geometry;
+        work.lock_surfaces |= geometry;
+        work.pointer |= geometry;
+        work.parked_gate |= geometry || power;
+        work.redraw |= geometry || power || policy;
+    }
+    work
+}
+
 /// A validated [`HeadChange`]: `mode` is the mode to set (already resolved
 /// for an enable-without-mode), `was_enabled` the pre-apply state.
 #[derive(Clone, Debug)]
@@ -631,6 +713,7 @@ impl MindeState {
         if test_only {
             return Ok(());
         }
+        self.output_apply_before = Some(self.output_apply_signature());
 
         // Backends must not advertise the half-applied layout from inside
         // this loop (see `applying_output_config`); the caller's
@@ -693,6 +776,7 @@ impl MindeState {
                 }
             }
             self.applying_output_config = false;
+            self.output_apply_before = None;
             return Err(err);
         }
         self.applying_output_config = false;
@@ -707,6 +791,26 @@ impl MindeState {
             }
         }
         Ok(())
+    }
+
+    /// Effective state of every known head, compared before and after an
+    /// apply (after backend realization and auto repack).
+    pub(crate) fn output_apply_signature(&self) -> Vec<OutputSig> {
+        self.output_management
+            .heads_all()
+            .iter()
+            .map(|o| OutputSig {
+                name: o.name(),
+                enabled: self.output_enabled(o),
+                mode: o.current_mode().map(|m| (m.size.w, m.size.h, m.refresh)),
+                scale: o.current_scale().fractional_scale().to_bits(),
+                transform: o.current_transform(),
+                location: (o.current_location().x, o.current_location().y),
+                explicit: self.position_is_explicit(o),
+                powered: self.output_power_is_on(o),
+                adaptive_sync: self.output_adaptive_sync(o),
+            })
+            .collect()
     }
 
     /// Generic part of applying one (already backend-realized) change:
@@ -1597,5 +1701,54 @@ mod tests {
         let mut e = HeadChange::new(heads[0].output.clone(), true);
         e.adaptive_sync = Some(false);
         assert!(validate(&heads, &[e], false).is_ok());
+    }
+
+    fn sig(name: &str) -> OutputSig {
+        OutputSig {
+            name: name.into(),
+            enabled: true,
+            mode: Some((200, 150, 60_000)),
+            scale: 1.0f64.to_bits(),
+            transform: Transform::Normal,
+            location: (0, 0),
+            explicit: false,
+            powered: true,
+            adaptive_sync: None,
+        }
+    }
+
+    #[test]
+    fn unchanged_apply_runs_no_post_apply_step() {
+        let heads = vec![sig("a"), sig("b")];
+        let work = classify_apply(Some(&heads), &heads);
+        assert_eq!(work, PostApplyWork::default());
+        // Before this classifier every apply ran all steps.
+        assert_eq!(PostApplyWork::ALL.count(), 7);
+        assert_eq!(work.count(), 0);
+        assert_eq!(classify_apply(None, &heads), PostApplyWork::ALL);
+    }
+
+    #[test]
+    fn each_change_runs_only_dependent_steps() {
+        let before = vec![sig("a")];
+        let run = |f: fn(&mut OutputSig)| {
+            let mut after = before.clone();
+            f(&mut after[0]);
+            classify_apply(Some(&before), &after)
+        };
+        let moved = run(|s| s.location = (10, 0));
+        assert!(moved.usable_area && moved.pointer && moved.redraw);
+        let scaled = run(|s| s.scale = 2.0f64.to_bits());
+        assert!(scaled.fractional_scales && scaled.lock_surfaces);
+        let power = run(|s| s.powered = false);
+        assert!(power.parked_gate && power.lock_presentation && power.redraw);
+        assert!(!power.usable_area && !power.pointer && !power.lock_surfaces);
+        // Explicit-position intent alone still re-runs the layout.
+        let explicit = run(|s| s.explicit = true);
+        assert!(explicit.usable_area && explicit.redraw);
+        assert!(!explicit.pointer && !explicit.fractional_scales);
+        let mut after = before.clone();
+        after.push(sig("b"));
+        assert_eq!(classify_apply(Some(&before), &after), PostApplyWork::ALL);
     }
 }

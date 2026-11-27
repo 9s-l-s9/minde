@@ -461,11 +461,12 @@ impl MindeState {
                 );
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
-                let Some(proposed) = self.absolute_input_position(&event) else {
+                let device_id = event.device().id();
+                let Some(proposed) = self.absolute_input_position_for(&device_id, &event) else {
                     return;
                 };
                 self.pointer_absolute_motion(
-                    AbsolutePointerSource::Device(event.device().id()),
+                    AbsolutePointerSource::Device(device_id),
                     proposed,
                     event.time_msec(),
                     event.time(),
@@ -934,11 +935,18 @@ impl MindeState {
         &self,
         event: &impl AbsolutePositionEvent<I>,
     ) -> Option<Point<f64, Logical>> {
-        self.absolute_inputs.position(
-            &self.space,
-            &event.device().id(),
-            event.position_transformed((1, 1).into()),
-        )
+        self.absolute_input_position_for(&event.device().id(), event)
+    }
+
+    /// Same, for callers that already hold the device id and reuse it, so
+    /// the id string is allocated once per event.
+    fn absolute_input_position_for<I: InputBackend>(
+        &self,
+        id: &str,
+        event: &impl AbsolutePositionEvent<I>,
+    ) -> Option<Point<f64, Logical>> {
+        self.absolute_inputs
+            .position(&self.space, id, event.position_transformed((1, 1).into()))
     }
 
     /// Clicks, taps and stylus tips share hit-testing and Scheme focus policy.
@@ -1003,7 +1011,8 @@ impl MindeState {
     /// DeviceAdded, tool from proximity) for the tablet path; otherwise this is
     /// pure pointer emulation.
     fn on_tablet_tool_axis<I: InputBackend>(&mut self, event: &impl TabletToolAxisEvent<I>) {
-        let Some(location) = self.absolute_input_position(event) else {
+        let device_id = event.device().id();
+        let Some(location) = self.absolute_input_position_for(&device_id, event) else {
             return;
         };
         let tablet_seat = self.seat.tablet_seat();
@@ -1065,7 +1074,7 @@ impl MindeState {
                 // hover/enter-leave are delivered; constraints only ever apply
                 // to real pointer focus, which a stylus never grabs.
                 self.pointer_absolute_motion_with_target(
-                    AbsolutePointerSource::Tablet(event.device().id()),
+                    AbsolutePointerSource::Tablet(device_id),
                     location,
                     event.time_msec(),
                     event.time(),

@@ -105,14 +105,23 @@ pub(super) struct ConnectorScan {
 impl ConnectorScan {
     pub(super) fn scan(&mut self, drm: &impl Device, probe: Probe) -> std::io::Result<()> {
         let resources = drm.resource_handles()?;
-        self.connectors = resources
+        let snapshot = resources
             .connectors()
             .iter()
             .filter_map(|handle| drm.get_connector(*handle, probe == Probe::Forced).ok())
+            .collect();
+        self.apply(drm, snapshot);
+        Ok(())
+    }
+
+    /// Install a complete snapshot (possibly read on a worker) and assign
+    /// controllers. The mapper's ioctls are cheap, non-forced reads.
+    pub(super) fn apply(&mut self, drm: &impl Device, snapshot: Vec<connector::Info>) {
+        self.connectors = snapshot
+            .into_iter()
             .map(|info| (info.handle(), info))
             .collect();
         self.mapper.map(drm, self.connectors.values());
-        Ok(())
     }
 
     pub(super) fn connectors(&self) -> impl Iterator<Item = &connector::Info> {

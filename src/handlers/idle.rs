@@ -2,11 +2,11 @@
 
 //! `ext-idle-notify-v1` and `zwp_idle_inhibit_manager_v1` glue.
 //!
-//! The protocol state and dispatch live in Smithay's `wayland::idle_notify`
-//! and `wayland::idle_inhibit` modules; the globals are registered in
-//! [`MindeState::new`] and dispatched through the crate-wide
-//! `delegate_dispatch2!` blanket. This file supplies the two handler traits
-//! Smithay requires.
+//! `ext-idle-notify-v1` is implemented in `crate::idle_notify` (an
+//! activity-timestamp gate instead of Smithay's per-event timer reinsertion);
+//! `zwp_idle_inhibit_manager_v1` rides Smithay's `wayland::idle_inhibit`.
+//! The globals are registered in [`MindeState::new`]. This file supplies the
+//! handler traits and dispatch glue.
 //!
 //! Activity wiring: every input event resets the per-seat idle timers. That
 //! notification is issued from `MindeState::process_input_event`
@@ -31,18 +31,19 @@
 //! `(minde session)` already takes for the locker itself. There is no
 //! compositor-side idle decision to route through Scheme.
 
+use crate::idle_notify::{IdleNotifyHandler, IdleNotifyState, delegate_idle_notify};
+use crate::state::MindeState;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::IsAlive;
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
-use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 
-use crate::state::MindeState;
-
-impl IdleNotifierHandler for MindeState {
-    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
+impl IdleNotifyHandler for MindeState {
+    fn idle_notify_state(&mut self) -> &mut IdleNotifyState<Self> {
         &mut self.idle_notifier_state
     }
 }
+
+delegate_idle_notify!(MindeState);
 
 impl IdleInhibitHandler for MindeState {
     fn inhibit(&mut self, surface: WlSurface) {
@@ -79,7 +80,7 @@ impl MindeState {
         if !self.idle_inhibitors.is_empty() {
             self.refresh_idle_inhibit();
         }
-        self.idle_notifier_state.notify_activity(&self.seat);
+        self.idle_notifier_state.notify_activity();
     }
 
     /// Recompute the notifier's inhibited flag from the surfaces that
