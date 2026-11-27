@@ -791,10 +791,8 @@ wm-message (or under the test stubs)."
 ;; frame-leaves is walked repeatedly per key (active-leaves, all-window-ids,
 ;; frame-of-window, head-of-window, hidden-window-ids, window-id-by-number)
 ;; on trees that rarely restructure. Cache split roots by eq? identity.
-;; A leaf's singleton belongs to the leaf, since a weak table value
-;; pointing back to its own key would pin it. The only mutators that
-;; change a node's leaves in place are the set-split-child-a!/b! calls (split-frame!,
-;; remove-split!, split-equally!), which clear the cache below.
+;; The set-split-child-a!/b! calls (split-frame!, remove-split!,
+;; split-equally!) change a node's leaves in place and clear the cache.
 (define %frame-leaves-cache (make-weak-key-hash-table))
 
 (define (invalidate-frame-leaves-cache!)
@@ -803,7 +801,7 @@ wm-message (or under the test stubs)."
 ;; Collects all leaf frames, left/top-to-right/bottom-most first.
 (define (frame-leaves node)
   "Returns NODE's leaf frames in top-to-bottom, left-to-right tree order."
-  (or (and (frame-node? node) (frame-leaf-list node))
+  (or (and (frame-node? node) (list node))
       (hashq-ref %frame-leaves-cache node)
       (let ((result
              (let walk ((node node) (tail '()))
@@ -2823,21 +2821,33 @@ Use configure-gaps! and gaps-on! for StumpWM-style per-edge padding."
   "Sets PROC to run after every completed frame synchronization."
   (set! %sync-hook proc))
 
+(define (placement-rect=? rect x y w h)
+  (and rect (equal? (car rect) x) (equal? (cadr rect) y)
+       (equal? (caddr rect) w) (equal? (cadddr rect) h)))
+
 (define (placed-at? id x y w h)
-  (let ((r (hash-ref %placed-rects id)))
-    (and r (equal? (car r) x) (equal? (cadr r) y)
-         (equal? (caddr r) w) (equal? (cadddr r) h))))
+  (placement-rect=? (hash-ref %placed-rects id) x y w h))
+
+(define (queue-placement! pending placement)
+  ;; Allocate the per-pass index only when a placement needs to be sent.
+  (let ((plan (or pending (cons (make-hash-table) '()))))
+    (hash-set! (car plan) (car placement) placement)
+    (set-cdr! plan (cons placement (cdr plan)))
+    plan))
 
 (define (plan-tiled-placement id x y w h pending)
-  (if (placed-at? id x y w h)
-      pending
-      (cons (list id x y w h #t) pending)))
+  (let ((previous (and pending (hash-ref (car pending) id))))
+    (if (if previous
+            (and (list-ref previous 5) (placement-rect=? (cdr previous) x y w h))
+            (placed-at? id x y w h))
+        pending
+        (queue-placement! pending (list id x y w h #t)))))
 
 (define (plan-visible-placement frame id left top right bottom transients pending)
   (let-values (((x y w h) (frame-display-values frame left top right bottom transients)))
     (let ((gravity (hash-ref %unmaximized id)))
       (if gravity
-          (cons (unmaximized-placement id gravity x y w h) pending)
+          (queue-placement! pending (unmaximized-placement id gravity x y w h))
           (let ((bw (min %border-width
                          (quotient (max 0 (- w 1)) 2)
                          (quotient (max 0 (- h 1)) 2))))
@@ -2845,9 +2855,8 @@ Use configure-gaps! and gaps-on! for StumpWM-style per-edge padding."
                                   (- w (* 2 bw)) (- h (* 2 bw)) pending))))))
 
 (define (plan-head-placements bounds tree fullscreen transients pending)
-  ;; Accumulate only changes, in reverse traversal order. Leave the cache
-  ;; untouched until all heads and the focus rectangle have been planned:
-  ;; duplicate IDs must each compare with the same pre-pass geometry.
+  ;; Accumulate changes in reverse traversal order. A queued placement
+  ;; supersedes the cache for later occurrences of that ID in this pass.
   (let ((left (car bounds)) (top (cadr bounds))
         (right (rect-right bounds)) (bottom (rect-bottom bounds)))
     (let frames ((rest (frame-leaves tree)) (pending pending))
@@ -2922,12 +2931,12 @@ then the focus/shown bookkeeping and hooks run."
          (plan (fold (lambda (head pending)
                        (plan-head-placements (car head) (cdr head) fullscreen
                                              transients pending))
-                     '() (active-head-trees)))
+                     #f (active-head-trees)))
          (focused (focused-window-id)))
     ;; Keep the border even on an empty frame. Compute it before any
     ;; native calls, whose callbacks can change the current selection.
     (let-values (((x y w h) (current-frame-display-values %current-frame)))
-      (send-placements! (reverse! plan))
+      (send-placements! (if plan (reverse! (cdr plan)) '()))
       (wm-focus-rect x y w h))
     (if focused
         (wm-focus-window focused)

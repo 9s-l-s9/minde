@@ -121,7 +121,7 @@
          (urgent (urgent-windows)))
     (make-status-body
      (group-status-summaries)
-     (current-group-name)
+     (string-copy (current-group-name))
      (and focused (list focused title app-id (and (member focused urgent) #t)))
      urgent
      outputs

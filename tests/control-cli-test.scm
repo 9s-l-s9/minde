@@ -19,7 +19,7 @@
       (error "openpty failed"))
     (cons (bytevector-s32-native-ref master 0) (bytevector-s32-native-ref slave 0))))
 (define* (run-client arguments replies #:key (input "") (interactive? #f) (available? #t)
-                     (runtime-mode 'configured) (events #f))
+                     (runtime-mode 'configured) (events #f) (status-text #f) (locale #f))
   (let* ((directory (mkdtemp (string-copy "/tmp/minde-cli-XXXXXX")))
          (runtime (if (eq? runtime-mode 'configured) directory
                       (format #f "~a/minde-~a" directory (geteuid))))
@@ -30,6 +30,7 @@
          (output (string-append directory "/stdout"))
          (errors (string-append directory "/stderr"))
          (stdin (string-append directory "/stdin"))
+         (status-path (string-append directory "/status.json"))
          (server #f) (child #f) (pty #f) (master #f))
     (dynamic-wind
       (lambda () #t)
@@ -48,6 +49,10 @@
           (bind event-listener AF_UNIX (string-append runtime "/minde-events.sock"))
           (listen event-listener 8))
         (call-with-output-file stdin (lambda (p) (display input p)))
+        (when status-text
+          (call-with-output-file status-path
+            (lambda (p) (put-bytevector p (string->utf8 status-text)))
+            #:binary #t))
         (force-output)
         (set! server (primitive-fork))
         (when (zero? server)
@@ -109,6 +114,8 @@
             (setenv "MINDE_TEST_SOCKET" socket-path))
           (setenv "XDG_STATE_HOME" directory)
           (setenv "GUILE_AUTO_COMPILE" "0")
+          (when status-text (setenv "MINDE_STATUS_PATH" status-path))
+          (when locale (setenv "LC_ALL" locale))
           (let ((in (open-input-file stdin)) (out (open-output-file output)) (err (open-output-file errors)))
             (dup2 (if pty (cdr pty) (fileno in)) 0)
             (dup2 (if pty (cdr pty) (fileno out)) 1)
@@ -148,7 +155,9 @@
             (let ((history (string-append directory "/minde/repl-history")))
               (test-equal "history is private" #o600 (stat:perms (stat history)))
               (test-assert "completion recorded" (string-contains (contents history) "focus-window!"))))
-          (vector (status:exit-val status) (contents output) (contents errors) (read-datums requests))))
+          (vector (status:exit-val status)
+                  (call-with-input-file output get-string-all #:encoding "UTF-8")
+                  (contents errors) (read-datums requests))))
       (lambda ()
         (for-each (lambda (pid) (when pid (false-if-exception (kill pid SIGKILL)) (false-if-exception (waitpid pid))))
                   (list child server))
@@ -158,6 +167,12 @@
         (system* "rm" "-rf" "--" directory)))))
 (define (json result) (load-json (vector-ref result 1)))
 (define (sent result) (vector-ref result 3))
+(let* ((status "{\"focused_window\":{\"title\":\"Über λ\"}}\n")
+       (result (run-client '("subscribe" "--json") '()
+                           #:events '() #:status-text status #:locale "C")))
+  (test-equal "status subscription exits when its event socket closes" 0 (vector-ref result 0))
+  (test-equal "status subscription preserves UTF-8 under LC_ALL=C" status (vector-ref result 1)))
+
 (for-each
  (lambda (mode)
    (let ((result (run-client '("eval" "(+ 1 2)") '("(ok 3)") #:runtime-mode mode)))

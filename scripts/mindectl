@@ -358,7 +358,7 @@ A11Y_HELP
                                   (not (and last-bytes (bytevector=? bytes last-bytes)))
                                   (let ((text (call-with-input-bytevector bytes
                                                 (lambda (input)
-                                                  (set-port-encoding! input (port-encoding port))
+                                                  (set-port-encoding! input "UTF-8")
                                                   (set-port-conversion-strategy!
                                                    input (port-conversion-strategy port))
                                                   (get-string-all input)))))
@@ -390,6 +390,7 @@ A11Y_HELP
                           (if (or (not (eq? now last)) (zero? left))
                               now
                               (begin (usleep 25000) (retry (- left 1)))))))
+                    (set-port-encoding! (current-output-port) "UTF-8")
                     (let loop ((last (poll-status #f)))
                       (when (unix-socket? ipc-path)
                         (if events
