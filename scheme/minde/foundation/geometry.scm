@@ -11,7 +11,11 @@
             directional-neighbor))
 
 (define (rect? value)
-  (and (list? value) (= (length value) 4) (every number? value)
+  ;; Check the fixed shape without walking an oversized (or cyclic) list.
+  (and (pair? value) (pair? (cdr value)) (pair? (cddr value))
+       (pair? (cdddr value)) (null? (cddddr value))
+       (number? (car value)) (number? (cadr value))
+       (number? (caddr value)) (number? (cadddr value))
        (>= (caddr value) 0) (>= (cadddr value) 0)))
 
 (define (rect-right rect) (+ (car rect) (caddr rect)))
@@ -23,11 +27,17 @@
 (define (rect-union rects)
   (if (null? rects)
       #f
-      (let ((x1 (apply min (map car rects)))
-            (y1 (apply min (map cadr rects)))
-            (x2 (apply max (map rect-right rects)))
-            (y2 (apply max (map rect-bottom rects))))
-        (list x1 y1 (- x2 x1) (- y2 y1)))))
+      ;; One scalar fold over the extrema; min/max contagion is the same
+      ;; as applying them to the whole column.
+      (let loop ((rest (cdr rects))
+                 (x1 (car (car rects))) (y1 (cadr (car rects)))
+                 (x2 (rect-right (car rects))) (y2 (rect-bottom (car rects))))
+        (if (null? rest)
+            (list x1 y1 (- x2 x1) (- y2 y1))
+            (let ((rect (car rest)))
+              (loop (cdr rest)
+                    (min x1 (car rect)) (min y1 (cadr rect))
+                    (max x2 (rect-right rect)) (max y2 (rect-bottom rect))))))))
 
 (define* (directional-neighbor origin candidates direction
                                #:key (rectangle identity)

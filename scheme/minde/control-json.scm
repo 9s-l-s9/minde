@@ -65,8 +65,12 @@
         (write-char #\} port))))
 
 (define (write-raw-scheme-json value port)
-  (let ((literal (raw-json-literal value #f)))
-    (if literal (display literal port) (write-raw-json-value value port))))
+  ;; Write JSON literals straight to PORT; Guile prints numbers exactly as
+  ;; number->string does.
+  (cond ((exact-integer? value) (write value port))
+        ((boolean? value) (display (if value "true" "false") port))
+        ((and (real? value) (inexact? value) (finite? value)) (write value port))
+        (else (write-raw-json-value value port))))
 
 (define (raw-scheme-json value)
   "Lossless canonical Scheme fallback. Lists, symbols, exact rationals, etc.
