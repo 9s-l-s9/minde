@@ -493,10 +493,34 @@
 (handle-window-map! 142 "legacy-ordered window" "")
 (check-true "a legacy rule matches the title without an app-id"
             (group-has-window? " III " 142))
+(check-true "a lookup has populated the rule index"
+            (cdr (@@ (minde groups) %placement-rule-index)))
 (clear-placement-rules!)
+(check "clearing the rules releases the compiled index immediately"
+       (cdr (@@ (minde groups) %placement-rule-index)) #f)
 (handle-window-map! 144 "ordered title" "ordered-app")
-(check "clearing the rules also clears the index"
+(check "cleared rules no longer route windows"
        (or (group-has-window? " II " 144) (group-has-window? " III " 144)) #f)
+
+(let ((app-id (string-copy "alpha")))
+  (add-placement-rule! #:app-id app-id #:group "II")
+  (handle-window-map! 145 "warm the index" "alpha")
+  (check-true "the registered app-id routes before mutation"
+              (group-has-window? " II " 145))
+  (string-set! app-id 0 #\z)
+  (handle-window-map! 146 "original app-id" "alpha")
+  (handle-window-map! 147 "mutated app-id" "zlpha")
+  (check-true "the index still routes the original app-id after caller mutation"
+              (group-has-window? " II " 146))
+  (check "caller mutation does not register a different app-id"
+         (group-has-window? " II " 147) #f))
+
+(call-with-output-file %rules-path
+  (lambda (port) (write '(minde-placement-rules 2 ()) port)))
+(check-true "an empty placement rule file loads" (load-placement-rules!))
+(check "loading empty rules releases the compiled index immediately"
+       (cdr (@@ (minde groups) %placement-rule-index)) #f)
+(delete-file %rules-path)
 
 (if (zero? %failures)
     (begin

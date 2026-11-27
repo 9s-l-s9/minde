@@ -682,6 +682,57 @@
           '(minde-desktop 2 per-head (("dump-version" #f (leaf (()) (#f) 0) ()))))))
   (delete-file path))
 
+(let* ((target (current-group))
+       (source (create-group! "merge-error")))
+  (handle-window-map! 501 "tiled transfer" "test")
+  (handle-window-map! 502 "floating transfer" "test")
+  (float-window! 502)
+  (handle-window-map! 505 "earlier floating transfer" "test")
+  (float-window! 505)
+  (switch-to-group! target)
+  (let ((rect (float-geometry 502)))
+    (set-float-geometry! 502 '(0 0 100))
+    (check-true "merge propagates malformed float geometry"
+                (raises? (lambda () (merge-group-into-current! source))))
+    (set-float-geometry! 502 rect))
+  (check-true "merge failure leaves the tiled transfer in the target"
+              (group-has-window? (group-name target) 501))
+  (check-true "merge failure leaves the earlier float transfer in the target"
+              (group-has-window? (group-name target) 505))
+  (check-true "merge failure leaves the malformed float in the source"
+              (group-has-window? (group-name source) 502))
+  (merge-group-into-current! source)
+  (check-true "merge retry transfers the float"
+              (group-has-window? (group-name target) 502)))
+
+(let* ((source (create-group! "delete-error"))
+       (target (create-group-in-background! "delete-fallback"))
+       (place wm-place-window))
+  (handle-window-map! 503 "first transfer" "test")
+  (handle-window-map! 504 "failing placement" "test")
+  (float-window! 504)
+  (dynamic-wind
+    (lambda ()
+      (set! wm-place-window
+            (lambda (id x y w h)
+              (if (= id 504) (throw 'placement-error) (place id x y w h)))))
+    (lambda ()
+      (check-true "deletion propagates a placement exception"
+                  (catch 'placement-error
+                    (lambda () (delete-current-group!) #f)
+                    (lambda _ #t))))
+    (lambda () (set! wm-place-window place)))
+  (check-true "deletion failure keeps the source group active" (eq? (current-group) source))
+  (check-true "deletion failure keeps the earlier transfer in the fallback"
+              (group-has-window? (group-name target) 503))
+  (check-true "deletion failure keeps the window whose callback threw"
+              (group-has-window? (group-name target) 504))
+  (check "deletion failure keeps the transferred float tiled"
+         (window-floating? 504) #f)
+  (delete-current-group!)
+  (check "deletion retry preserves the transferred stack"
+         (frame-window-ids (current-frame)) '(503 504)))
+
 (if (zero? %failures)
     (begin
       (format #t "all tests passed~%")

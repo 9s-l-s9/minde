@@ -30,6 +30,9 @@
                              (if title `((title . ,title)) '())))))
     (unless (valid-matcher? matcher)
       (error "placement requires a nonempty #:app-id or #:title"))
+    ;; Exact app IDs become hash keys. Legacy matchers also match app IDs.
+    (let ((app (or (assq 'app-id matcher) (assq 'legacy matcher))))
+      (when app (set-cdr! app (string-copy (cdr app)))))
     matcher))
 
 (define (valid-rule-fields? rule)
