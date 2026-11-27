@@ -14,6 +14,7 @@ mod frame_callbacks;
 mod geometry_events;
 mod guile;
 mod handlers;
+mod idle_notify;
 
 mod grabs;
 mod input;

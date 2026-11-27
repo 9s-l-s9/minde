@@ -30,7 +30,6 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState},
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
-        idle_notify::IdleNotifierState,
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
         session_lock::{LockSurface, SessionLockManagerState},
@@ -355,6 +354,7 @@ pub struct MindeState {
     /// O(1) via `WindowId` stashed in `Window::user_data()` (5.5).
     pub windows: std::collections::BTreeMap<u64, Window>,
     pub(crate) x11_windows: std::collections::HashMap<(smithay::xwayland::xwm::XwmId, u32), Window>,
+    pub(crate) x11_pids: crate::handlers::xwayland::PidCache,
     /// The override-redirect window most recently activated by Space.
     pub(crate) activated_override_redirect: Option<Window>,
     pub(crate) parked_frames: crate::frame_callbacks::ParkedFrames,
@@ -391,6 +391,11 @@ pub struct MindeState {
     /// wlr-output-management clients (the post-apply
     /// `output_configuration_applied` reports the final state once).
     pub(crate) applying_output_config: bool,
+    /// Effective output state captured before the last apply; consumed by
+    /// `output_configuration_applied` to skip work for unchanged state.
+    pub(crate) output_apply_before: Option<Vec<crate::handlers::output_management::OutputSig>>,
+    /// Post-apply steps executed (work counter for tests/benchmarks).
+    pub(crate) post_apply_steps: u64,
     /// IDs outlive individual Output objects so reconnecting a connector
     /// restores its Scheme head instead of creating an empty workspace.
     output_ids: OutputIds,
@@ -544,7 +549,7 @@ pub struct MindeState {
     /// `idled`/`resumed` to clients (swayidle &c.). Reset on every input
     /// event from `process_input_event`; suppressed while an idle inhibitor
     /// is active. See `handlers::idle`.
-    pub idle_notifier_state: IdleNotifierState<Self>,
+    pub idle_notifier_state: crate::idle_notify::IdleNotifyState<Self>,
     /// `zwp_idle_inhibit_manager_v1` global state. Clients (fullscreen
     /// video/calls) create per-surface inhibitors; we track the counts of
     /// surfaces with a live inhibitor and, while non-empty, mark the idle
@@ -691,7 +696,8 @@ impl MindeState {
         // on both backends. The notifier owns per-seat idle timers on the
         // event loop; the inhibit manager lets clients suppress them. See
         // handlers::idle for the input/inhibit wiring.
-        let idle_notifier_state = IdleNotifierState::<Self>::new(&dh, event_loop.handle());
+        let idle_notifier_state =
+            crate::idle_notify::IdleNotifyState::<Self>::new(&dh, event_loop.handle());
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
 
         // wp_cursor_shape_manager_v1: clients request a named cursor shape
@@ -849,6 +855,7 @@ impl MindeState {
 
             windows: std::collections::BTreeMap::new(),
             x11_windows: Default::default(),
+            x11_pids: Default::default(),
             activated_override_redirect: None,
             parked_frames: Default::default(),
             geometry_events: Default::default(),
@@ -863,6 +870,8 @@ impl MindeState {
             observed_heads: Vec::new(),
             observed_output_geometry: Vec::new(),
             applying_output_config: false,
+            output_apply_before: None,
+            post_apply_steps: 0,
             output_ids: OutputIds::default(),
             border_color: crate::render::BORDER_COLOR,
             appearance: crate::render::Appearance::default(),
@@ -2427,7 +2436,7 @@ impl MindeState {
         use smithay::reexports::wayland_server::Resource;
         let window = self.window_by_id(id)?;
         if let Some(x11) = window.x11_surface() {
-            return x11.get_client_pid().ok().filter(|pid| *pid > 0);
+            return self.x11_client_pid(x11);
         }
         let client = window.toplevel()?.wl_surface().client()?;
         let pid = client.get_credentials(&self.display_handle).ok()?.pid;
@@ -2621,15 +2630,40 @@ impl MindeState {
     /// fractional-scale clients, keep lock surfaces covering each output,
     /// then tell Scheme.
     pub(crate) fn output_configuration_applied(&mut self) {
-        self.invalidate_lock_presentation();
-        self.update_usable_area();
-        self.update_fractional_scales();
-        self.reconfigure_lock_surfaces();
-        // A smaller mode or a moved head can leave the pointer outside
-        // every output.
-        self.absolute_pointer_motion.reset();
-        self.pointer_location = self.clamp_to_outputs(self.pointer_location);
-        self.schedule_redraw();
+        use crate::handlers::output_management::classify_apply;
+        let before = self.output_apply_before.take();
+        let after = self.output_apply_signature();
+        let mut work = classify_apply(before.as_deref(), &after);
+        // A head that is dark after the apply may have been woken or
+        // re-driven by the backend; keep the redraw when in doubt.
+        if after.iter().any(|head| head.enabled && !head.powered) {
+            work.redraw = true;
+        }
+        self.post_apply_steps += work.count();
+        if work.lock_presentation {
+            self.invalidate_lock_presentation();
+        }
+        if work.usable_area || self.output_management_needs_refresh() {
+            self.update_usable_area();
+        }
+        if work.fractional_scales {
+            self.update_fractional_scales();
+        }
+        if work.lock_surfaces {
+            self.reconfigure_lock_surfaces();
+        }
+        if work.pointer {
+            // A smaller mode or a moved head can leave the pointer outside
+            // every output.
+            self.absolute_pointer_motion.reset();
+            self.pointer_location = self.clamp_to_outputs(self.pointer_location);
+        }
+        if work.parked_gate {
+            self.sync_parked_frames();
+        }
+        if work.redraw {
+            self.schedule_redraw();
+        }
         self.start_udev_if_ready();
         guile::on_output_configured();
     }
@@ -2816,6 +2850,7 @@ impl MindeState {
                 );
             }
             self.invalidate_lock_presentation();
+            self.sync_parked_frames();
             return Ok(());
         }
         if !self.output_enabled(output) {
@@ -2832,6 +2867,7 @@ impl MindeState {
                 smithay::wayland::image_copy_capture::CaptureFailureReason::Unknown,
             );
         }
+        self.sync_parked_frames();
         self.schedule_redraw();
         Ok(())
     }

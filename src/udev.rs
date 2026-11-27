@@ -43,6 +43,7 @@
 //! client commit dirties the outputs, so a client waiting on a callback is
 //! never starved. A short watchdog covers a vblank that never arrives.
 
+use std::os::fd::AsFd;
 use std::{
     collections::HashMap,
     path::Path,
@@ -109,6 +110,8 @@ mod device;
 use device::{EventRegistration, SessionDevice};
 mod connectors;
 use connectors::{ConnectorScan, Probe as ConnectorProbe};
+mod probe;
+use probe::{ProbeDone, ProbeScheduler};
 
 /// The renderer type produced by `GpuManager::single_renderer`, matching
 /// anvil's `UdevRenderer` alias. We only ever address the primary node
@@ -406,6 +409,8 @@ struct DeviceData {
     _registration: EventRegistration<MindeState>,
     drm_output_manager: GbmDrmOutputManager,
     connectors: ConnectorScan,
+    /// Coalesces and invalidates off-thread forced connector probes.
+    probe: ProbeScheduler,
     waiting_connectors: std::collections::HashSet<connector::Handle>,
     heads: HashMap<crtc::Handle, HeadEntry>,
     render_node: Option<DrmNode>,
@@ -445,6 +450,8 @@ pub struct UdevBackendData {
     primary_gpu: DrmNode,
     gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     devices: HashMap<DrmNode, DeviceData>,
+    /// Worker-to-loop channel for forced connector snapshots.
+    probe_tx: smithay::reexports::calloop::channel::Sender<ProbeDone<Vec<connector::Info>>>,
     /// Enabled heads with DPMS Off. Updated alongside HeadEntry's enabled
     /// and power transitions so idle input can test it without a head scan.
     pub(crate) powered_off: Vec<Output>,
@@ -597,12 +604,23 @@ pub fn init_udev(
     let presentation_state =
         PresentationState::new::<MindeState>(&state.display_handle, CLOCK_MONOTONIC);
 
+    let (probe_tx, probe_rx) = smithay::reexports::calloop::channel::channel();
+    event_loop
+        .handle()
+        .insert_source(probe_rx, |event, _, state| {
+            if let smithay::reexports::calloop::channel::Event::Msg(done) = event {
+                probe_finished(state, done);
+            }
+        })
+        .map_err(|err| err.error)?;
+
     state.session = Some(session.clone());
     state.udev_data = Some(UdevBackendData {
         session: session.clone(),
         primary_gpu,
         gpus,
         devices: HashMap::new(),
+        probe_tx,
         powered_off: Vec::new(),
         started: false,
         paused: !session.is_active(),
@@ -660,6 +678,7 @@ pub fn init_udev(
                 if let Some(udev) = state.udev_data.as_mut() {
                     udev.paused = true;
                     for device in udev.devices.values_mut() {
+                        device.probe.invalidate();
                         device.drm_output_manager.pause();
                         // Park every repaint loop: no timer may fire into an
                         // inactive device, and a vblank for a flip that was
@@ -683,6 +702,7 @@ pub fn init_udev(
                 if let Some(udev) = state.udev_data.as_mut() {
                     udev.paused = false;
                     for (node, device) in udev.devices.iter_mut() {
+                        device.probe.invalidate();
                         match device.drm_output_manager.lock().activate(false) {
                             Ok(()) => active_nodes.push(*node),
                             Err(err) => warn!(?node, %err, "failed to reactivate drm device"),
@@ -901,6 +921,7 @@ fn device_added(state: &mut MindeState, node: DrmNode, path: &Path) -> Result<()
             _registration: registration,
             drm_output_manager,
             connectors: ConnectorScan::default(),
+            probe: ProbeScheduler::new(node.dev_id()),
             waiting_connectors: Default::default(),
             heads: HashMap::new(),
             render_node,
@@ -941,15 +962,92 @@ fn remove_device_syncobj<N: PartialEq>(
 fn scan_connectors_then_probe(state: &mut MindeState, node: DrmNode) {
     scan_connectors(state, node, ConnectorProbe::Cached);
     state.handle.insert_idle(move |state| {
-        scan_connectors(state, node, ConnectorProbe::Forced);
+        request_forced_scan(state, node);
     });
+}
+
+/// Start a forced probe on a worker unless one is already running for this
+/// device (then it is remembered and one fresh probe follows).
+fn request_forced_scan(state: &mut MindeState, node: DrmNode) {
+    let Some(udev) = state.udev_data.as_mut() else {
+        return;
+    };
+    if udev.paused || !udev.session.is_active() {
+        return;
+    }
+    let tx = udev.probe_tx.clone();
+    let Some(device) = udev.devices.get_mut(&node) else {
+        return;
+    };
+    let drm = device.drm_output_manager.device();
+    if !drm.is_active() {
+        return;
+    }
+    let Some(ticket) = device.probe.request() else {
+        return;
+    };
+    match probe::ProbeFd::dup(drm.device_fd().as_fd()) {
+        Ok(fd) => probe::spawn(tx, ticket, move || probe::forced_snapshot(&fd)),
+        Err(err) => probe::spawn(tx, ticket, move || Err(err)),
+    }
+}
+
+/// A worker delivered a forced snapshot: apply it only for the same device
+/// instance and activation generation.
+fn probe_finished(state: &mut MindeState, done: ProbeDone<Vec<connector::Info>>) {
+    let Ok(node) = DrmNode::from_dev_id(done.ticket.key) else {
+        return;
+    };
+    let Some(udev) = state.udev_data.as_mut() else {
+        return;
+    };
+    let live = !udev.paused && udev.session.is_active();
+    let Some(device) = udev.devices.get_mut(&node) else {
+        return;
+    };
+    let completion = device.probe.complete(done.ticket);
+    if completion.rescan {
+        request_forced_scan(state, node);
+        return;
+    }
+    if !completion.apply || !live {
+        return;
+    }
+    let udev = state.udev_data.as_mut().unwrap();
+    let device = udev.devices.get_mut(&node).unwrap();
+    if !device.drm_output_manager.device().is_active() {
+        return;
+    }
+    let snapshot = match done.result {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            warn!(?err, "failed to scan connectors");
+            return;
+        }
+    };
+    let count = snapshot.len();
+    let started = std::time::Instant::now() - done.elapsed;
+    info!(
+        ?node,
+        probe = ?ConnectorProbe::Forced,
+        connectors = count,
+        elapsed_ms = done.elapsed.as_millis() as u64,
+        "connector scan"
+    );
+    crate::timing::record_with(crate::timing::Probe::ConnectorScan, started, || {
+        format!("{node} Forced connectors={count} (worker)")
+    });
+    device
+        .connectors
+        .apply(device.drm_output_manager.device(), snapshot);
+    reconcile_connectors(state, node);
 }
 
 /// Reconcile heads against the full current mapping. A waiting connector
 /// can acquire a CRTC without another Connected event, and a known head
 /// can gain usable modes after its first scan.
 fn scan_connectors(state: &mut MindeState, node: DrmNode, probe: ConnectorProbe) {
-    let (connected, retired) = {
+    {
         let udev = state.udev_data.as_mut().unwrap();
         if udev.paused || !udev.session.is_active() {
             return;
@@ -979,6 +1077,17 @@ fn scan_connectors(state: &mut MindeState, node: DrmNode, probe: ConnectorProbe)
             warn!(?err, "failed to scan connectors");
             return;
         }
+    }
+    reconcile_connectors(state, node);
+}
+
+/// Reconcile heads against the connectors just stored in the device.
+fn reconcile_connectors(state: &mut MindeState, node: DrmNode) {
+    let (connected, retired) = {
+        let udev = state.udev_data.as_mut().unwrap();
+        let Some(device) = udev.devices.get_mut(&node) else {
+            return;
+        };
         let mut connected = Vec::new();
         let mut waiting = std::collections::HashSet::new();
         for info in device.connectors.connectors() {
@@ -1043,6 +1152,8 @@ fn scan_connectors(state: &mut MindeState, node: DrmNode, probe: ConnectorProbe)
         state.reconfigure_lock_surfaces();
         state.absolute_pointer_motion.reset();
         state.pointer_location = state.clamp_to_outputs(state.pointer_location);
+        // Losing the last renderable head closes the parked-frame gate.
+        state.sync_parked_frames();
         state.start_udev_if_ready();
         state.schedule_redraw();
     }
@@ -1608,8 +1719,9 @@ fn device_changed(state: &mut MindeState, node: DrmNode) {
     if !has_device {
         return;
     }
-    // The kernel reported a change: detect displays and modes again.
-    scan_connectors(state, node, ConnectorProbe::Forced);
+    // The kernel reported a change: detect displays and modes again, off
+    // the loop thread.
+    request_forced_scan(state, node);
 }
 
 fn device_removed(state: &mut MindeState, node: DrmNode) {
@@ -2670,6 +2782,9 @@ impl MindeState {
     }
 }
 
+#[cfg(test)]
+#[path = "udev/probe_tests.rs"]
+mod probe_tests;
 #[cfg(test)]
 mod scheduler_tests;
 

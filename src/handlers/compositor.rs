@@ -2,7 +2,10 @@
 
 use crate::{MindeState, grabs::resize_grab, state::ClientState};
 use smithay::{
-    backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
+    backend::renderer::{
+        sync::Fence,
+        utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
+    },
     desktop::{
         PopupKind, PopupManager, Space, Window, WindowSurfaceType, find_popup_root_surface,
         layer_map_for_output,
@@ -43,6 +46,25 @@ use super::{
 
 #[cfg(test)]
 mod tests;
+
+/// What an explicit acquire point needs before the commit may apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcquirePlan {
+    /// Already signalled: no eventfd, DRM registration or calloop source.
+    Ready,
+    /// Pending or unknown (query error): install the eventfd blocker.
+    Block,
+}
+
+/// `signaled` is the authoritative timeline query result; `None` or `false`
+/// keeps the blocker.
+fn acquire_plan(signaled: Option<bool>) -> AcquirePlan {
+    if signaled == Some(true) {
+        AcquirePlan::Ready
+    } else {
+        AcquirePlan::Block
+    }
+}
 
 #[derive(Default)]
 struct CommitOutputs(Mutex<Vec<WeakOutput>>);
@@ -372,16 +394,10 @@ impl MindeState {
     /// read fence instead, which keeps a slow client from stalling the
     /// compositor's own GPU work.
     fn block_until_buffer_ready(&mut self, surface: &WlSurface) {
-        let mut acquire_point = None;
-        let dmabuf = with_states(surface, |states| {
-            acquire_point.clone_from(
-                &states
-                    .cached_state
-                    .get::<DrmSyncobjCachedState>()
-                    .pending()
-                    .acquire_point,
-            );
-            states
+        let (dmabuf, acquire_point) = with_states(surface, |states| {
+            // Check the buffer kind first: SHM and buffer-less commits never
+            // need the acquire point, so skip reading and cloning it.
+            let dmabuf = states
                 .cached_state
                 .get::<SurfaceAttributes>()
                 .pending()
@@ -390,14 +406,33 @@ impl MindeState {
                 .and_then(|assignment| match assignment {
                     BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).cloned().ok(),
                     _ => None,
-                })
-        });
+                })?;
+            let acquire_point = states
+                .cached_state
+                .get::<DrmSyncobjCachedState>()
+                .pending()
+                .acquire_point
+                .clone();
+            Some((dmabuf, acquire_point))
+        })
+        .unzip();
+        let acquire_point = acquire_point.flatten();
         let Some(dmabuf) = dmabuf else {
             return;
         };
         let Some(client) = surface.client() else {
             return;
         };
+
+        // An already signalled explicit acquire point needs neither an
+        // eventfd nor a calloop source; `is_signaled` is the authoritative
+        // timeline query (last signalled point >= acquire point), not mere
+        // fence availability.  Errors and pending points keep the blocker.
+        if let Some(point) = acquire_point.as_ref()
+            && acquire_plan(Some(point.is_signaled())) == AcquirePlan::Ready
+        {
+            return;
+        }
 
         if let Some(acquire_point) = acquire_point
             && let Ok((blocker, source)) = acquire_point.generate_blocker()

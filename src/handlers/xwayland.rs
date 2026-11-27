@@ -37,6 +37,9 @@ impl XWaylandShellHandler for MindeState {
         // deferred keyboard focus now, or the client never receives
         // wl_keyboard.enter -> no X FocusIn -> apps like emacs render
         // their unfocused state (hollow cursor).
+        if let Some(key) = x11_window_key(&surface) {
+            self.x11_pids.retire(&key);
+        }
         if let Some(window) = self.x11_window(&surface) {
             crate::state::remember_surface_window(&window);
             if !self.locked && self.focused_window.as_ref() == Some(&window) {
@@ -59,14 +62,66 @@ fn x11_window_key(surface: &X11Surface) -> Option<(XwmId, u32)> {
     Some((surface.xwm_id()?, surface.window_id()))
 }
 
+/// XRes client PIDs by X11 window identity. Only server-returned positive
+/// values are stored, so failures stay retryable. Entries live as long as the
+/// window stays registered: retired on map, unmap, destroy, surface
+/// reassociation and XWM teardown.
+pub(crate) struct PidCache<K = (XwmId, u32)> {
+    pids: std::cell::RefCell<std::collections::HashMap<K, u32>>,
+}
+
+impl<K> Default for PidCache<K> {
+    fn default() -> Self {
+        Self {
+            pids: Default::default(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy> PidCache<K> {
+    pub(crate) fn get_or_query(&self, key: K, query: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        if let Some(pid) = self.pids.borrow().get(&key) {
+            return Some(*pid);
+        }
+        let pid = query().filter(|pid| *pid > 0)?;
+        self.pids.borrow_mut().insert(key, pid);
+        Some(pid)
+    }
+
+    pub(crate) fn retire(&self, key: &K) {
+        self.pids.borrow_mut().remove(key);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.pids.borrow_mut().clear();
+    }
+}
+
 impl MindeState {
+    /// Cached XRes PID of an X11 window, querying the server on a miss.
+    pub(crate) fn x11_client_pid(&self, surface: &X11Surface) -> Option<u32> {
+        match x11_window_key(surface) {
+            Some(key) => self
+                .x11_pids
+                .get_or_query(key, || surface.get_client_pid().ok()),
+            None => surface.get_client_pid().ok().filter(|pid| *pid > 0),
+        }
+    }
+
     fn remember_x11_window(&mut self, window: &Window) {
         if let Some(key) = window.x11_surface().and_then(x11_window_key) {
+            // A window identity starts its life uncached: an entry that a
+            // hook re-created mid-unmap can never reach a later window that
+            // reuses the id for another client.
+            self.x11_pids.retire(&key);
             self.x11_windows.insert(key, window.clone());
         }
     }
 
     pub(super) fn forget_x11_window(&mut self, window: &Window) {
+        if let Some(key) = window.x11_surface().and_then(x11_window_key) {
+            self.x11_pids.retire(&key);
+        }
         if let Some(key) = window.x11_surface().and_then(x11_window_key)
             && self.x11_windows.get(&key) == Some(window)
         {
@@ -125,6 +180,7 @@ impl MindeState {
                 .kill_client(client.id(), DisconnectReason::ConnectionClosed);
         }
         self.xwm = None;
+        self.x11_pids.clear();
 
         let clipboard = current_data_device_selection_userdata(&self.seat)
             .is_some_and(|owner| matches!(*owner, super::SelectionOwner::X11));
@@ -210,6 +266,9 @@ impl XwmHandler for MindeState {
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.schedule_redraw();
+        if let Some(key) = x11_window_key(&window) {
+            self.x11_pids.retire(&key);
+        }
         if let Some(element) = self.x11_window(&window) {
             self.unmap_window(&element);
         }
@@ -436,6 +495,55 @@ impl XwmHandler for MindeState {
     ) {
     }
     fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+}
+
+#[cfg(test)]
+mod pid_cache_tests {
+    use super::PidCache;
+    use std::cell::Cell;
+
+    #[test]
+    fn repeated_lookups_query_once() {
+        let cache = PidCache::<(u8, u32)>::default();
+        let queries = Cell::new(0);
+        for _ in 0..100 {
+            let pid = cache.get_or_query((1, 5), || {
+                queries.set(queries.get() + 1);
+                Some(4242)
+            });
+            assert_eq!(pid, Some(4242));
+        }
+        // Before the cache every lookup was an XRes round trip: 100.
+        assert_eq!(queries.get(), 1);
+    }
+
+    #[test]
+    fn failures_are_not_cached() {
+        let cache = PidCache::<(u8, u32)>::default();
+        let queries = Cell::new(0);
+        assert_eq!(cache.get_or_query((1, 5), || None), None);
+        assert_eq!(cache.get_or_query((1, 5), || Some(0)), None);
+        assert_eq!(
+            cache.get_or_query((1, 5), || {
+                queries.set(queries.get() + 1);
+                Some(7)
+            }),
+            Some(7)
+        );
+        assert_eq!(queries.get(), 1);
+    }
+
+    #[test]
+    fn retire_and_clear_requery() {
+        let cache = PidCache::<(u8, u32)>::default();
+        assert_eq!(cache.get_or_query((1, 5), || Some(1)), Some(1));
+        assert_eq!(cache.get_or_query((1, 6), || Some(2)), Some(2));
+        cache.retire(&(1, 5));
+        assert_eq!(cache.get_or_query((1, 5), || Some(3)), Some(3));
+        assert_eq!(cache.get_or_query((1, 6), || Some(9)), Some(2));
+        cache.clear();
+        assert_eq!(cache.get_or_query((1, 6), || Some(9)), Some(9));
+    }
 }
 
 #[cfg(test)]

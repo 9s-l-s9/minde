@@ -22,7 +22,7 @@ mod window;
 pub mod wlr_screencopy;
 mod xdg_decoration;
 mod xdg_shell;
-mod xwayland;
+pub(crate) mod xwayland;
 
 use crate::MindeState;
 use keyboard_focus::KeyboardFocusTarget;

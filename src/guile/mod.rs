@@ -1751,11 +1751,16 @@ unsafe extern "C" fn wm_runtime_info() -> Scm {
 /// Must be called from the thread that will make every later libguile
 /// call, and only once.
 pub fn boot() {
+    boot_with(&scheme_dir());
+}
+
+/// Boots Guile with an already resolved bundled Scheme directory, so
+/// startup resolves it once for both the load path and init selection.
+pub fn boot_with(module_dir: &std::path::Path) {
     let _ = GUILE_THREAD.set(std::thread::current().id());
     unsafe { ffi::scm_init_guile() };
     // Make the bundled modules ((minde frames) &c.) importable from any
     // init file location, e.g. a user config in ~/.config/minde/.
-    let module_dir = scheme_dir();
     eval_string(&format!(
         "(add-to-load-path {})",
         scheme_string(&module_dir.to_string_lossy())

@@ -131,6 +131,29 @@ pub(super) struct Scene {
     last_use: u64,
 }
 
+/// Submit one operation per region and wait once, on the last handle. If a
+/// submission fails, the last successful handle is still waited on so no
+/// earlier work is left in flight, and the submission error is returned.
+fn submit_then_wait_last<S>(
+    regions: &[Rect],
+    mut submit: impl FnMut(&Rect) -> Result<S, Error>,
+    mut wait: impl FnMut(S) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut last = None;
+    for region in regions {
+        match submit(region) {
+            Ok(sync) => last = Some(sync),
+            Err(err) => {
+                if let Some(sync) = last {
+                    let _ = wait(sync);
+                }
+                return Err(err);
+            }
+        }
+    }
+    last.map_or(Ok(()), wait)
+}
+
 fn full(size: Size<i32, Physical>) -> Rect {
     Rectangle::from_size((size.w, size.h).into())
 }
@@ -396,16 +419,20 @@ impl Scene {
         }
         let source = renderer.bind(self.buffer.as_mut().ok_or("capture not rendered")?)?;
         let mut target = renderer.bind(dma)?;
-        for region in regions {
-            let rect = Rectangle::new(
-                (region.loc.x, region.loc.y).into(),
-                (region.size.w, region.size.h).into(),
-            );
-            renderer
-                .blit(&source, &mut target, rect, rect, TextureFilter::Nearest)?
-                .wait()?;
-        }
-        Ok(())
+        // All blits run on the renderer's single ordered GL context and a
+        // fence created after the last command only signals once every
+        // earlier command finished, so only the final fence is waited on.
+        submit_then_wait_last(
+            regions,
+            |region| {
+                let rect = Rectangle::new(
+                    (region.loc.x, region.loc.y).into(),
+                    (region.size.w, region.size.h).into(),
+                );
+                Ok(renderer.blit(&source, &mut target, rect, rect, TextureFilter::Nearest)?)
+            },
+            |sync| Ok(sync.wait()?),
+        )
     }
 
     fn copy_shm<R>(
@@ -532,6 +559,45 @@ fn copy_shm_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dma_blits_wait_once_per_destination() {
+        let rects: Vec<Rect> = (0..4)
+            .map(|i| Rect::new((i * 8, 0).into(), (8, 8).into()))
+            .collect();
+        let (mut submitted, mut waits) = (0, 0);
+        submit_then_wait_last(
+            &rects,
+            |_| {
+                submitted += 1;
+                Ok(submitted)
+            },
+            |last| {
+                waits += 1;
+                assert_eq!(last, 4);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // Legacy: one wait per region (4); now one.
+        assert_eq!((submitted, waits), (4, 1));
+
+        let (mut n, mut waited) = (0, Vec::new());
+        let err = submit_then_wait_last(
+            &rects,
+            |_| {
+                n += 1;
+                if n == 3 { Err("blit".into()) } else { Ok(n) }
+            },
+            |s| {
+                waited.push(s);
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(waited, [2]);
+        assert!(submit_then_wait_last(&[], |_| Ok(0), |_| panic!()).is_ok());
+    }
+
     #[test]
     fn client_damage_extents_cannot_overflow_or_escape_the_buffer() {
         let size = (640, 480).into();

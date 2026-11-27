@@ -282,3 +282,94 @@ fn bench_commit_window_placement_snapshot() {
         );
     }
 }
+
+#[test]
+fn acquire_plan_skips_blocker_only_for_signaled_points() {
+    assert_eq!(acquire_plan(Some(true)), AcquirePlan::Ready);
+    assert_eq!(acquire_plan(Some(false)), AcquirePlan::Block);
+    assert_eq!(acquire_plan(None), AcquirePlan::Block);
+}
+
+/// Per commit whose explicit acquire point already signalled. Legacy: one
+/// eventfd, one syncobj-eventfd registration, one calloop source, one extra
+/// loop wakeup and the source removal. Now: one timeline query.
+#[test]
+#[ignore = "measurement only; needs a DRM render node with timeline syncobjs"]
+fn bench_signaled_acquire_point() {
+    use smithay::{
+        backend::drm::DrmDeviceFd,
+        reexports::{
+            calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
+            drm::control::Device as _,
+            rustix::event::{EventfdFlags, eventfd},
+        },
+        utils::DeviceFd,
+        wayland::drm_syncobj::DrmTimeline,
+    };
+    use std::os::fd::{AsFd, OwnedFd};
+
+    let setup = || -> std::io::Result<_> {
+        let node = std::fs::read_dir("/dev/dri")?
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(node.path())?;
+        let device = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+        let syncobj = device.create_syncobj(false)?;
+        let timeline = DrmTimeline::new(&device, device.syncobj_to_fd(syncobj, false)?)?;
+        device.syncobj_timeline_signal(&[syncobj], &[1])?;
+        Ok((device, syncobj, timeline))
+    };
+    let (device, syncobj, timeline) = match setup() {
+        Ok(setup) => setup,
+        Err(err) => {
+            println!("signalled acquire point: skipped ({err})");
+            return;
+        }
+    };
+    assert_eq!(timeline.query_signalled_point().unwrap(), 1);
+
+    let mut event_loop = EventLoop::<u64>::try_new().unwrap();
+    let handle = event_loop.handle();
+    let mut wakeups = 0_u64;
+    let mut blocked = 0_u64;
+    let [before, after] = crate::space_bench::paired_cpu_ns(
+        2_000,
+        || {
+            let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap();
+            device
+                .syncobj_eventfd(syncobj, 1, fd.as_fd(), false)
+                .unwrap();
+            handle
+                .insert_source(
+                    Generic::new(fd, Interest::READ, Mode::Level),
+                    |_, _, wakeups| {
+                        *wakeups += 1;
+                        Ok(PostAction::Remove)
+                    },
+                )
+                .unwrap();
+            blocked += 1;
+            event_loop
+                .dispatch(Some(Duration::from_secs(1)), &mut wakeups)
+                .unwrap();
+            AcquirePlan::Block
+        },
+        || {
+            acquire_plan(
+                timeline
+                    .query_signalled_point()
+                    .ok()
+                    .map(|point| point >= 1),
+            )
+        },
+    );
+    assert_eq!(wakeups, blocked, "every legacy blocker costs a loop wakeup");
+    println!(
+        "signalled acquire point: {before:.0} -> {after:.0} CPU ns/commit, \
+         1 -> 0 eventfds, 1 -> 0 calloop sources, 1 -> 0 loop wakeups"
+    );
+}

@@ -40,6 +40,23 @@ fn bundled_scheme_dir(executable: &Path, checkout: Option<&Path>) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Startup resolved the bundled directory twice (load path, then init
+    /// selection); it now resolves once and passes the result on.
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_scheme_dir_resolution() {
+        let started = std::time::Instant::now();
+        let rounds = 2_000_u32;
+        for _ in 0..rounds {
+            std::hint::black_box(scheme_dir());
+        }
+        let each = started.elapsed() / rounds;
+        println!(
+            "bundled Scheme directory: 2 -> 1 resolutions per startup, {:?} -> {each:?}",
+            each * 2
+        );
+    }
+
     #[test]
     fn installed_policy_takes_precedence_and_release_never_uses_checkout() {
         let root = std::env::temp_dir().join(format!("minde-policy-path-{}", std::process::id()));
