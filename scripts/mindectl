@@ -50,7 +50,14 @@ EOF
 }
 
 client_modules() {
-    script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd)
+    # An absolute directory without a subshell or dirname process, which
+    # every command would otherwise pay for.
+    case $0 in
+        /*) script_dir=${0%/*} ;;
+        */*) script_dir=$PWD/${0%/*} ;;
+        *) script_dir=$PWD ;;
+    esac
+    [ -n "$script_dir" ] || script_dir=/
     if [ -f "$script_dir/../scheme/minde/control-client.scm" ]; then
         modules=$script_dir/../scheme
     elif [ -f "$script_dir/../share/minde/scheme/minde/control-client.scm" ]; then

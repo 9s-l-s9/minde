@@ -163,6 +163,27 @@
                                "(let ((p (list 1))) (set-cdr! p p) (throw 'oops p))")))
               'error)))
 
+;; A budget failure is reclassified by a pass that tracks cycles. The first
+;; problem in traversal order still decides the result.
+(let ((inner (list 'a 'b 'c))
+      (opaque-first (list car 'x))
+      (cycle-first (list 'x)))
+  (set-car! (cddr inner) (cdr inner))
+  (set-cdr! (cdr opaque-first) opaque-first)
+  (set-car! cycle-first cycle-first)
+  (set-cdr! cycle-first (list car))
+  (check "sanitizing replaces exactly the cyclic reference"
+         (equal? (ipc-normalize-datum inner #t) '(a b "<cyclic-value>")))
+  (check "sanitizing keeps the data around a cycle"
+         (equal? (ipc-normalize-datum cycle-first #t)
+                 '("<cyclic-value>" "<unsupported-value>")))
+  (check "an opaque value before a cycle is reported first"
+         (eq? (cadr (round-trip (ipc-ok-reply-string opaque-first)))
+              'unreadable-result))
+  (check "a cycle before an opaque value is reported first"
+         (eq? (cadr (round-trip (ipc-ok-reply-string cycle-first)))
+              'cyclic-result)))
+
 (let* ((shared (list 'same 'subtree))
        (value (list shared shared)))
   (check "shared acyclic values are accepted" (equal? (ipc-ok-reply value) (list 'ok value))))

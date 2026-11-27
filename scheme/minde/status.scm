@@ -95,6 +95,11 @@
              (dynamic . ,dynamic?))))
         groups)))
 
+;; Loading (ice-9 format) anywhere rebinds the global `format' to its far
+;; slower implementation, so the layout strings avoid it.
+(define (displayed value)
+  (if (number? value) (number->string value) (object->string value display)))
+
 (define (layout-state layout)
   (match layout
     ((mode id ('dynamic position ratio))
@@ -102,12 +107,12 @@
        (head_mode . ,(symbol->string mode))
        (head_id . ,id)
        (master_position . ,(symbol->string position))
-       (master_ratio . ,(format #f "~a" ratio))))
+       (master_ratio . ,(displayed ratio))))
     ((mode id ('manual spec))
      `((kind . "manual")
        (head_mode . ,(symbol->string mode))
        (head_id . ,id)
-       (spec . ,(format #f "~s" spec))))))
+       (spec . ,(object->string spec))))))
 
 (define (capture-status-body redact? outputs)
   (let* ((focused (focused-window-id))
@@ -234,8 +239,10 @@ When REDACT? is true, window titles and application identifiers are omitted."
   (write-char #\" port))
 
 (define (json-string value)
-  (call-with-output-string
-   (lambda (port) (write-json-string value port))))
+  (if (string-index value %json-escape-characters)
+      (call-with-output-string
+       (lambda (port) (write-json-string value port)))
+      (string-append "\"" value "\"")))
 
 (define (write-json value port)
   ;; Compact JSON straight onto PORT: no intermediate strings per node.
@@ -275,91 +282,101 @@ When REDACT? is true, window titles and application identifiers are omitted."
 (define (json-value value)
   (call-with-output-string (lambda (port) (write-json value port))))
 
-(define-syntax write-status-fields
-  (syntax-rules ()
-    ((_ port (prefix value) ...)
-     (begin (begin (display prefix port) (write-json value port)) ...))))
+;; The schema writer below knows every field, so it concatenates fragments
+;; instead of dispatching each value through a port. tests/status-test.scm
+;; holds it to the generic encoder's output.
+(define (json-atom value)
+  (cond ((string? value) (json-string value))
+        ((number? value) (number->string value))
+        ((boolean? value) (if value "true" "false"))
+        ((eq? value 'null) "null")
+        ((symbol? value) (json-string (symbol->string value)))
+        (else (json-value value))))
 
-(define (write-status-array values encode port)
-  (write-char #\[ port)
-  (unless (null? values)
-    (encode (car values) port)
-    (let loop ((tail (cdr values)))
-      (unless (null? tail)
-        (write-char #\, port)
-        (encode (car tail) port)
-        (loop (cdr tail)))))
-  (write-char #\] port))
+(define (json-array values encode)
+  (string-append "[" (string-join (map encode values) ",") "]"))
 
-(define (write-group-json group port)
+(define (remembering-last encode)
+  ;; Most publications change the focused window only. Reuse the fragment of
+  ;; a value `equal?' to the previous one; one pair keeps input and fragment
+  ;; consistent when the REPL thread encodes concurrently.
+  (let ((last #f))
+    (lambda (value)
+      (let ((entry last))
+        (if (and entry (equal? (car entry) value))
+            (cdr entry)
+            (let ((fragment (encode value)))
+              (set! last (cons value fragment))
+              fragment))))))
+
+(define (group-json group)
   (match group
     ((name focused? count floating? dynamic?)
-     (write-status-fields port
-       ("{\"name\":" name)
-       (",\"focused\":" focused?)
-       (",\"window_count\":" count)
-       (",\"floating\":" floating?)
-       (",\"dynamic\":" dynamic?))))
-  (write-char #\} port))
+     (string-append "{\"name\":" (json-atom name)
+                    ",\"focused\":" (json-atom focused?)
+                    ",\"window_count\":" (json-atom count)
+                    ",\"floating\":" (json-atom floating?)
+                    ",\"dynamic\":" (json-atom dynamic?)
+                    "}"))))
 
-(define (write-output-json output port)
-  (write-status-fields port
-    ("{\"id\":" (list-ref output 0))
-    (",\"x\":" (list-ref output 1))
-    (",\"y\":" (list-ref output 2))
-    (",\"width\":" (list-ref output 3))
-    (",\"height\":" (list-ref output 4))
-    (",\"name\":" (output-name output)))
-  (write-char #\} port))
+(define (output-json output)
+  (string-append "{\"id\":" (json-atom (list-ref output 0))
+                 ",\"x\":" (json-atom (list-ref output 1))
+                 ",\"y\":" (json-atom (list-ref output 2))
+                 ",\"width\":" (json-atom (list-ref output 3))
+                 ",\"height\":" (json-atom (list-ref output 4))
+                 ",\"name\":" (json-atom (output-name output))
+                 "}"))
 
-(define (write-focused-window-json focused redact? port)
+(define (focused-window-json focused redact?)
   (match focused
-    (#f (display "null" port))
+    (#f "null")
     ((id title app-id urgent?)
-     (write-status-fields port ("{\"id\":" id))
-     (unless redact?
-       (write-status-fields port (",\"title\":" title) (",\"app_id\":" app-id)))
-     (write-status-fields port (",\"urgent\":" urgent?))
-     (write-char #\} port))))
+     (string-append "{\"id\":" (json-atom id)
+                    (if redact?
+                        ""
+                        (string-append ",\"title\":" (json-atom title)
+                                       ",\"app_id\":" (json-atom app-id)))
+                    ",\"urgent\":" (json-atom urgent?)
+                    "}"))))
 
-(define (write-layout-json layout port)
+(define (encode-layout layout)
   (match layout
     ((mode id ('dynamic position ratio))
-     (display "{\"kind\":\"dynamic\"" port)
-     (write-status-fields port
-       (",\"head_mode\":" mode)
-       (",\"head_id\":" id)
-       (",\"master_position\":" position)
-       (",\"master_ratio\":" (format #f "~a" ratio))))
+     (string-append "{\"kind\":\"dynamic\",\"head_mode\":" (json-atom mode)
+                    ",\"head_id\":" (json-atom id)
+                    ",\"master_position\":" (json-atom position)
+                    ",\"master_ratio\":" (json-string (displayed ratio))
+                    "}"))
     ((mode id ('manual spec))
-     (display "{\"kind\":\"manual\"" port)
-     (write-status-fields port
-       (",\"head_mode\":" mode)
-       (",\"head_id\":" id)
-       (",\"spec\":" (format #f "~s" spec)))))
-  (write-char #\} port))
+     (string-append "{\"kind\":\"manual\",\"head_mode\":" (json-atom mode)
+                    ",\"head_id\":" (json-atom id)
+                    ",\"spec\":" (json-string (object->string spec))
+                    "}"))))
 
-(define (write-status-json body redact? sequence generated-at-ms runtime port)
-  (write-status-fields port
-    ("{\"schema_version\":" status-schema-version)
-    (",\"sequence\":" sequence)
-    (",\"generated_at_ms\":" generated-at-ms)
-    (",\"runtime\":{\"backend\":" (list-ref runtime 0))
-    (",\"xwayland\":" (list-ref runtime 1))
-    (",\"xdisplay\":" (runtime-display runtime))
-    (",\"uptime_ms\":" (list-ref runtime 3)))
-  (display "},\"groups\":" port)
-  (write-status-array (status-body-groups body) write-group-json port)
-  (write-status-fields port (",\"focused_group\":" (status-body-focused-group body)))
-  (display ",\"focused_window\":" port)
-  (write-focused-window-json (status-body-focused-window body) redact? port)
-  (display ",\"urgent_windows\":" port)
-  (write-status-array (status-body-urgent body) write-json port)
-  (display ",\"outputs\":" port)
-  (write-status-array (status-body-outputs body) write-output-json port)
-  (display ",\"layout\":" port)
-  (write-layout-json (status-body-layout body) port)
-  (write-char #\} port))
+;; Like own-status-body, these rely on group summaries and layouts being
+;; fresh, unshared data.
+(define groups-json
+  (remembering-last (lambda (groups) (json-array groups group-json))))
+(define layout-json (remembering-last encode-layout))
+
+(define (status-json body redact? sequence generated-at-ms runtime)
+  (string-append
+   "{\"schema_version\":" (json-atom status-schema-version)
+   ",\"sequence\":" (json-atom sequence)
+   ",\"generated_at_ms\":" (json-atom generated-at-ms)
+   ",\"runtime\":{\"backend\":" (json-atom (list-ref runtime 0))
+   ",\"xwayland\":" (json-atom (list-ref runtime 1))
+   ",\"xdisplay\":" (json-atom (runtime-display runtime))
+   ",\"uptime_ms\":" (json-atom (list-ref runtime 3))
+   "},\"groups\":" (groups-json (status-body-groups body))
+   ",\"focused_group\":" (json-atom (status-body-focused-group body))
+   ",\"focused_window\":"
+   (focused-window-json (status-body-focused-window body) redact?)
+   ",\"urgent_windows\":" (json-array (status-body-urgent body) json-atom)
+   ",\"outputs\":" (json-array (status-body-outputs body) output-json)
+   ",\"layout\":" (layout-json (status-body-layout body))
+   "}"))
 
 (define* (current-state-json #:key (redact? #f))
   "Returns the current compositor state as one compact schema-v1 JSON object."
@@ -367,9 +384,7 @@ When REDACT? is true, window titles and application identifiers are omitted."
          (generated-at-ms (current-time-milliseconds))
          (runtime (call-runtime-info))
          (body (capture-status-body redact? (or (rust-call-if-bound 'wm-outputs) '()))))
-    (call-with-output-string
-     (lambda (port)
-       (write-status-json body redact? sequence generated-at-ms runtime port)))))
+    (status-json body redact? sequence generated-at-ms runtime)))
 
 (define (catch-file-error errno operation recover)
   (catch 'system-error operation
@@ -394,12 +409,19 @@ When REDACT? is true, window titles and application identifiers are omitted."
       (error "status directory must be private and owned by the session user"
              directory))))
 
-(define (atomic-write-file path fallback write-contents)
+(define (atomic-write-file path fallback text)
   (let ((temporary #f)
         (directory (dirname path)))
     (define (open-temporary)
       (set! temporary (string-append path ".tmp.XXXXXX"))
-      (mkstemp! temporary "w"))
+      ;; TEXT is written in one piece: an unbuffered port spares the block
+      ;; buffer a buffered one would allocate for every publication.
+      (let ((port (mkstemp! temporary "w0")))
+        ;; The compositor installs no locale for Guile. Its default port
+        ;; encoding is then ASCII, which would turn every other character
+        ;; into "?", and do so through iconv.
+        (set-port-encoding! port "UTF-8")
+        port))
     (let ((port (if (and fallback (string=? directory fallback))
                     (begin (check-private-directory directory) (open-temporary))
                     (catch-file-error ENOENT open-temporary
@@ -412,8 +434,7 @@ When REDACT? is true, window titles and application identifiers are omitted."
           ;; mkstemp! opens exclusively with at most 0600. Set the exact
           ;; mode through the descriptor even under a restrictive umask.
           (chmod port #o600)
-          (write-contents port)
-          (newline port)
+          (put-string port (string-append text "\n"))
           (close-port port)
           (rename-file temporary path)
           (set! temporary #f))
@@ -441,11 +462,9 @@ When REDACT? is true, window titles and application identifiers are omitted."
                (legacy (string-append (or runtime fallback) "/minde-status"))
                (generated-at-ms (current-time-milliseconds)))
           (atomic-write-file path fallback
-                             (lambda (port)
-                               (write-status-json %last-body #f %sequence
-                                                  generated-at-ms %last-runtime port)))
-          (atomic-write-file legacy fallback
-                             (lambda (port) (display (current-status-text) port)))
+                             (status-json %last-body #f %sequence
+                                          generated-at-ms %last-runtime))
+          (atomic-write-file legacy fallback (current-status-text))
           ;; Failure in either file leaves the sequence pending without
           ;; arming a retry loop.
           (set! %write-pending? #f)))

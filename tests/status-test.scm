@@ -1,7 +1,8 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Structured status schema and atomic publication tests.
 
-(use-modules (ice-9 ftw) (ice-9 rdelim) (srfi srfi-1))
+(use-modules (ice-9 binary-ports) (ice-9 ftw) (ice-9 rdelim)
+             (rnrs bytevectors) (srfi srfi-1))
 
 (define %focused #f)
 (define (wm-place-window . arguments) #t)
@@ -194,6 +195,21 @@
                          (= (stat:perms (stat path)) #o600)))
                 (list test-path (string-append test-directory "/minde-status"))))
     (lambda () (umask previous))))
+
+;; The compositor never installs a locale for Guile, so its ports default to
+;; ASCII. The published files are UTF-8 regardless.
+(let ((title "Grüße 世界 🪟"))
+  (with-fluids ((%default-port-encoding "ANSI_X3.4-1968"))
+    (update-window-title! 42 title "secret.app")
+    (publish-status!)
+    (run-deferred!))
+  (for-each (lambda (path)
+              (check "status files keep non-ASCII text under an ASCII default"
+                     (string-contains
+                      (utf8->string
+                       (call-with-input-file path get-bytevector-all #:binary #t))
+                      title)))
+            (list test-path (string-append test-directory "/minde-status"))))
 
 ;; An existing directory at a file destination makes rename fail even when
 ;; the test runs with elevated permissions. Repair that same destination and

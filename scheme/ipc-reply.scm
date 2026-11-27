@@ -63,11 +63,8 @@ wire datums fail in full rather than becoming malformed Scheme."
             (throw 'ipc-data-error 'result-too-large))
         (get-output-string output))))
 
-(define* (ipc-normalize-datum value #:optional (sanitize? #f))
-  "Copies supported VALUE into bounded wire data. SANITIZE? substitutes short
-strings for opaque/cyclic values, for error irritants and legacy event payloads.
-Node, depth, and aggregate content budgets bound traversal before printing."
-  (let ((active #f) (nodes 0) (content 0))
+(define (ipc-normalize value sanitize? track-cycles?)
+  (let ((active (and track-cycles? (make-hash-table))) (nodes 0) (content 0))
     (define (charge! amount)
       (set! content (+ content amount))
       (when (> content %ipc-reply-max-chars)
@@ -107,28 +104,42 @@ Node, depth, and aggregate content budgets bound traversal before printing."
        ((bytevector? value)
         (charge! (* 4 (bytevector-length value))) value)
        ((or (pair? value) (vector? value))
-        (unless active (set! active (make-hash-table)))
-        (if (hashq-ref active value)
-            (unsupported 'cyclic-result)
-            (begin
-              (hashq-set! active value #t)
-              (let ((copy
-                     (if (pair? value)
-                         ;; Flat lists consume the node budget, not nesting depth.
-                         (cons (walk (car value) (+ depth 1))
-                               (walk (cdr value) depth))
-                         (let ((length (vector-length value)))
-                           (when (> length (- %ipc-data-max-nodes nodes))
-                             (throw 'ipc-data-error 'result-too-large))
-                           (let ((copy (make-vector length)))
-                             (do ((i 0 (+ i 1))) ((= i length) copy)
-                               (vector-set! copy i
-                                            (walk (vector-ref value i)
-                                                  (+ depth 1)))))))))
-                (hashq-remove! active value)
-                copy))))
+        (cond
+         ((not active) (copy-compound value depth))
+         ((hashq-ref active value) (unsupported 'cyclic-result))
+         (else
+          (hashq-set! active value #t)
+          (let ((copy (copy-compound value depth)))
+            (hashq-remove! active value)
+            copy))))
        (else (unsupported 'unreadable-result))))
+    (define (copy-compound value depth)
+      (if (pair? value)
+          ;; Flat lists consume the node budget, not nesting depth.
+          (cons (walk (car value) (+ depth 1))
+                (walk (cdr value) depth))
+          (let ((length (vector-length value)))
+            (when (> length (- %ipc-data-max-nodes nodes))
+              (throw 'ipc-data-error 'result-too-large))
+            (let ((copy (make-vector length)))
+              (do ((i 0 (+ i 1))) ((= i length) copy)
+                (vector-set! copy i
+                             (walk (vector-ref value i) (+ depth 1))))))))
     (walk value 0)))
+
+(define* (ipc-normalize-datum value #:optional (sanitize? #f))
+  "Copies supported VALUE into bounded wire data. SANITIZE? substitutes short
+strings for opaque/cyclic values, for error irritants and legacy event payloads.
+Node, depth, and aggregate content budgets bound traversal before printing."
+  ;; A walk into a cycle can only end by exhausting a budget, so acyclic data
+  ;; needs no visited set. Repeat a budget failure with one to tell a cycle
+  ;; from data that is merely too large or too deep.
+  (catch 'ipc-data-error
+    (lambda () (ipc-normalize value sanitize? #f))
+    (lambda (key code)
+      (if (memq code '(result-too-large result-too-deep))
+          (ipc-normalize value sanitize? #t)
+          (throw key code)))))
 
 (define (ipc-writable-leaf? value)
   ;; A quick budget check for the common leaves. Other values use the full
@@ -149,9 +160,13 @@ Node, depth, and aggregate content budgets bound traversal before printing."
         (lambda (_ code) (string-append "<" (symbol->string code) ">")))))
 
 (define (ipc-print-datum value)
-  "Writes normalized VALUE to a bounded port; throws on limit overflow."
-  (ipc-capture-output (lambda (port) (write value port))
-                      %ipc-reply-max-chars #f))
+  "Writes normalized VALUE; throws when the text exceeds the reply budget."
+  ;; Normalization bounded VALUE, hence also what the printer can emit for
+  ;; it: measure the finished text rather than metering every write.
+  (let ((text (call-with-output-string (lambda (port) (write value port)))))
+    (when (> (string-length text) %ipc-reply-max-chars)
+      (throw 'ipc-data-error 'result-too-large))
+    text))
 
 (define (ipc-format-message key arguments)
   "Formats already sanitized exception data with bounded diagnostic output."
