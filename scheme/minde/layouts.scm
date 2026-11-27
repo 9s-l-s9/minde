@@ -104,8 +104,30 @@ block saves until a successful reload or removal. Returns #t on success."
   (load-persistent-state!
    (layouts-file) 'minde-layouts valid-layouts?
    (lambda (saved)
-     (for-each
-      (lambda (entry)
-        (unless (member (car entry) %defined-layout-names)
-          (register-layout! (car entry) (cdr entry))))
-      saved))))
+     ;; The result of registering each saved entry in turn, merged in
+     ;; bulk: untouched entries keep their order, then every loaded name
+     ;; follows in order of its last occurrence, with that occurrence's
+     ;; spec. The revision advances once per registration, as before.
+     (let ((defined (make-hash-table)) (last (make-hash-table)))
+       (for-each (lambda (name) (hash-set! defined name #t)) %defined-layout-names)
+       (let ((count (let loop ((rest saved) (position 0) (count 0))
+                      (cond
+                       ((null? rest) count)
+                       ((hash-ref defined (caar rest))
+                        (loop (cdr rest) (+ position 1) count))
+                       (else
+                        (hash-set! last (caar rest) position)
+                        (loop (cdr rest) (+ position 1) (+ count 1)))))))
+         (unless (zero? count)
+           (set! %layouts
+                 (append
+                  (remove (lambda (entry) (hash-ref last (car entry))) %layouts)
+                  (let loop ((rest saved) (position 0) (loaded '()))
+                    (if (null? rest)
+                        (reverse! loaded)
+                        (loop (cdr rest) (+ position 1)
+                              (if (eqv? (hash-ref last (caar rest)) position)
+                                  (cons (cons (caar rest) (cdar rest)) loaded)
+                                  loaded))))))
+           (do ((i 0 (+ i 1))) ((= i count))
+             (note-policy-change!))))))))

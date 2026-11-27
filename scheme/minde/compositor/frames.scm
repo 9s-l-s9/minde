@@ -217,12 +217,30 @@
 ;; Weak keys let deleted groups release their disconnected-head layouts.
 (define %parked-heads (make-weak-key-hash-table))
 
+;; An ID set for bulk passes. Window IDs compare with equal? throughout
+;; the frame layer (member/delete), so the table hashes with equal?.
+(define (id-set ids)
+  (let ((set (make-hash-table)))
+    (for-each (lambda (id) (hash-set! set id #t)) ids)
+    set))
+
 (define (forget-head-return! id)
   ;; An explicit placement (or close) overrides an old head assignment.
   (hash-for-each
    (lambda (g table)
      (hash-for-each
       (lambda (hid saved) (set-cdr! saved (delete id (cdr saved))))
+      table))
+   %parked-heads))
+
+(define (forget-head-returns! ids)
+  ;; forget-head-return! for every member of the ID set IDS, in one pass.
+  (hash-for-each
+   (lambda (g table)
+     (hash-for-each
+      (lambda (hid saved)
+        (when (any (lambda (id) (hash-ref ids id)) (cdr saved))
+          (set-cdr! saved (remove (lambda (id) (hash-ref ids id)) (cdr saved)))))
       table))
    %parked-heads))
 
@@ -233,19 +251,55 @@
                       new)))
          ;; A window borrowed from another absent head must retain its
          ;; original destination when this temporary host disappears too.
-         (borrowed (append-map cdr (hash-map->list (lambda (id saved) saved) table)))
-         (owned (filter (lambda (id) (not (member id borrowed)))
-                        (tree-window-ids (car pair)))))
-    (hash-set! table hid (cons pair owned))))
+         (borrowed (make-hash-table)))
+    (hash-for-each
+     (lambda (other saved)
+       (for-each (lambda (id) (hash-set! borrowed id #t)) (cdr saved)))
+     table)
+    (hash-set! table hid
+               (cons pair (remove (lambda (id) (hash-ref borrowed id))
+                                  (tree-window-ids (car pair)))))))
 
 (define (adopt-head-windows! target ids)
-  (for-each
-   (lambda (id)
-     (unless (member id (frame-window-ids target))
-       (set-frame-window-ids! target (append (frame-window-ids target) (list id)))))
-   ids)
-  (when (and (pair? ids) (not (frame-current-window target)))
-    (set-frame-current-window! target (car ids))))
+  ;; Appends each of IDS not already in TARGET, in order, with one update.
+  (unless (null? ids)
+    (let ((present (id-set (frame-window-ids target))))
+      (let loop ((rest ids) (added '()))
+        (cond
+         ((pair? rest)
+          (let ((id (car rest)))
+            (if (hash-ref present id)
+                (loop (cdr rest) added)
+                (begin
+                  (hash-set! present id #t)
+                  (loop (cdr rest) (cons id added))))))
+         ((pair? added)
+          (set-frame-window-ids! target
+                                 (append (frame-window-ids target) (reverse! added)))))))
+    (unless (frame-current-window target)
+      (set-frame-current-window! target (car ids)))))
+
+(define (take-windows-out-of-tree! tree ids)
+  ;; remove-window-from-tree-in! for every member of the ID set IDS: each
+  ;; frame drops them at once and, if its selection left, selects the
+  ;; first survivor as the sequential removals would. Returns the ID set
+  ;; of windows that were found.
+  (let ((found (make-hash-table)))
+    (for-each
+     (lambda (frame)
+       (let ((stack (frame-window-ids frame)))
+         (when (any (lambda (id) (hash-ref ids id)) stack)
+           (let ((keep (remove (lambda (id)
+                                 (and (hash-ref ids id)
+                                      (begin (hash-set! found id #t) #t)))
+                               stack))
+                 (current (frame-current-window frame)))
+             (set-frame-window-ids! frame keep)
+             (when (and current (hash-ref ids current) (member current stack))
+               (set-frame-current-window! frame (and (pair? keep) (car keep))))))))
+     (frame-leaves tree))
+    (hash-for-each (lambda (id _) (forget-placement! id)) found)
+    found))
 
 (define (restore-head-tree! g hid)
   (let* ((table (hashq-ref %parked-heads g))
@@ -256,23 +310,28 @@
       ;; previous loaded tree. Use the already-updated group records here.
       (let* ((trees (cons (group-tree g)
                          (hash-map->list (lambda (id pair) (car pair)) (group-heads g))))
-             (live (tree-window-ids trees))
-             (returning (filter (lambda (id) (member id live)) (cdr saved)))
+             (live (id-set (tree-window-ids trees)))
+             (returning (id-set (filter (lambda (id) (hash-ref live id)) (cdr saved))))
              (pair (car saved)))
         (for-each
          (lambda (frame)
            (let* ((current (frame-current-window frame))
-                  (keep (filter (lambda (id) (member id returning)) (frame-window-ids frame))))
+                  (keep (filter (lambda (id) (hash-ref returning id))
+                                (frame-window-ids frame))))
              (set-frame-window-ids! frame keep)
              ;; Preserve an explicitly cleared frame; only replace a
              ;; selected window that closed or was deliberately rehomed.
              (when (and current (not (member current keep)))
                (set-frame-current-window! frame (and (pair? keep) (car keep))))))
          (frame-leaves (car pair)))
-        (for-each
-         (lambda (id)
-           (for-each (lambda (tree) (remove-window-from-tree-in! tree id)) trees))
-         returning)
+        (let ((moved (make-hash-table)))
+          (for-each
+           (lambda (tree)
+             (hash-for-each (lambda (id _) (hash-set! moved id #t))
+                            (take-windows-out-of-tree! tree returning)))
+           trees)
+          ;; Each removal cancels any other pending return of that window.
+          (forget-head-returns! moved))
         (let* ((loaded? (eqv? hid (group-loaded-head g)))
                (temporary (if loaded? (group-tree g)
                               (let ((old (hash-ref (group-heads g) hid)))
@@ -514,11 +573,8 @@ becomes the live tree (StumpWM screen focus)."
 (define (ungapped-effective-heads raw)
   (if (or (eq? %head-mode 'per-head) (null? raw) (null? (cdr raw)))
       raw
-      (let ((x1 (apply min (map cadr raw)))
-            (y1 (apply min (map caddr raw)))
-            (x2 (apply max (map (lambda (r) (+ (cadr r) (cadddr r))) raw)))
-            (y2 (apply max (map (lambda (r) (+ (caddr r) (car (cddddr r)))) raw))))
-        (list (list (caar raw) x1 y1 (- x2 x1) (- y2 y1))))))
+      (let ((union (rect-union (map cdr raw))))
+        (list (cons (caar raw) union)))))
 
 (define (effective-heads raw)
   (map (lambda (head)
@@ -698,10 +754,11 @@ and 'span (one tree over the union of all monitors)."
   (hash-clear! %placed-rects))
 
 (define (wm-place-window id x y w h)
-  (let ((rect (list x y w h)))
-    (unless (equal? (hash-ref %placed-rects id) rect)
-      (hash-set! %placed-rects id rect)
-      (native-place-window id x y w h))))
+  ;; Compare against the cache before allocating a replacement rectangle:
+  ;; parking an already parked window is the common case.
+  (unless (placed-at? id x y w h)
+    (hash-set! %placed-rects id (list x y w h))
+    (native-place-window id x y w h)))
 
 (define (rust-place-float! id x y w h)
   "Places window ID without the tiled states (CSD corners return); the
@@ -948,6 +1005,70 @@ fresh one -- for windows moved between groups."
       (unless (eqv? n chosen)
         (hash-set! %window-numbers id chosen)))))
 
+;; ensure-unique-window-number! for a sequence of windows entering TREE
+;; during one uninterrupted pass. (ENSURE! ID) numbers ID against TREE's
+;; windows plus every ID previously ensured with ADDING? true (the
+;; default), which the caller adds to TREE; nothing else may change
+;; TREE's membership or numbers until the pass ends. Multiplicities are
+;; kept per number and per window, so IDs already in TREE (or repeated)
+;; exclude only themselves.
+(define (window-number-ensurer tree)
+  (let ((numbers (make-hash-table)) (occurrences (make-hash-table)))
+    (define (count! id delta)
+      (hash-set! occurrences id (+ delta (hash-ref occurrences id 0)))
+      (let ((n (hash-ref %window-numbers id)))
+        (when n (hashv-set! numbers n (+ delta (hashv-ref numbers n 0))))))
+    (for-each (lambda (id) (count! id 1)) (tree-window-ids tree))
+    (lambda* (id #:optional (adding? #t))
+      (let* ((current (hash-ref %window-numbers id))
+             (own (hash-ref occurrences id 0))
+             (used? (lambda (n)
+                      (> (- (hashv-ref numbers n 0) (if (eqv? n current) own 0))
+                         0)))
+             (chosen (if (and current (not (used? current)))
+                         current
+                         (let scan ((n 0)) (if (used? n) (scan (+ n 1)) n)))))
+        ;; Move this window's occurrences to the chosen number, then
+        ;; count the occurrence the caller is about to add.
+        (count! id (- own))
+        (unless (eqv? current chosen)
+          (hash-set! %window-numbers id chosen))
+        (count! id (+ own (if (and adding? (zero? own)) 1 0)))))))
+
+;; (find (lambda (t) (remove-window-from-tree-in! t id)) TREES) for a
+;; sequence of IDs during one uninterrupted pass, locating every window
+;; once. Only the returned procedure may move windows out of TREES.
+(define (window-remover trees)
+  (let ((table (make-hash-table)))
+    (for-each
+     (lambda (tree)
+       ;; id -> this tree's frames holding it, in reverse leaf order.
+       (let ((frames (make-hash-table)))
+         (for-each
+          (lambda (frame)
+            (for-each
+             (lambda (id)
+               (let ((seen (hash-ref frames id '())))
+                 (unless (and (pair? seen) (eq? (car seen) frame))
+                   (hash-set! frames id (cons frame seen)))))
+             (frame-window-ids frame)))
+          (frame-leaves tree))
+         (hash-for-each
+          (lambda (id seen)
+            (hash-set! table id (cons (reverse seen) (hash-ref table id '()))))
+          frames)))
+     (reverse trees))
+    (lambda (id)
+      (let ((entries (hash-ref table id '())))
+        (and (pair? entries)
+             (begin
+               (hash-set! table id (cdr entries))
+               (for-each (lambda (frame)
+                           (take-window-out! frame id)
+                           (forget-placement! id))
+                         (car entries))
+               #t))))))
+
 (define (window-id-by-number n)
   (find (lambda (id) (eqv? n (hash-ref %window-numbers id)))
         (all-window-ids)))
@@ -1072,6 +1193,33 @@ ID must be an exact nonnegative integer."
     (forget-head-return! id)
     (set-frame-window-ids! frame (append (frame-window-ids frame) (list id))))
   (set-frame-current-window! frame id))
+
+;; A bulk frame-add-window! for one uninterrupted pass: (ADD! ID) records
+;; an addition, (ADD!) installs the accumulated stack once. Nothing may
+;; read FRAME's stack between the two. An invalid ID installs the
+;; preceding additions before raising, as the sequential calls would.
+(define (frame-window-adder frame)
+  (let ((present #f) (added '()) (last #f))
+    (define (install!)
+      (when last
+        (unless (null? added)
+          (forget-head-returns! (id-set added))
+          (set-frame-window-ids! frame (append (frame-window-ids frame)
+                                               (reverse added))))
+        (set-frame-current-window! frame last)
+        (set! added '())
+        (set! last #f)))
+    (case-lambda
+      (() (install!))
+      ((id)
+       (unless (and (exact-integer? id) (>= id 0))
+         (install!)
+         (error "window id must be an exact nonnegative integer" id))
+       (unless present (set! present (id-set (frame-window-ids frame))))
+       (unless (hash-ref present id)
+         (hash-set! present id #t)
+         (set! added (cons id added)))
+       (set! last id)))))
 
 ;; Removes ID from every frame of TREE it appears in (there should be at
 ;; most one). Returns #t if it was found and removed. Generic over any
@@ -1260,11 +1408,13 @@ authoritative and treat the dragged float as focused/topmost."
     (if (null? ids)
         (echo "no floats")
         (begin
-          (for-each
-           (lambda (id)
-             (when (remove-float! %active-group id)
-               (frame-add-window! %current-frame id)))
-           ids)
+          (let ((add! (frame-window-adder %current-frame)))
+            (for-each
+             (lambda (id)
+               (when (remove-float! %active-group id)
+                 (add! id)))
+             ids)
+            (add!))
           (sync-frames!)
           (echo (format #f "flattened ~a float(s)" (length ids)))))))
 
@@ -1437,9 +1587,11 @@ new state."
          (and id
               (let ((app (window-app-id id)))
                 (and app
+                     ;; Most keys have no translation: test the binding
+                     ;; before running the app-id regexp.
                      (any (lambda (entry)
-                            (and (regexp-exec (car entry) app)
-                                 (assoc-ref (cdr entry) spec)))
+                            (let ((target (assoc-ref (cdr entry) spec)))
+                              (and target (regexp-exec (car entry) app) target)))
                           %remapped-keys)))))))
 
 (define (ratrelwarp dx dy)
@@ -1477,12 +1629,15 @@ source, and flags."
 ;; requiring the smallest movement; output ID breaks equal-distance ties.
 (define (clamp-floats-to-heads! heads)
   (unless (null? heads)
-    (let* ((bounds (map cdr (sort heads (lambda (a b) (< (car a) (car b))))))
-           (union (rect-union bounds)))
+    ;; Head bounds are built on the first float; most layouts have none.
+    (let ((bounds #f) (union #f))
       (hash-for-each
        (lambda (id r)
          (define (distance rect)
            (+ (expt (- (car rect) (car r)) 2) (expt (- (cadr rect) (cadr r)) 2)))
+         (unless bounds
+           (set! bounds (map cdr (sort heads (lambda (a b) (< (car a) (car b))))))
+           (set! union (rect-union bounds)))
          (let ((candidate (clamp-float-rect r union)))
            (hash-set!
             %floating id
@@ -2318,24 +2473,36 @@ last hidden window instead of the first."
 (define (pull-marked!)
   "Pulls every marked window of the active group into the current frame
 and clears the marks."
-  (let ((here (filter (lambda (id) (member id (all-window-ids)))
-                      %marked-windows)))
+  (let* ((resident (id-set (all-window-ids)))
+         (here (filter (lambda (id) (hash-ref resident id)) %marked-windows)))
     (if (null? here)
         (echo "no marked windows")
-        (begin
+        ;; One uninterrupted pass: locate every window once and append to
+        ;; the current frame in one update.
+        (let ((locations (make-hash-table))
+              (add! (frame-window-adder %current-frame)))
+          (for-each
+           (lambda (frame)
+             (for-each (lambda (id)
+                         (unless (hash-ref locations id)
+                           (hash-set! locations id frame)))
+                       (frame-window-ids frame)))
+           (active-leaves))
           (for-each
            (lambda (id)
              (if (window-floating? id)
                  ;; Pulling a marked float = unfloat into the frame.
                  (when (remove-float! %active-group id)
-                   (frame-add-window! %current-frame id))
-                 (let ((f (frame-of-window id)))
+                   (add! id))
+                 (let ((f (hash-ref locations id)))
                    (unless (eq? f %current-frame)
                      (take-window-out! f id)
-                     (frame-add-window! %current-frame id)))))
+                     (hash-set! locations id %current-frame)
+                     (add! id)))))
            (reverse here))
+          (add!)
           (set! %marked-windows
-                (lset-difference equal? %marked-windows here))
+                (remove (lambda (id) (hash-ref resident id)) %marked-windows))
           (sync-frames!)))))
 
 ;; ---------------------------------------------------------------------
