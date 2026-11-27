@@ -137,6 +137,29 @@
 (check "user snapshots can be updated by reloading"
        (layout-spec "old-user") '(vsplit 1/2 leaf leaf))
 
+;; Loading merges like registering each entry in turn: untouched names keep
+;; their place, reloaded names move to the end in order of their last
+;; occurrence with its spec, configuration names are skipped, and the
+;; revision advances once per registered entry.
+(let ((before (layout-names))
+      (revision (@@ (minde compositor revision) %revision)))
+  (write-versioned-datum-file %layouts-file 'minde-layouts 1
+                             '(("dup" . leaf) ("full" . leaf) ("old-user" . leaf)
+                               ("dup" vsplit 1/2 leaf leaf) ("new" . leaf)))
+  (load-layouts!)
+  (check "bulk load keeps untouched names first, then last occurrences"
+         (layout-names)
+         (append (remove (lambda (name) (member name '("dup" "old-user" "new"))) before)
+                 '("old-user" "dup" "new")))
+  (check "bulk load keeps the last occurrence's spec"
+         (layout-spec "dup") '(vsplit 1/2 leaf leaf))
+  (check "bulk load leaves configuration presets alone"
+         (layout-spec "full") '(hsplit 1/2 leaf leaf))
+  (check "bulk load advances the revision once per registration"
+         (- (@@ (minde compositor revision) %revision) revision) 4))
+(write-versioned-datum-file %layouts-file 'minde-layouts 1
+                           '(("old-user" vsplit 1/2 leaf leaf)))
+
 ;; A configuration preset replaces a saved layout of its name on every
 ;; load, so saving under that name must not report success.
 (check "saving under a configuration preset is refused" (save-layout! "full") #f)

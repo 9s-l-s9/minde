@@ -475,6 +475,29 @@
 (check "all rule misses share one metadata read per tiled window"
        %metadata-reads (length (all-window-ids)))
 
+;; The map-time rule index merges exact app-id rules with title-only and
+;; legacy rules by original position, and follows every rule-list change.
+(clear-placement-rules!)
+(add-placement-rule! #:title "ordered" #:group "III")
+(add-placement-rule! #:app-id "ordered-app" #:group "II")
+(handle-window-map! 140 "ordered title" "ordered-app")
+(check-true "an earlier title-only rule beats a later app-id rule"
+            (group-has-window? " III " 140))
+(clear-placement-rules!)
+(add-placement-rule! #:app-id "ordered-app" #:group "II")
+(add-placement-rule! #:title "ordered" #:group "III")
+(handle-window-map! 141 "ordered title" "ordered-app")
+(check-true "an earlier app-id rule beats a later title-only rule"
+            (group-has-window? " II " 141))
+(add-placement-rule! "legacy-ordered" #:group "III")
+(handle-window-map! 142 "legacy-ordered window" "")
+(check-true "a legacy rule matches the title without an app-id"
+            (group-has-window? " III " 142))
+(clear-placement-rules!)
+(handle-window-map! 144 "ordered title" "ordered-app")
+(check "clearing the rules also clears the index"
+       (or (group-has-window? " II " 144) (group-has-window? " III " 144)) #f)
+
 (if (zero? %failures)
     (begin
       (format #t "all tests passed~%")

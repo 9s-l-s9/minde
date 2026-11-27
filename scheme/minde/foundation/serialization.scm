@@ -46,8 +46,10 @@ PATH's directory so rename is atomic on the target filesystem."
 
 (define (read-versioned-datum-file path kind version)
   (let ((datum (read-datum-file path)))
-    (unless (and (list? datum)
-                 (= (length datum) 3)
+    ;; A bounded shape check: an oversized wrapper is rejected without
+    ;; walking it.
+    (unless (and (pair? datum) (pair? (cdr datum)) (pair? (cddr datum))
+                 (null? (cdddr datum))
                  (eq? (car datum) kind)
                  (integer? (cadr datum))
                  (= (cadr datum) version))

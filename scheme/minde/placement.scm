@@ -133,3 +133,58 @@ Unlocked earlier rules do not shadow locked rules at map time."
           (loop (cdr rest) (+ index 1)
                 (if prior (cons (shadow-warning index prior) warnings)
                     warnings))))))
+
+;; ---------------------------------------------------------------------
+;; Private ordered rule index for map-time matching. Each entry carries
+;; its original position and pre-extracted matcher fields. Rules with an
+;; exact app-id are indexed by it; title-only and legacy rules are always
+;; candidates. Merging both candidate lists by position preserves
+;; first-match order: an indexed rule for another app-id cannot match.
+;; ---------------------------------------------------------------------
+
+(define (compile-placement-rules rules)
+  (let ((by-app (make-hash-table)))
+    (let loop ((rest rules) (position 0) (others '()))
+      (if (null? rest)
+          (begin
+            (hash-for-each (lambda (app entries) (hash-set! by-app app (reverse! entries)))
+                           by-app)
+            (cons by-app (reverse! others)))
+          (let* ((rule (car rest)) (matcher (car rule))
+                 (legacy (assq-ref matcher 'legacy))
+                 (app (assq-ref matcher 'app-id))
+                 (entry (vector position rule legacy app (assq-ref matcher 'title))))
+            (if (and app (not legacy))
+                (begin
+                  (hash-set! by-app app (cons entry (hash-ref by-app app '())))
+                  (loop (cdr rest) (+ position 1) others))
+                (loop (cdr rest) (+ position 1) (cons entry others))))))))
+
+(define (compiled-rule-matches? entry title app-id)
+  ;; placement-rule-matches? on pre-extracted fields.
+  (let ((legacy (vector-ref entry 2))
+        (app (vector-ref entry 3))
+        (text (vector-ref entry 4)))
+    (if legacy
+        (if (nonempty-text? app-id) (string=? app-id legacy)
+            (and (string? title) (string-contains title legacy) #t))
+        (and (or (not app) (and (string? app-id) (string=? app-id app)))
+             (or (not text) (and (string? title) (string-contains title text) #t))))))
+
+(define (find-compiled-placement-rule index accept? title app-id)
+  "Returns the first rule, in original order, that matches TITLE and
+APP-ID and satisfies ACCEPT?, or #f."
+  (define (try entry)
+    (and (compiled-rule-matches? entry title app-id)
+         (accept? (vector-ref entry 1))
+         (vector-ref entry 1)))
+  (let loop ((indexed (if (string? app-id) (hash-ref (car index) app-id '()) '()))
+             (others (cdr index)))
+    (cond
+     ((null? indexed)
+      (any try others))
+     ((or (null? others)
+          (< (vector-ref (car indexed) 0) (vector-ref (car others) 0)))
+      (or (try (car indexed)) (loop (cdr indexed) others)))
+     (else
+      (or (try (car others)) (loop indexed (cdr others)))))))
