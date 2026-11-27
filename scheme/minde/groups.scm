@@ -178,7 +178,7 @@
   "Returns stable status tuples for every group.
 Each tuple is (NAME FOCUSED? WINDOW-COUNT FLOATING? DYNAMIC?)."
   (map (lambda (group)
-         (list (group-name group)
+         (list (string-copy (group-name group))
                (eq? group (current-group))
                (distinct-window-count group)
                (group-float? group)
@@ -348,17 +348,20 @@ A no-op with one group."
         (let ((take-out! (window-remover (group-all-trees g)))
               (ensure! (window-number-ensurer (group-all-trees fallback)))
               (add! (frame-window-adder (group-current-frame fallback))))
-          (for-each
-           (lambda (id)
-             ;; Floats of the doomed group are unfloated into the fallback
-             ;; group's frame like everything else.
-             (unless (remove-float! g id)
-               (take-out! id))
-             (hide-window! id)
-             (ensure! id)
-             (add! id))
-           ids)
-          (add!))
+          (dynamic-wind
+            (lambda () #t)
+            (lambda ()
+              (for-each
+               (lambda (id)
+                 ;; Queue the destination before unfloating or hiding, which
+                 ;; can call native code after unlinking ID from the source.
+                 (add! id)
+                 (ensure! id)
+                 (unless (remove-float! g id)
+                   (take-out! id))
+                 (hide-window! id))
+               ids))
+            add!))
         (switch-to-group! fallback)
         (set! %groups (delq g %groups))
         (unmark-dynamic! g)
@@ -503,25 +506,30 @@ marked * (StumpWM groups/vgroups)."
         (ensure! (window-number-ensurer (group-all-trees to)))
         (add! (frame-window-adder (current-frame)))
         (moved-floats '()))
-    (for-each
-     (lambda (id)
-       (if (window-floating? id)
-           (begin
-             (when (hash-ref floats id)
-               (hash-remove! floats id)
-               (set! moved-floats (cons id moved-floats))
-               (rust-call-place-float-offscreen id (float-geometry id)))
-             (ensure! id #f))
-           (if (take-out! id)
-               (begin (add! id) (ensure! id))
-               (ensure! id #f))))
-     ids)
-    (add!)
-    (unless (null? moved-floats)
-      (let ((moved (id-set moved-floats)))
-        (set-group-floats! from (remove (lambda (id) (hash-ref moved id))
-                                        (group-floats from)))
-        (set-group-floats! to (append moved-floats (group-floats to)))))))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (for-each
+         (lambda (id)
+           (if (window-floating? id)
+               (begin
+                 (when (hash-ref floats id)
+                   (rust-call-place-float-offscreen id (float-geometry id))
+                   (hash-remove! floats id)
+                   (set! moved-floats (cons id moved-floats)))
+                 (ensure! id #f))
+               (if (take-out! id)
+                   (begin (add! id) (ensure! id))
+                   (ensure! id #f))))
+         ids))
+      (lambda ()
+        (add!)
+        (unless (null? moved-floats)
+          (let ((moved (id-set moved-floats)))
+            (set-group-floats! from (remove (lambda (id) (hash-ref moved id))
+                                            (group-floats from)))
+            (set-group-floats! to (append moved-floats (group-floats to)))
+            (set! moved-floats '())))))))
 
 ;; Parks a float off-screen without disturbing its remembered geometry
 ;; (hide-window! would place it with tiled states).
@@ -785,6 +793,11 @@ retile)."
 ;; LOCK? #t (the default, StumpWM's :lock) applies the rule when the
 ;; window maps; #f rules only fire through place-existing-windows!.
 (define %placement-rules '())
+(define %placement-rule-index '(#f . #f))
+
+(define (replace-placement-rules! rules)
+  (set! %placement-rules rules)
+  (set! %placement-rule-index '(#f . #f)))
 
 (define* (add-placement-rule! #:optional (matcher #f)
                               #:key (app-id #f) (title #f) (group #f) (frame 0)
@@ -804,24 +817,21 @@ the current frame and push the browser window offscreen."
     (unless (member rule %placement-rules)
       (let ((warning ((@@ (minde placement) appended-rule-warning)
                       %placement-rules rule)))
-        (set! %placement-rules (append %placement-rules (list rule)))
+        (replace-placement-rules! (append %placement-rules (list rule)))
         (when warning (rust-call-if-bound 'wm-log warning))))))
-
-;; The compiled index for the current rule list, rebuilt whenever
-;; %placement-rules is replaced (add, load, save, clear, remember, forget).
-(define %placement-rule-index (cons #f #f))
 
 (define (find-placement-rule accept? title app-id)
   ;; (find (lambda (r) (and (accept? r) (rule-matches? r title app-id)))
   ;;       %placement-rules)
   (let ((rules %placement-rules))
     (and (pair? rules)
-         (begin
-           (unless (eq? (car %placement-rule-index) rules)
-             (set! %placement-rule-index
-                   (cons rules ((@@ (minde placement) compile-placement-rules) rules))))
+         (let ((index %placement-rule-index))
+           (unless (eq? (car index) rules)
+             (set! index (cons rules ((@@ (minde placement) compile-placement-rules) rules)))
+             (when (eq? rules %placement-rules)
+               (set! %placement-rule-index index)))
            ((@@ (minde placement) find-compiled-placement-rule)
-            (cdr %placement-rule-index) accept? title app-id)))))
+            (cdr index) accept? title app-id)))))
 
 (define (rule-lock? rule)
   (list-ref rule 4))
@@ -831,7 +841,7 @@ the current frame and push the browser window offscreen."
 
 (define (clear-placement-rules!)
   "Removes every in-memory placement rule without writing the rules file."
-  (set! %placement-rules '()))
+  (replace-placement-rules! '()))
 
 ;; ---------------------------------------------------------------------
 ;; Rule persistence + remember/forget (StumpWM remember / forget /
@@ -851,7 +861,7 @@ the current frame and push the browser window offscreen."
                     (error "invalid placement rules" candidate))
                   (normalize-placement-rules candidate))
                 #:version placement-rules-version #:migrate migrate-placement-rules)))
-    (and saved (begin (set! %placement-rules saved) #t))))
+    (and saved (begin (replace-placement-rules! saved) #t))))
 
 (define (save-placement-rules!)
   "Writes deduplicated placement rules atomically. Returns #f on failure,
@@ -867,7 +877,7 @@ until a successful reload or removal. Returns #t on success."
   (load-persistent-state!
    (rules-file) 'minde-placement-rules valid-placement-rules?
    (lambda (saved)
-     (set! %placement-rules (normalize-placement-rules saved))
+     (replace-placement-rules! (normalize-placement-rules saved))
      (for-each (lambda (warning) (rust-call-if-bound 'wm-log warning))
                (placement-rule-warnings %placement-rules)))
    #:version placement-rules-version #:migrate migrate-placement-rules))
@@ -886,7 +896,8 @@ Refuses windows without an app-id instead of remembering a transient title."
               (begin (echo "cannot remember: window has no app-id") #f)
               (and (persist-placement-rules!
                 (append %placement-rules
-                        (list (list `((app-id . ,app-id)) (string-trim-both (current-group-name))
+                        (list (list (make-placement-matcher #f app-id #f)
+                                    (string-trim-both (current-group-name))
                                     frame-idx #f #t #f))))
                (begin
                  (echo (format #f "remembered: ~a ->~a frame ~a"
