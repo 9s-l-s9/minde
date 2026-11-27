@@ -284,40 +284,78 @@ fn bench_commit_window_placement_snapshot() {
 }
 
 #[test]
-fn acquire_plan_skips_blocker_only_for_signaled_points() {
-    assert_eq!(acquire_plan(Some(true)), AcquirePlan::Ready);
-    assert_eq!(acquire_plan(Some(false)), AcquirePlan::Block);
-    assert_eq!(acquire_plan(None), AcquirePlan::Block);
+fn pending_acquire_at_zero_keeps_the_blocker() {
+    use std::io::ErrorKind;
+
+    // Both a pending fence and an ioctl failure must take the blocker path.
+    for error in [ErrorKind::TimedOut, ErrorKind::InvalidInput] {
+        assert!(!acquire_ready(|timeout| {
+            assert_eq!(timeout, 0);
+            Err(error.into())
+        }));
+    }
+    assert!(acquire_ready(|timeout| {
+        assert_eq!(timeout, 0);
+        Ok(())
+    }));
+}
+
+fn open_render_node() -> std::io::Result<smithay::backend::drm::DrmDeviceFd> {
+    let node = std::fs::read_dir("/dev/dri")?
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node.path())?;
+    Ok(smithay::backend::drm::DrmDeviceFd::new(
+        smithay::utils::DeviceFd::from(std::os::fd::OwnedFd::from(file)),
+    ))
+}
+
+#[test]
+#[ignore = "requires a DRM render node with timeline syncobjs"]
+fn point_zero_wait_checks_the_current_fence() {
+    use smithay::reexports::drm::control::Device;
+
+    let device = open_render_node().unwrap();
+    let obj = device.create_syncobj(false).unwrap();
+    let ready = || {
+        acquire_ready(|timeout| {
+            device
+                .syncobj_timeline_wait(&[obj], &[0], timeout, false, false, false)
+                .map(|_| ())
+        })
+    };
+    let mut last = [u64::MAX];
+    device
+        .syncobj_timeline_query(&[obj], &mut last, false)
+        .unwrap();
+    assert_eq!(last, [0]);
+    assert!(!ready());
+    device.syncobj_signal(&[obj]).unwrap();
+    assert!(ready());
 }
 
 /// Per commit whose explicit acquire point already signalled. Legacy: one
 /// eventfd, one syncobj-eventfd registration, one calloop source, one extra
-/// loop wakeup and the source removal. Now: one timeline query.
+/// loop wakeup and the source removal. Now: one non-blocking wait.
 #[test]
 #[ignore = "measurement only; needs a DRM render node with timeline syncobjs"]
 fn bench_signaled_acquire_point() {
     use smithay::{
-        backend::drm::DrmDeviceFd,
         reexports::{
             calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
             drm::control::Device as _,
             rustix::event::{EventfdFlags, eventfd},
         },
-        utils::DeviceFd,
         wayland::drm_syncobj::DrmTimeline,
     };
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::AsFd;
 
     let setup = || -> std::io::Result<_> {
-        let node = std::fs::read_dir("/dev/dri")?
-            .flatten()
-            .find(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
-            .ok_or(std::io::ErrorKind::NotFound)?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(node.path())?;
-        let device = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+        let device = open_render_node()?;
         let syncobj = device.create_syncobj(false)?;
         let timeline = DrmTimeline::new(&device, device.syncobj_to_fd(syncobj, false)?)?;
         device.syncobj_timeline_signal(&[syncobj], &[1])?;
@@ -356,15 +394,14 @@ fn bench_signaled_acquire_point() {
             event_loop
                 .dispatch(Some(Duration::from_secs(1)), &mut wakeups)
                 .unwrap();
-            AcquirePlan::Block
+            true
         },
         || {
-            acquire_plan(
-                timeline
-                    .query_signalled_point()
-                    .ok()
-                    .map(|point| point >= 1),
-            )
+            acquire_ready(|timeout| {
+                device
+                    .syncobj_timeline_wait(&[syncobj], &[1], timeout, false, false, false)
+                    .map(|_| ())
+            })
         },
     );
     assert_eq!(wakeups, blocked, "every legacy blocker costs a loop wakeup");

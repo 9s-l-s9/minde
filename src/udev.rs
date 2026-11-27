@@ -765,14 +765,18 @@ pub fn init_udev(
                     warn!(?err, ?node, "failed to add hotplugged drm device");
                 }
             }
-            UdevEvent::Changed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
-                    device_changed(state, node);
-                }
-            }
-            UdevEvent::Removed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+            UdevEvent::Changed { device_id } | UdevEvent::Removed { device_id } => {
+                let Some(node) = state
+                    .udev_data
+                    .as_ref()
+                    .and_then(|udev| registered_node(&udev.devices, device_id))
+                else {
+                    return;
+                };
+                if matches!(event, UdevEvent::Removed { .. }) {
                     device_removed(state, node);
+                } else {
+                    request_forced_scan(state, node);
                 }
             }
         })?;
@@ -921,7 +925,7 @@ fn device_added(state: &mut MindeState, node: DrmNode, path: &Path) -> Result<()
             _registration: registration,
             drm_output_manager,
             connectors: ConnectorScan::default(),
-            probe: ProbeScheduler::new(node.dev_id()),
+            probe: ProbeScheduler::new(node),
             waiting_connectors: Default::default(),
             heads: HashMap::new(),
             render_node,
@@ -987,7 +991,7 @@ fn request_forced_scan(state: &mut MindeState, node: DrmNode) {
         return;
     };
     match probe::ProbeFd::dup(drm.device_fd().as_fd()) {
-        Ok(fd) => probe::spawn(tx, ticket, move || probe::forced_snapshot(&fd)),
+        Ok(fd) => probe::spawn(tx, ticket, move || ConnectorProbe::Forced.snapshot(&fd)),
         Err(err) => probe::spawn(tx, ticket, move || Err(err)),
     }
 }
@@ -995,9 +999,7 @@ fn request_forced_scan(state: &mut MindeState, node: DrmNode) {
 /// A worker delivered a forced snapshot: apply it only for the same device
 /// instance and activation generation.
 fn probe_finished(state: &mut MindeState, done: ProbeDone<Vec<connector::Info>>) {
-    let Ok(node) = DrmNode::from_dev_id(done.ticket.key) else {
-        return;
-    };
+    let node = done.ticket.node;
     let Some(udev) = state.udev_data.as_mut() else {
         return;
     };
@@ -1006,41 +1008,35 @@ fn probe_finished(state: &mut MindeState, done: ProbeDone<Vec<connector::Info>>)
         return;
     };
     let completion = device.probe.complete(done.ticket);
+    if !live || !device.drm_output_manager.device().is_active() {
+        return;
+    }
+    if completion.apply {
+        match done.result {
+            Ok(snapshot) => {
+                let count = snapshot.len();
+                let started = std::time::Instant::now() - done.elapsed;
+                info!(
+                    ?node,
+                    probe = ?ConnectorProbe::Forced,
+                    connectors = count,
+                    elapsed_ms = done.elapsed.as_millis() as u64,
+                    "connector scan"
+                );
+                crate::timing::record_with(crate::timing::Probe::ConnectorScan, started, || {
+                    format!("{node} Forced connectors={count} (worker)")
+                });
+                device
+                    .connectors
+                    .apply(device.drm_output_manager.device(), snapshot);
+                reconcile_connectors(state, node);
+            }
+            Err(err) => warn!(?node, ?err, "failed to scan connectors"),
+        }
+    }
     if completion.rescan {
         request_forced_scan(state, node);
-        return;
     }
-    if !completion.apply || !live {
-        return;
-    }
-    let udev = state.udev_data.as_mut().unwrap();
-    let device = udev.devices.get_mut(&node).unwrap();
-    if !device.drm_output_manager.device().is_active() {
-        return;
-    }
-    let snapshot = match done.result {
-        Ok(snapshot) => snapshot,
-        Err(err) => {
-            warn!(?err, "failed to scan connectors");
-            return;
-        }
-    };
-    let count = snapshot.len();
-    let started = std::time::Instant::now() - done.elapsed;
-    info!(
-        ?node,
-        probe = ?ConnectorProbe::Forced,
-        connectors = count,
-        elapsed_ms = done.elapsed.as_millis() as u64,
-        "connector scan"
-    );
-    crate::timing::record_with(crate::timing::Probe::ConnectorScan, started, || {
-        format!("{node} Forced connectors={count} (worker)")
-    });
-    device
-        .connectors
-        .apply(device.drm_output_manager.device(), snapshot);
-    reconcile_connectors(state, node);
 }
 
 /// Reconcile heads against the full current mapping. A waiting connector
@@ -1710,18 +1706,12 @@ fn remove_head(state: &mut MindeState, node: DrmNode, crtc: crtc::Handle) {
     state.output_management_remove_output(&entry.output);
 }
 
-fn device_changed(state: &mut MindeState, node: DrmNode) {
-    let has_device = state
-        .udev_data
-        .as_ref()
-        .map(|u| u.devices.contains_key(&node))
-        .unwrap_or(false);
-    if !has_device {
-        return;
-    }
-    // The kernel reported a change: detect displays and modes again, off
-    // the loop thread.
-    request_forced_scan(state, node);
+/// The udev event still carries the device number after its sysfs entry is gone.
+fn registered_node<T>(devices: &HashMap<DrmNode, T>, device_id: libc::dev_t) -> Option<DrmNode> {
+    devices
+        .keys()
+        .find(|node| node.dev_id() == device_id)
+        .copied()
 }
 
 fn device_removed(state: &mut MindeState, node: DrmNode) {
@@ -3137,6 +3127,23 @@ mod tests {
         let mut replacement = physical.clone();
         replacement.subpixel = Subpixel::HorizontalRgb;
         assert!(!same_monitor(&output, &replacement, Some(&edid)));
+    }
+
+    #[test]
+    #[ignore = "requires a DRM node to seed the registry"]
+    fn removal_uses_only_the_registered_device_number() {
+        let node = std::fs::read_dir("/dev/dri")
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("card"))
+            .find_map(|entry| DrmNode::from_path(entry.path()).ok())
+            .unwrap();
+        let mut devices = HashMap::from([(node, ())]);
+        let saved = registered_node(&devices, node.dev_id()).unwrap();
+        assert_eq!(saved, node);
+        assert!(registered_node(&devices, node.dev_id() + 1).is_none());
+        devices.remove(&saved);
+        assert!(registered_node(&devices, node.dev_id()).is_none());
     }
 
     #[test]

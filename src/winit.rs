@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
@@ -22,7 +23,7 @@ use smithay::{
         ping::make_ping,
         timer::{TimeoutAction, Timer},
     },
-    utils::{Clock, Monotonic, Transform},
+    utils::{Clock, Monotonic, Physical, Rectangle, Transform},
 };
 
 use crate::MindeState;
@@ -281,6 +282,30 @@ impl WindowDamage {
     }
 }
 
+/// Winit takes top-left native window rectangles and performs the EGL Y
+/// flip itself. Match the GLES output projection, including the window's
+/// vertical flip (the default Flipped180 output therefore maps identically).
+fn window_damage<'a>(
+    output: &Output,
+    same_scene: bool,
+    damage: &'a [Rectangle<i32, Physical>],
+) -> Option<Cow<'a, [Rectangle<i32, Physical>]>> {
+    if !same_scene {
+        return None;
+    }
+    let transform = output.current_transform() + Transform::Flipped180;
+    if transform == Transform::Normal {
+        return Some(Cow::Borrowed(damage));
+    }
+    let scene_size = transform.transform_size(output.current_mode()?.size);
+    Some(Cow::Owned(
+        damage
+            .iter()
+            .map(|&r| transform.transform_rect_in(r, &scene_size))
+            .collect(),
+    ))
+}
+
 /// Smithay resizes the native window in bind(), but its GLES target only
 /// wraps the EGL surface. Query the current window *after* that resize:
 /// querying before it can latch a stale buffer, e.g. on Mesa Wayland.
@@ -378,7 +403,7 @@ fn render_frame(
         );
         if let Some(damage) = damage {
             backend
-                .submit(Some(damage))
+                .submit(window_damage(output, same, damage).as_deref())
                 .map_err(|error| ("submit", error))?;
             if state.locked {
                 state.lock_frame_presented(output, state.lock_generation());
@@ -456,7 +481,7 @@ fn render_frame(
     // age); an unchanged scene skips the swap entirely.
     if let Some(damage) = damage {
         backend
-            .submit(Some(damage))
+            .submit(window_damage(output, same, damage).as_deref())
             .map_err(|error| ("submit", error))?;
     }
 
@@ -558,6 +583,52 @@ mod tests {
             None,
         );
         output
+    }
+
+    #[test]
+    fn swap_damage_covers_native_window_on_lock_entry_and_rotation() {
+        let native = (1920, 1080).into();
+        let output = monitor(native);
+        let mut history = WindowDamage::new(&output);
+        let patch = Rectangle::new((10, 20).into(), (30, 40).into());
+        for (transform, location) in [
+            (Transform::Normal, (10, 1020)),
+            (Transform::_90, (20, 10)),
+            (Transform::_180, (1880, 20)),
+            (Transform::_270, (1860, 1040)),
+            (Transform::Flipped, (1880, 1020)),
+            (Transform::Flipped90, (20, 1040)),
+            (Transform::Flipped180, (10, 20)),
+            (Transform::Flipped270, (1860, 10)),
+        ] {
+            output.change_current_state(None, Some(transform), None, None);
+            for scene in [
+                WindowScene::Desktop,
+                WindowScene::Locked(1),
+                WindowScene::Black,
+            ] {
+                let same = history.prepare(&output, scene);
+                let full = Rectangle::from_size(transform.transform_size(native));
+                assert!(window_damage(&output, same, &[full]).is_none());
+                let same = history.prepare(&output, scene);
+                assert_eq!(
+                    window_damage(&output, same, &[full]).unwrap().as_ref(),
+                    &[Rectangle::from_size(native)]
+                );
+                assert_eq!(
+                    window_damage(&output, same, &[patch]).unwrap().as_ref(),
+                    &[Rectangle::new(
+                        location.into(),
+                        transform.transform_size(patch.size)
+                    )]
+                );
+            }
+        }
+        output.change_current_state(None, Some(Transform::Flipped180), None, None);
+        assert!(matches!(
+            window_damage(&output, true, &[patch]),
+            Some(Cow::Borrowed(_))
+        ));
     }
 
     fn blank_area(

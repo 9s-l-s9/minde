@@ -32,7 +32,7 @@ fn burst_collapses_into_one_fresh_probe() {
     assert_eq!(
         done,
         Completion {
-            apply: false,
+            apply: true,
             rescan: true
         }
     );
@@ -41,7 +41,7 @@ fn burst_collapses_into_one_fresh_probe() {
     assert_eq!(
         s.complete(second),
         Completion {
-            apply: false,
+            apply: true,
             rescan: true
         }
     );
@@ -105,9 +105,37 @@ fn dirty_flag_does_not_survive_invalidation() {
     assert!(s.complete(t2).apply);
 }
 
+#[test]
+fn vt_switches_wait_for_the_executing_worker_before_one_followup() {
+    let mut s = ProbeScheduler::new("card0");
+    let running = s.request().unwrap();
+    assert_eq!(running.node, "card0");
+    for _ in 0..8 {
+        s.invalidate(); // pause
+        s.invalidate(); // resume
+        assert!(s.request().is_none());
+        assert!(s.request().is_none());
+    }
+    assert_eq!(
+        s.complete(running),
+        Completion {
+            apply: false,
+            rescan: true
+        }
+    );
+    let fresh = s.request().unwrap();
+    assert_eq!(
+        s.complete(fresh),
+        Completion {
+            apply: true,
+            rescan: false
+        }
+    );
+}
+
 struct Harness {
-    sched: ProbeScheduler,
-    tx: channel::Sender<ProbeDone<Vec<u32>>>,
+    sched: ProbeScheduler<u64>,
+    tx: channel::Sender<ProbeDone<Vec<u32>, u64>>,
     started: usize,
     applied: usize,
     last_beat: Instant,
@@ -125,7 +153,7 @@ impl Harness {
 }
 
 fn new_harness(event_loop: &EventLoop<'static, Harness>) -> Harness {
-    let (tx, rx) = channel::channel::<ProbeDone<Vec<u32>>>();
+    let (tx, rx) = channel::channel::<ProbeDone<Vec<u32>, u64>>();
     event_loop
         .handle()
         .insert_source(rx, |event, _, h: &mut Harness| {
@@ -201,20 +229,48 @@ fn run(offloaded: bool) -> (Duration, usize, usize) {
 }
 
 #[test]
-fn worker_probe_keeps_the_loop_responsive_and_coalesces() {
+fn loop_dispatches_a_sentinel_during_a_blocked_probe() {
+    use std::sync::{Arc, Barrier};
+
+    let mut event_loop = EventLoop::<bool>::try_new().unwrap();
+    let (sentinel, source) = channel::channel();
+    event_loop
+        .handle()
+        .insert_source(source, |event, _, dispatched| {
+            if let Event::Msg(()) = event {
+                *dispatched = true;
+            }
+        })
+        .unwrap();
+    let (tx, rx) = channel::channel();
+    let ticket = ProbeScheduler::new(1).request().unwrap();
+    let release = Arc::new(Barrier::new(2));
+    let worker = release.clone();
+    spawn(tx, ticket, move || {
+        sentinel.send(()).unwrap();
+        worker.wait();
+        Ok(())
+    });
+
+    let mut dispatched = false;
+    event_loop.dispatch(None, &mut dispatched).unwrap();
+    assert!(dispatched);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    release.wait();
+    rx.recv().unwrap().result.unwrap();
+}
+
+#[test]
+#[ignore = "wall-clock connector probe benchmark"]
+fn measure_probe_latency() {
     let mut legacy = Vec::new();
     let mut new = Vec::new();
     for _ in 0..2 {
         legacy.push(run(false));
         new.push(run(true));
-    }
-    for (gap, started, applied) in &new {
-        assert_eq!(*started, 2, "burst must collapse into exactly two probes");
-        assert_eq!(*applied, 1, "only the fresh probe is applied");
-        assert!(*gap < Duration::from_millis(50), "loop stalled for {gap:?}");
-    }
-    for (gap, _, _) in &legacy {
-        assert!(*gap >= Duration::from_millis(150), "legacy gap {gap:?}");
     }
     eprintln!(
         "probe bench: legacy max gaps {:?} probes {:?}; offloaded max gaps {:?} probes {:?}",

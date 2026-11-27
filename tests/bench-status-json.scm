@@ -1,6 +1,6 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Isolate JSON generation from status file I/O; run after compiling each candidate with make compile-scheme.
-(use-modules (minde compositor frames) (minde groups) (minde status))
+(use-modules (ice-9 format) (minde compositor frames) (minde groups) (minde status))
 (define (wm-place-window . args) #t)
 (define (wm-focus-window . args) #t)
 (define (wm-clear-focus) #t)
