@@ -80,6 +80,17 @@
   (check "discarded frame-leaves singletons can be collected"
          (hash-fold (lambda (key value n) (+ n 1)) 0 observed) 0))
 
+(let ((a (make-frame 0 0 10 10 '(1) 1))
+      (b (make-frame 0 0 10 10 '(1) 1))
+      (table (make-hash-table)))
+  (hash-set! table a 'found)
+  (frame-leaves a)
+  (check-true "inspecting one frame preserves structural equality" (equal? a b))
+  (frame-leaves b)
+  (check-true "two inspected frames compare structurally equal"
+              (catch 'stack-overflow (lambda () (equal? a b)) (lambda _ #f)))
+  (check "inspected frames remain equal? hash keys" (hash-ref table b) 'found))
+
 (let ((geometry (@ (minde windows) window-geometry))
       (focus-rect (@@ (minde compositor frames) wm-focus-rect))
       (user (resolve-module '(guile-user))))

@@ -211,6 +211,19 @@
                       title)))
             (list test-path (string-append test-directory "/minde-status"))))
 
+(rename-current-group! "status-before")
+(let ((before (current-state))
+      (name (current-group-name))
+      (sequence (publish-status!)))
+  (run-deferred!)
+  (string-set! name 1 #\S)
+  (check "captured group names survive live mutation"
+         (equal? (assq-ref before 'focused_group) " status-before "))
+  (check-json-projection "cached group names agree with focused_group after mutation" #f)
+  (check "mutating a live group name advances the publication sequence"
+         (= (publish-status!) (+ sequence 1)))
+  (run-deferred!))
+
 ;; An existing directory at a file destination makes rename fail even when
 ;; the test runs with elevated permissions. Repair that same destination and
 ;; retry without a desktop change, in both immediate and deferred modes.
