@@ -1,5 +1,79 @@
 # Performance measurements
 
+## End-to-end Rust and Scheme performance pass — 2026-11-27
+
+A multi-wave optimization pass on `perf/hillclimb` (from base `8de4887`)
+reduced allocation, redundant traversal, timer churn, and event-loop stalls
+across both the Rust/Smithay compositor and the Guile 3.0 policy/CLI stack,
+with no public API changes (`doc/generated/api-catalog.scm` and
+`doc/generated/keybindings.md` unchanged).
+
+### Canonical Scheme & nested benchmarks (interleaved 5-pair medians, `8de4887` → final)
+
+Compiled separately under Guix Guile 3.0.11 with `GUILE_AUTO_COMPILE=0` and
+alternating A/B run order under concurrent host load:
+
+| Workload | Baseline (`8de4887`) | Final (`perf/hillclimb`) | Speedup |
+| --- | ---: | ---: | ---: |
+| `tests/bench-sync-frames.scm` 12w (2,000 focus changes) | 26.60 µs | 12.30 µs | 2.16× |
+| `tests/bench-sync-frames.scm` 100w (2,000 focus changes) | 104.00 µs | 18.70 µs | 5.56× |
+| `tests/bench-sync-frames.scm` 12w `MINDE_BENCH_GAPS=1` | 30.50 µs | 13.30 µs | 2.29× |
+| `tests/bench-sync-frames.scm` 12w `MINDE_BENCH_STATUS=1` (tmpfs) | 834.70 µs | 359.90 µs | 2.32× |
+| `tests/bench-sync-frames.scm` 100w `MINDE_BENCH_STATUS=1` (tmpfs) | 1,016.10 µs | 387.60 µs | 2.62× |
+| `current-state-json` end-to-end (5,000 iterations) | 94.61 µs | 18.09 µs | 5.23× |
+| `tests/bench-status-json.scm` generic `json-value` (20,000 iterations) | 62.75 µs | 52.36 µs | 1.20× |
+| `tests/bench-key-dispatch.sh` (live nested, compiled) | 1.43–1.64 µs | 0.42–0.89 µs | ~2–3× |
+| `tests/bench-nested.sh` idle / powered-off CPU | <0.2% / <0.2% | 0.00% / 0.00% | 0 extra renders |
+
+Additional wave measurements (interleaved 5-pair medians against `8de4887` or
+immediately preceding commit, stubbed primitives or GPU-free Rust replays):
+
+- **Scheme policy, IPC, control & CLI**: suffixless `load-from-path` now loads
+  compiled `.go` bytecode for `ipc-reply`, `event-stream`, `api-introspect`,
+  and `keymaps/stumpwm`; `wm-handle-key` avoids rest-list consing and skips
+  remap formatting when no remaps apply (400k forwarded keys: 935 → 130 ms CPU);
+  zero-allocation placement planning (1,000w unchanged sync: 64.4 MB → 151.7 KB
+  heap, 8.8× CPU); weak-key `%frame-leaves-cache` GC leak eliminated (10,300 →
+  0 retained dead leaves after GC); O(N) bytevector window numbering (11.0×),
+  bottom-up `tree-spec` (91.6× on 128-leaf chain), set-based dynamic retiling
+  (9.3×), bulk head/group/restore/layout passes (3.4–15.4×), exact app-id rule
+  index (3.7× at 1,000 rules); single-port `control-json` (3.5× CPU, 17.7× less
+  heap at 1,000w); early-exit `window-group` (61×), sealed receipt reuse
+  (128×), indexed menu navigation (47×), `stat`-hinted `mindectl subscribe
+  --json` (49 → 2 file opens), fork-free `mindectl` wrapper (`eval` ~30.4 →
+  25.9 ms), string-fragment UTF-8 status writes (also fixing ASCII `?`
+  transliteration in the compositor), and fast IPC reply encoding (live nested
+  `(desktop-snapshot)` reply: 1,651 → 389.5 µs).
+- **CLI startup breakdown (`TODO.md`)**: `mindectl eval '(+ 1 2)'` spends ~19 ms
+  in Guile exec/boot-9, ~5 ms loading `control-client.go`, ~1 ms socket/exit,
+  and 0.24 ms inside the compositor (1–4% of total).
+- **Rust core, commits, input & FFI**: role-gated popup lookups on surface
+  commits (100 unrelated popups: 53,130 → 23.0 ns, 2 → 0 global searches);
+  shared commit placement/geometry snapshot (3 → 1 Space lookups);
+  constraint-first pointer-constraint checks (32 rects absent: 665 → 1.26 ns);
+  Overlay-before-fullscreen pointer hits (100w: 1,533 → 388 ns); per-output
+  layer arrangement (4 heads: 4 → 1 arrangements); cached keyboard-layout
+  snapshots (180 → 1.10 ns/press, 4,096 → 16 locks); static `WmCommand::name()`
+  (108.8 → 2.51 ns); keyed X11 lookup (100w: 631 → 30.4 ns) and cached X11 PIDs
+  (100 → 1 XRes queries); cached absolute-device output routing (1,000 → 1
+  scans, up to 9.5×); idle child reaper blocks when empty (4 → 0 wakeups/1.1s).
+- **Rust rendering, capture & stalls**: output-targeted capture wakes (3 heads,
+  1,000 requests: 1,000/1,000/1,000 → 1,000/1/0 renders); frame-callback output
+  snapshotting & short-circuiting (12w: 2.96 → 1.11 µs); fused DRM scanout and
+  presentation walks (6 → 3 surface visits); streaming PNG (4K: 484.5 → 286.2 ms)
+  with shared BGRA snapshot; tight SHM single-copy (1.6×); message rasterizer
+  (5.9–64×); zero-churn idle notifier (1,000 events, 8 listeners: 16,000 → 8
+  timer ops, 1,727 → 24.6 µs); explicit syncobj zero-timeout fence wait fast
+  path on `renderD128` (17,126 → 1,980 ns, 0 eventfds when ready); DPMS-off
+  parked-frame timer gate (60 → 0 timers/dark minute); async off-loop DRM
+  connector probing (4 × 50 ms delayed ports + 10-event burst: max event-loop
+  stall 205.4 → 5.9 ms).
+
+Limits: nested Xvfb suites do not exercise physical DRM/udev hardware, VT
+switching, or GPU scanout throughput. Hardware validation on the reference
+laptops (including hotplug, VT-switch probe cancellation, and `wf-recorder`
+timing histograms) remains required before release.
+
 ## Wave 2B capture and redraw work — 2026-11-26
 
 The baseline is `a827770` on `perf/hillclimb`. GPU-free replays alternate
