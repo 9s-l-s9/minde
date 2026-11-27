@@ -19,12 +19,10 @@
 //! description alive; its ioctls are read-only, fail once logind revokes the
 //! fd, and the result is discarded by the identity check.
 
+use smithay::backend::drm::DrmNode;
 use smithay::reexports::{
     calloop::channel::Sender,
-    drm::{
-        Device as BasicDevice,
-        control::{Device as ControlDevice, connector},
-    },
+    drm::{Device as BasicDevice, control::Device as ControlDevice},
 };
 use std::{
     io,
@@ -36,10 +34,10 @@ use std::{
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Names one request: which device instance and activation generation it
-/// was started for. `key` identifies the node (its `dev_t`).
+/// was started for. The registered node stays valid as a lookup key after unplug.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Ticket {
-    pub(super) key: u64,
+pub(super) struct Ticket<N> {
+    pub(super) node: N,
     instance: u64,
     generation: u64,
 }
@@ -47,8 +45,7 @@ pub(super) struct Ticket {
 /// What to do with a finished probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Completion {
-    /// Apply the snapshot (identity and generation match, nothing newer
-    /// was requested meanwhile).
+    /// Apply a successful snapshot from the current instance and generation.
     pub(super) apply: bool,
     /// Start one fresh probe now.
     pub(super) rescan: bool,
@@ -56,81 +53,74 @@ pub(super) struct Completion {
 
 /// Per-device coalescing and invalidation state.
 #[derive(Debug)]
-pub(super) struct ProbeScheduler {
-    key: u64,
+pub(super) struct ProbeScheduler<N = DrmNode> {
+    node: N,
     instance: u64,
-    generation: u64,
-    in_flight: bool,
+    active_generation: u64,
+    worker_generation: Option<u64>,
     dirty: bool,
 }
 
-impl ProbeScheduler {
-    pub(super) fn new(key: u64) -> Self {
+impl<N: Copy> ProbeScheduler<N> {
+    pub(super) fn new(node: N) -> Self {
         Self {
-            key,
+            node,
             instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
-            generation: 0,
-            in_flight: false,
+            active_generation: 0,
+            worker_generation: None,
             dirty: false,
         }
     }
 
     /// A probe is wanted. `Some` means start it now; `None` means one is
     /// already running and a fresh one follows its completion.
-    pub(super) fn request(&mut self) -> Option<Ticket> {
-        if self.in_flight {
+    pub(super) fn request(&mut self) -> Option<Ticket<N>> {
+        if self.worker_generation.is_some() {
             self.dirty = true;
             return None;
         }
-        self.in_flight = true;
+        self.worker_generation = Some(self.active_generation);
         Some(Ticket {
-            key: self.key,
+            node: self.node,
             instance: self.instance,
-            generation: self.generation,
+            generation: self.active_generation,
         })
     }
 
-    /// A worker finished. Stale tickets (other instance, or invalidated
-    /// since) change nothing. A current ticket is applied unless a change
-    /// event arrived while it ran; then it is superseded by a rescan.
-    pub(super) fn complete(&mut self, ticket: Ticket) -> Completion {
-        if ticket.instance != self.instance
-            || ticket.generation != self.generation
-            || !self.in_flight
-        {
+    /// A request during a scan asks for another sample. The current sample
+    /// still advances the other connectors even when one keeps flapping.
+    pub(super) fn complete(&mut self, ticket: Ticket<N>) -> Completion {
+        if ticket.instance != self.instance || self.worker_generation != Some(ticket.generation) {
             return Completion {
                 apply: false,
                 rescan: false,
             };
         }
-        self.in_flight = false;
-        let rescan = std::mem::take(&mut self.dirty);
+        self.worker_generation = None;
         Completion {
-            apply: !rescan,
-            rescan,
+            apply: ticket.generation == self.active_generation,
+            rescan: std::mem::take(&mut self.dirty),
         }
     }
 
-    /// Pause, resume or removal: outstanding results become stale and a
-    /// new request may start at once.
+    /// The worker still owns its fd. Keep its slot until it reports back.
     pub(super) fn invalidate(&mut self) {
-        self.generation += 1;
-        self.in_flight = false;
+        self.active_generation += 1;
         self.dirty = false;
     }
 }
 
 /// A finished probe, delivered through the calloop channel.
-pub(in crate::udev) struct ProbeDone<T> {
-    pub(super) ticket: Ticket,
+pub(in crate::udev) struct ProbeDone<T, N = DrmNode> {
+    pub(super) ticket: Ticket<N>,
     pub(super) elapsed: Duration,
     pub(super) result: io::Result<T>,
 }
 
 /// Run `probe` on a worker thread and send its result to `tx`.
-pub(super) fn spawn<T: Send + 'static>(
-    tx: Sender<ProbeDone<T>>,
-    ticket: Ticket,
+pub(super) fn spawn<T: Send + 'static, N: Copy + Send + 'static>(
+    tx: Sender<ProbeDone<T, N>>,
+    ticket: Ticket<N>,
     probe: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) {
     let tx2 = tx.clone();
@@ -146,7 +136,7 @@ pub(super) fn spawn<T: Send + 'static>(
             });
         });
     if let Err(err) = spawned {
-        // Report the failure through the same path so in_flight clears.
+        // Report the failure through the same path to release the worker slot.
         let _ = tx2.send(ProbeDone {
             ticket,
             elapsed: Duration::ZERO,
@@ -171,13 +161,3 @@ impl AsFd for ProbeFd {
 }
 impl BasicDevice for ProbeFd {}
 impl ControlDevice for ProbeFd {}
-
-/// Complete forced snapshot of every connector of the device.
-pub(super) fn forced_snapshot(drm: &impl ControlDevice) -> io::Result<Vec<connector::Info>> {
-    Ok(drm
-        .resource_handles()?
-        .connectors()
-        .iter()
-        .filter_map(|handle| drm.get_connector(*handle, true).ok())
-        .collect())
-}

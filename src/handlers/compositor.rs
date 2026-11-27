@@ -2,10 +2,7 @@
 
 use crate::{MindeState, grabs::resize_grab, state::ClientState};
 use smithay::{
-    backend::renderer::{
-        sync::Fence,
-        utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
-    },
+    backend::renderer::utils::{RendererSurfaceStateUserData, on_commit_buffer_handler},
     desktop::{
         PopupKind, PopupManager, Space, Window, WindowSurfaceType, find_popup_root_surface,
         layer_map_for_output,
@@ -47,23 +44,10 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-/// What an explicit acquire point needs before the commit may apply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcquirePlan {
-    /// Already signalled: no eventfd, DRM registration or calloop source.
-    Ready,
-    /// Pending or unknown (query error): install the eventfd blocker.
-    Block,
-}
-
-/// `signaled` is the authoritative timeline query result; `None` or `false`
-/// keeps the blocker.
-fn acquire_plan(signaled: Option<bool>) -> AcquirePlan {
-    if signaled == Some(true) {
-        AcquirePlan::Ready
-    } else {
-        AcquirePlan::Block
-    }
+/// Probe the fence itself: the last signalled timeline value can be zero
+/// even while the fence at point zero is pending.
+fn acquire_ready(wait: impl FnOnce(i64) -> std::io::Result<()>) -> bool {
+    wait(0).is_ok()
 }
 
 #[derive(Default)]
@@ -424,12 +408,8 @@ impl MindeState {
             return;
         };
 
-        // An already signalled explicit acquire point needs neither an
-        // eventfd nor a calloop source; `is_signaled` is the authoritative
-        // timeline query (last signalled point >= acquire point), not mere
-        // fence availability.  Errors and pending points keep the blocker.
         if let Some(point) = acquire_point.as_ref()
-            && acquire_plan(Some(point.is_signaled())) == AcquirePlan::Ready
+            && acquire_ready(|timeout| point.wait(timeout))
         {
             return;
         }
@@ -535,13 +515,18 @@ impl MindeState {
 
         // Content paints preserve eligibility. Reconsider exclusive focus
         // when a layer's kind, mode, or effective buffer presence changes.
-        if focus_changed
-            && !self.locked
-            && let Some(focus) = self.exclusive_layer_focus()
-            && self.keyboard_focus().as_ref() != Some(&focus)
-        {
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            self.set_keyboard_focus(Some(focus), serial);
+        if focus_changed && !self.locked {
+            let current = self.keyboard_focus();
+            match self.exclusive_layer_focus() {
+                Some(focus) if current.as_ref() != Some(&focus) => {
+                    self.set_keyboard_focus(
+                        Some(focus),
+                        smithay::utils::SERIAL_COUNTER.next_serial(),
+                    );
+                }
+                None if current.as_ref() == Some(surface) => self.restore_keyboard_focus(),
+                _ => {}
+            }
         }
         rearranged
     }
