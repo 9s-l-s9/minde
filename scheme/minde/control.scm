@@ -4,6 +4,7 @@
 (define-module (minde control)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
+  #:use-module (srfi srfi-14)
   #:use-module (ice-9 match)
   #:use-module (ice-9 format)
   #:use-module ((rnrs base) #:select (vector-map))
@@ -695,27 +696,110 @@ This procedure never waits or silently retries."
             (vector-set! entry 2 #f))
           (if (and entry reserved?) (copy-datum response) response))))))
 
-(define (replay-event entry redact?)
+(define %event-cache-slots 2048)
+;; A character takes at most four UTF-8 bytes. Limit each entry to 2 KiB of
+;; wire text, so the slots together retain at most 4 MiB of serialized keys.
+;; One assignment installs the key and its detached datum together. Concurrent
+;; replacement or a hash collision only changes whether a later replay hits.
+(define %event-cache-max-chars 512)
+(define %event-cache (make-vector %event-cache-slots #f))
+(define %event-read-options (read-options))
+(define %event-read-hash-procedures (copy-datum (read-hash-procedures)))
+(define %event-reader-syntax (char-set #\# #\|))
+
+(define-inlinable (event-cache-index line)
+  (and (<= (string-length line) %event-cache-max-chars)
+       (hash line %event-cache-slots)))
+
+(define-inlinable (event-cache-ref index line)
+  (let ((entry (vector-ref %event-cache index)))
+    (and entry (string=? line (car entry)) (cdr entry))))
+
+(define (cacheable-event-datum? value depth)
+  ;; The normal reader also accepts arrays and other Guile-specific literals.
+  ;; Give those their own freshly read values on each replay. A depth limit
+  ;; also rules out cyclic values from a reader extension.
+  (cond ((pair? value)
+         (and (> depth 0)
+              (cacheable-event-datum? (car value) (- depth 1))
+              (cacheable-event-datum? (cdr value) (- depth 1))))
+        ((vector? value)
+         (and (> depth 0)
+              (let loop ((i 0))
+                (or (= i (vector-length value))
+                    (and (cacheable-event-datum? (vector-ref value i) (- depth 1))
+                         (loop (+ i 1)))))))
+        ((symbol? value) (symbol-interned? value))
+        ;; Exact exponent syntax can encode a large integer in a short line.
+        ((exact-integer? value) (<= (integer-length value) 64))
+        (else (or (string? value) (boolean? value) (null? value)
+                  (char? value) (keyword? value) (bytevector? value)))))
+
+(define-inlinable (cache-event! index line datum)
+  (vector-set! %event-cache index (cons (string-copy line) datum)))
+
+(define (remember-hook-event! line datum)
+  ;; The publisher already normalized the payload. Alternate Guile printers
+  ;; can emit |symbols| or #u8"bytes" that need a matching reader. Let replay
+  ;; parse those lines. Other # forms include unreadable uninterned symbols,
+  ;; so check their original shape. User hooks still own the original args.
+  (let ((index (event-cache-index line)))
+    (when (and index (symbol? (car datum))
+               (not (event-cache-ref index line))
+               (let ((syntax (string-index line %event-reader-syntax)))
+                 (or (not syntax)
+                     (and (not (string-index line #\| syntax))
+                          (not (string-contains line "#u8\"" syntax))
+                          (cacheable-event-datum? datum 128)))))
+      (cache-event! index line (copy-datum datum)))))
+
+(define (read-event-datum line)
   (catch #t
     (lambda ()
-      (let* ((port (open-input-string (cadr entry)))
-             (datum (read port)))
-        (and (pair? datum)
-             ;; Journal records normally end at the datum. Use the reader if
-             ;; there is trailing input so comments and whitespace still work.
-             (or (eof-object? (peek-char port)) (eof-object? (read port)))
-             (let* ((name (car datum)) (args (cdr datum))
-                    (payload (if redact? (event-redact-args name args) args)))
-               (and payload
-                    `((sequence . ,(car entry)) (name . ,name)
-                      (arguments . ,(list->vector payload))))))))
+      (with-fluids ((read-eval? #f))
+        (let* ((port (open-input-string line))
+               (datum (read port)))
+          (and (pair? datum)
+               ;; Use the reader for trailing input so it accepts whitespace
+               ;; and comments while rejecting a second datum.
+               (or (eof-object? (peek-char port)) (eof-object? (read port)))
+               datum))))
     (lambda _ #f)))
+
+(define-inlinable (replay-event-fields sequence name payload retain?)
+  (and payload (or retain? (list? payload))
+       (let ((arguments (list->vector payload)))
+         (when retain?
+           (do ((i 0 (+ i 1))) ((= i (vector-length arguments)))
+             (vector-set! arguments i (copy-datum (vector-ref arguments i)))))
+         `((sequence . ,sequence)
+           (name . ,(if retain? (copy-datum name) name))
+           (arguments . ,arguments)))))
+
+(define (replay-event entry redact? cache?)
+  (and (pair? entry) (pair? (cdr entry))
+       (let* ((line (cadr entry))
+              (index (and cache? (string? line) (event-cache-index line)))
+              (cached (and index (event-cache-ref index line)))
+              (datum (or cached (read-event-datum line))))
+         (and datum
+              (let* ((name (car datum))
+                     (args (cdr datum))
+                     (retain? (or cached (and index (list? args)
+                                              (cacheable-event-datum? datum 128)))))
+                (when (and retain? (not cached))
+                  (cache-event! index line datum))
+                (replay-event-fields
+                 (car entry) name (if redact? (event-redact-args name args) args) retain?))))))
 
 (define (event-page events redact?)
   (if (or (not events) (null? events))
       #()
-      (with-fluids ((read-eval? #f))
-        (list->vector (filter-map (lambda (entry) (replay-event entry redact?)) events)))))
+      ;; A local reader setting can change the meaning of an identical line.
+      (let ((cache? (and (equal? (read-options) %event-read-options)
+                         (equal? (read-hash-procedures) %event-read-hash-procedures))))
+        (list->vector
+         (filter-map (lambda (entry) (replay-event entry redact? cache?)) events)))))
 
 (define* (events-since sequence #:key (session %session) (redact? #f))
   "Returns sequenced journal events or an explicit resynchronization gap.
