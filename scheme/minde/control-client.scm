@@ -12,6 +12,7 @@
 
 (define %max-reply-bytes (* 1024 1024))
 (define %max-request-bytes (* 64 1024))
+(define %replay-remaining (make-parameter 0))
 (define %json-projector
   (delay (module-ref (resolve-interface '(minde control-json)) 'control-json)))
 (define (milliseconds)
@@ -195,9 +196,12 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
 (define* (request-before-deadline path expression deadline #:optional (absolute? #f))
   (let ((remaining (- deadline (milliseconds))))
     (if (positive? remaining)
-        (if absolute?
-            (ipc-request-until path expression deadline)
-            (ipc-request path expression #:timeout-ms remaining))
+        (begin
+          (when (positive? (%replay-remaining))
+            (%replay-remaining (1- (%replay-remaining))))
+          (if absolute?
+              (ipc-request-until path expression deadline)
+              (ipc-request path expression #:timeout-ms remaining)))
         (transport-error 'timeout "IPC deadline exceeded before sending request" #f))))
 
 (define (quote-datum datum) (list 'quote datum))
@@ -293,7 +297,8 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
   (vector-set! wake 0 #f))
 
 (define (connect-event-wakeup! wake path deadline)
-  (when (and (not (vector-ref wake 0)) (>= (milliseconds) (vector-ref wake 1)))
+  (when (and (zero? (%replay-remaining)) (not (vector-ref wake 0))
+             (>= (milliseconds) (vector-ref wake 1)))
     (vector-set! wake 1 (+ (milliseconds) 1000))
     (let ((sock #f))
       (catch #t
@@ -307,6 +312,11 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
         (lambda _ (when sock (false-if-exception (close sock))))))))
 
 (define* (await-event! wake path deadline delay #:optional (event-delay delay))
+  ;; The native client already waited between the recorded polls.
+  (and (zero? (%replay-remaining))
+       (await-live-event! wake path deadline delay event-delay)))
+
+(define (await-live-event! wake path deadline delay event-delay)
   ;; The push socket is a wakeup hint; the journal/receipt remains authoritative.
   ;; A bounded safety check covers an event lost before accept or a custom
   ;; operation that changes state without publishing. Never read an unbounded
@@ -617,6 +627,11 @@ reconnection always obtains a fresh snapshot, never retries an action."
 
 (define (control-client-main arguments)
   "Entry point: PATH followed by the CLI arguments. Returns an exit status."
+  (let ((count (string->number (or (getenv "MINDE_REPLAY_EXCHANGES") "") 10)))
+    (parameterize ((%replay-remaining (if (and (exact-integer? count) (positive? count)) count 0)))
+      (run-control-client arguments))))
+
+(define (run-control-client arguments)
   (catch #t
     (lambda ()
       (let ((path (car arguments)))

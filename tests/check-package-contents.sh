@@ -61,7 +61,7 @@ EOF
     unset MINDE_NO_NATIVE_CTL MINDE_CTL_DELEGATED MINDE_GUILE_CLIENT
     native=$(printf '["watch"]\n' | "$out/bin/mindectl" batch)
     case $native in *'not available in batch mode'*) ;; *) fail "native batch did not run" ;; esac
-    if MINDE_NO_NATIVE_CTL= "$out/bin/mindectl" batch </dev/null >"$config_dir/forced" 2>&1; then
+    if MINDE_NO_NATIVE_CTL='' "$out/bin/mindectl" batch </dev/null >"$config_dir/forced" 2>&1; then
         fail "forced Guile unexpectedly ran native batch"
     fi
     grep -q 'batch requires mindectl-ipc' "$config_dir/forced" || fail "forced Guile route missing"
@@ -72,7 +72,7 @@ EOF
     chmod 700 "$config_dir/guile"
     [ "$(MINDE_GUILE="$config_dir/guile" "$out/bin/mindectl" eval 1)" = interpreter-override ] ||
         fail "installed fallback ignored MINDE_GUILE"
-    MINDE_NO_NATIVE_CTL= "$out/bin/mindectl" check-config "$config_dir/keys.scm"
+    MINDE_NO_NATIVE_CTL='' "$out/bin/mindectl" check-config "$config_dir/keys.scm"
     "$out/bin/mindectl" check-config "$config_dir/keys.scm"
     printf '(minde-config (version 1) (prefix () "Pritn") (bindings))\n' >"$config_dir/invalid.scm"
     if "$out/bin/mindectl" check-config "$config_dir/invalid.scm" >"$config_dir/error" 2>&1; then

@@ -52,6 +52,11 @@ class TargetTest(unittest.TestCase):
         self.check_refusal([accessible("Properties", "frame"),
                             accessible("Properties", "dialog")], "ambiguous")
 
+    def test_disabled_button_with_stale_enabled_state(self):
+        button = accessible("OK", "push button")
+        button.get_state_set.return_value.contains.side_effect = lambda _: not button.clear_cache_single.called
+        self.check_refusal([accessible("Properties", "frame", button)], "disabled")
+
     def test_duplicate_button(self):
         self.check_refusal([accessible("Properties", "dialog",
                                        accessible("OK", "push button"),
@@ -480,7 +485,7 @@ class SnapshotTest(unittest.TestCase):
         self.app.get_process_id.return_value = 23
         self.api = SimpleNamespace(init=lambda: 0,
                                    get_desktop=lambda _: accessible("desk", "desktop", self.app),
-                                   Cache=SimpleNamespace(NONE=0),
+                                   Cache=SimpleNamespace(STATES=16),
                                    Role=Role, role_get_name=lambda r: Role(r).name.lower(),
                                    StateType=SimpleNamespace(MANAGES_DESCENDANTS=31, DEFUNCT=6, STALE=27))
         self.args = SimpleNamespace(operation="tree", pid=23, title="Properties",
@@ -531,7 +536,7 @@ class SnapshotTest(unittest.TestCase):
                 with self.assertRaises(bridge["Failure"]) as caught:
                     self.tree(self.rows)
                 self.assertEqual(caught.exception.code, "ambiguous")
-        self.app.set_cache_mask.assert_called_with(self.api.Cache.NONE)
+        self.app.set_cache_mask.assert_called_with(self.api.Cache.STATES)
         self.api.Action.do_action.assert_not_called()
 
     def test_cached_miss_and_ambiguity_retry_live(self):

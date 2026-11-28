@@ -474,6 +474,7 @@ pub fn delegate_with_replay(
     );
     let mut command = client_command(&client, arguments);
     command.env("XDG_RUNTIME_DIR", &directory.0);
+    command.env("MINDE_REPLAY_EXCHANGES", recorded.len().to_string());
     if let Some(deadline) = deadline {
         command.env("MINDE_WAIT_DEADLINE_MS", deadline.to_string());
     }

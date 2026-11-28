@@ -188,10 +188,16 @@ def lookup(root, role_name, name, label, depth, snapshot=None):
     return node
 
 
+def live_states(node):
+    # Older libatspi versions expose only the recursive clear.
+    getattr(node, "clear_cache_single", node.clear_cache)()
+    return node.get_state_set()
+
+
 def inspect(atspi, node):
     import math
     result = describe(node)
-    result.update(states=sorted(state.value_nick for state in node.get_state_set().get_states()),
+    result.update(states=sorted(state.value_nick for state in live_states(node).get_states()),
                   interfaces=sorted(node.get_interfaces()), actions=actions(atspi, node),
                   text=None, text_truncated=False, value=None)
     if node.get_role() == atspi.Role.PASSWORD_TEXT:
@@ -214,14 +220,14 @@ def request(atspi, args, snapshot=None):
     desktop = atspi.get_desktop(0)
     if desktop is None:
         raise Failure("bus-unavailable", "AT-SPI desktop is unavailable")
-    # Keep libatspi from serving old child counts, roles or names during a
-    # live lookup. GetItems remains available independently for read hits.
-    desktop.set_cache_mask(atspi.Cache.NONE)
+    # libatspi checks states inside D-Bus cache callbacks. Disabling that
+    # cache can deadlock on a nested GetState. Keep selector fields live.
+    desktop.set_cache_mask(atspi.Cache.STATES)
 
     def windows():
         for _, app in children(desktop):
             if app.get_process_id() == args.pid:
-                app.set_cache_mask(atspi.Cache.NONE)
+                app.set_cache_mask(atspi.Cache.STATES)
                 for _, window in children(app):
                     if window.get_name() == args.title:
                         yield window
@@ -259,7 +265,7 @@ def window_request(atspi, args, window, depth, snapshot):
                 result["bounds"] = dict(x=rect.x, y=rect.y, width=rect.width,
                                         height=rect.height, space="window")
         return result
-    if not node.get_state_set().contains(atspi.StateType.ENABLED):
+    if not live_states(node).contains(atspi.StateType.ENABLED):
         raise Failure("disabled", "The target widget is disabled")
     if args.operation == "click":
         action, params = atspi.Action.do_action, (node, activation_index(atspi, node))
