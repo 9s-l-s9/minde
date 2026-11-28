@@ -437,6 +437,7 @@ pub struct MindeState {
     next_synthetic_sequence: u64,
     synthetic_keys: Vec<(u64, u32)>,
     synthetic_keymaps: SyntheticKeymaps,
+    unicode_keymaps: crate::unicode_input::UnicodeKeymapCache,
     pub(crate) unicode_stroke: Option<crate::unicode_input::UnicodeStroke>,
     /// Client-only modifier projection for one synthetic chord event. The
     /// physical XKB state and press ownership remain authoritative.
@@ -888,6 +889,7 @@ impl MindeState {
             next_synthetic_sequence: 0,
             synthetic_keys: Vec::new(),
             synthetic_keymaps: SyntheticKeymaps::default(),
+            unicode_keymaps: Default::default(),
             unicode_stroke: None,
             synthetic_key_modifiers: None,
             pending_unicode: None,
@@ -2057,6 +2059,8 @@ impl MindeState {
         let deferred = client
             .get_data::<smithay::xwayland::XWaylandClientData>()
             .is_some();
+        // The closure receives `self` as its data argument, so lend it the cache.
+        let mut cache = std::mem::take(&mut self.unicode_keymaps);
         self.unicode_stroke = keyboard.with_xkb_state(self, |ctx| {
             let guard = ctx.xkb().lock().unwrap();
             // The keymap stays inside its owning guard throughout preparation.
@@ -2069,11 +2073,13 @@ impl MindeState {
                 ch,
                 keycode,
                 original,
+                &mut cache,
                 modifiers,
                 keyboards.clone(),
                 deferred,
             )
         });
+        self.unicode_keymaps = cache;
         if self.unicode_stroke.is_none() {
             tracing::warn!(?ch, "cannot prepare Unicode keymap");
             return;
