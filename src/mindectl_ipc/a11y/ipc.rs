@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{Failure, Res};
+use crate::{sexp::Datum, transport};
+use std::path::Path;
+
+fn reply(path: &Path, expr: &str) -> Res<Datum> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| Failure::transport(e.to_string()))?;
+    let r = transport::request_until(&path, expr, transport::now_ms() + 2000);
+    if r.raw
+        .as_ref()
+        .is_some_and(|b| b.trim_ascii_start().starts_with(b"(error "))
+    {
+        return Err(unknown());
+    }
+    match r.verdict {
+        transport::Verdict::Reply(Datum::List(mut fields, None))
+            if fields.len() == 2 && fields[0].is_sym("ok") =>
+        {
+            Ok(fields.remove(1))
+        }
+        transport::Verdict::Error(e) => Err(Failure::transport(e.message)),
+        _ => Err(Failure::transport("invalid compositor reply")),
+    }
+}
+fn unknown() -> Failure {
+    Failure::new(
+        "unknown-window",
+        "cannot resolve window identity (unknown window, PID unavailable, or incompatible compositor)",
+    )
+}
+fn locked() -> Failure {
+    Failure::new("locked", "session is locked")
+}
+pub fn lock(path: &Path) -> Res<()> {
+    match reply(path, "(wm-session-locked?)") {
+        Ok(Datum::Bool(false)) => Ok(()),
+        Ok(Datum::Bool(true)) => Err(locked()),
+        Err(e) if e.code == "transport" => Err(e),
+        _ => Err(Failure::transport("invalid lock reply from compositor")),
+    }
+}
+pub fn identity(path: &Path, id: &str) -> Res<(u32, String)> {
+    let expr = format!(
+        "(if (wm-session-locked?) 'locked (let ((title (wm-window-title {id})) (pid (wm-window-pid {id}))) (and title pid (list pid (map char->integer (string->list (car title)))))))"
+    );
+    let invalid = || Failure::transport("invalid window identity reply from compositor");
+    match reply(path, &expr)? {
+        d if d.is_sym("locked") => Err(locked()),
+        Datum::Bool(false) => Err(unknown()),
+        Datum::List(fields, None) => {
+            let [Datum::Int(pid), title] = fields.as_slice() else {
+                return Err(invalid());
+            };
+            let pid: u32 = pid.parse().map_err(|_| invalid())?;
+            if pid == 0 {
+                return Err(unknown());
+            }
+            let s = match title {
+                Datum::Str(s) => s.clone(),
+                Datum::List(points, None) => points
+                    .iter()
+                    .map(|p| {
+                        let Datum::Int(n) = p else {
+                            return Err(invalid());
+                        };
+                        n.parse().ok().and_then(char::from_u32).ok_or_else(invalid)
+                    })
+                    .collect::<Res<String>>()?,
+                _ => return Err(invalid()),
+            };
+            Ok((pid, s))
+        }
+        _ => Err(invalid()),
+    }
+}
