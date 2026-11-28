@@ -1,0 +1,27 @@
+usage: minde-browser [-h] [--window WINDOW] [--json] [--ipc-socket IPC_SOCKET]
+                     [--selector SELECTOR] [--expression EXPRESSION]
+                     [--value VALUE]
+                     {status,tabs,text,eval,find,click,fill,screenshot,batch,surfaces}
+                     [WINDOW-ID]
+
+Control an explicitly debug-enabled browser belonging to a minde window.
+
+positional arguments:
+  {status,tabs,text,eval,find,click,fill,screenshot,batch,surfaces}
+  WINDOW-ID             target window ID (omit for surfaces to list all
+                        windows)
+
+options:
+  -h, --help            show this help message and exit
+  --window WINDOW       alternative to the positional window ID
+  --json                emit surfaces as JSON (the default)
+  --ipc-socket IPC_SOCKET
+  --selector SELECTOR   CSS selector, unique within the selected page
+  --expression EXPRESSION
+                        JavaScript expression for eval
+  --value VALUE         replacement text for fill
+
+batch reads a JSON array from stdin, e.g. [{"op":"text"}]. find returns
+window-relative visible bounds. Chromium estimates the viewport origin from
+frame dimensions. Docked panes can shift that origin. Use broker --help for
+pipe mode.

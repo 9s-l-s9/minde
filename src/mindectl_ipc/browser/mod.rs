@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Browser control for explicitly opted-in, compositor-identified windows.
+mod arguments;
+pub(crate) mod broker;
+mod client;
+pub(crate) mod frames;
+pub(crate) mod json;
+pub(crate) mod procfs;
+mod scripts;
+mod surfaces;
+pub(crate) mod ws;
+use crate::output::Output;
+use client::Client;
+use json::{Json, obj};
+use procfs::Endpoint;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::Duration;
+const TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_FRAME: usize = 32 * 1024 * 1024;
+const OPS: &[&str] = &[
+    "status",
+    "tabs",
+    "text",
+    "eval",
+    "find",
+    "click",
+    "fill",
+    "screenshot",
+    "batch",
+    "surfaces",
+];
+type Result<T> = std::result::Result<T, Failure>;
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+    status: i32,
+}
+impl Failure {
+    fn new(code: &str, msg: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: msg.into(),
+            status: 1,
+        }
+    }
+    fn browser(msg: impl Into<String>) -> Self {
+        Self::new("browser-error", msg)
+    }
+    fn at_path(error: io::Error, path: &Path) -> Self {
+        let mut failure = Self::from(error);
+        let path = path.to_string_lossy();
+        let quoted = path.replace('\\', "\\\\").replace('\'', "\\'");
+        failure.message.push_str(&format!(": '{quoted}'"));
+        failure
+    }
+    fn transport(msg: &str) -> Self {
+        Self {
+            status: 3,
+            ..Self::new("transport", msg)
+        }
+    }
+    fn json(&self) -> Json {
+        obj!("ok"=>false,"error"=>self.code.clone(),"message"=>self.message.clone())
+    }
+}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        let message = match e.kind() {
+            io::ErrorKind::UnexpectedEof => "Debugger closed the connection".into(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timed out".into(),
+            _ => {
+                let text = e.to_string();
+                e.raw_os_error().map_or(text.clone(), |n| {
+                    let description = text
+                        .strip_suffix(&format!(" (os error {n})"))
+                        .unwrap_or(&text);
+                    format!("[Errno {n}] {description}")
+                })
+            }
+        };
+        Self::browser(message)
+    }
+}
+/// Arguments following `mindectl browser`, including help and broker mode.
+pub fn run_mindectl_browser(args: &[OsString], out: &mut Output) -> i32 {
+    arguments::mindectl(args, out, false)
+}
+/// Arguments following `mindectl surfaces`. The compositor socket comes from
+/// the calling mindectl instance's runtime directory.
+pub fn run_mindectl_surfaces(args: &[OsString], out: &mut Output) -> i32 {
+    arguments::mindectl(args, out, true)
+}
+/// Standalone helper argv without argv[0]. Only a direct batch reads stdin.
+pub fn run_standalone(args: &[OsString], out: &mut Output) -> i32 {
+    if out.is_captured() {
+        run_with_input(args, out, &mut io::empty())
+    } else {
+        run_with_input(args, out, &mut io::stdin().lock())
+    }
+}
+pub(crate) fn run_with_input(args: &[OsString], out: &mut Output, input: &mut dyn Read) -> i32 {
+    let config = match arguments::parse(args, out) {
+        Ok(c) => c,
+        Err(status) => return status,
+    };
+    let result = if let Some(wid) = &config.window {
+        run(&config.item, wid, &config.socket, input)
+    } else {
+        (|| {
+            let mut rows = vec![];
+            for wid in surfaces::windows(&config.socket)? {
+                let entry = match run(&config.item, &wid, &config.socket, input) {
+                    Ok((result, _)) => {
+                        obj!("window"=>Json::Number(wid),"surfaces"=>result.field("result")?.clone())
+                    }
+                    Err(e) if matches!(e.code.as_str(), "unknown-window" | "denied-app") => {
+                        obj!("window"=>Json::Number(wid),"ok"=>false,"error"=>e.code,"message"=>e.message)
+                    }
+                    Err(e) => return Err(e),
+                };
+                rows.push(entry)
+            }
+            Ok((obj!("ok"=>true,"result"=>rows), 0))
+        })()
+    };
+    output(result, out)
+}
+fn output(result: Result<(Json, i32)>, out: &mut Output) -> i32 {
+    let (answer, status) = result.unwrap_or_else(|e| (e.json(), e.status));
+    let _ = writeln!(out.stdout, "{}", answer.output());
+    status
+}
+fn validate(item: &Json) -> Result<&str> {
+    let bad = || Failure::new("invalid-operation", "Expected an object with a string op");
+    let Json::Object(fields) = item else {
+        return Err(bad());
+    };
+    let op = item
+        .get("op")
+        .and_then(|s| s.string().ok())
+        .ok_or_else(bad)?;
+    if !OPS.contains(&op) || matches!(op, "batch" | "surfaces") {
+        return Err(Failure::new(
+            "invalid-operation",
+            format!("Unsupported operation: {op}"),
+        ));
+    }
+    let required: &[&str] = match op {
+        "eval" => &["expression"],
+        "find" | "click" => &["selector"],
+        "fill" => &["selector", "value"],
+        _ => &[],
+    };
+    if required.iter().any(|k| item.get(k).is_none())
+        || fields.iter().any(|(k, v)| {
+            !matches!(v, Json::String(_))
+                || !k.as_str().is_some_and(|k| {
+                    k == "op" || required.contains(&k) || op == "text" && k == "selector"
+                })
+        })
+    {
+        return Err(Failure::new(
+            "invalid-arguments",
+            format!("Invalid arguments to {op}"),
+        ));
+    }
+    Ok(op)
+}
+fn operation(c: &mut Client, item: &Json, op: &str) -> Result<Json> {
+    match op {
+        "tabs" => return c.tabs().map(Json::Array),
+        "screenshot" => return Ok(obj!("format"=>"png","data"=>c.screenshot()?)),
+        "eval" => return c.evaluate(item.field("expression")?.clone(), obj!()),
+        "text" if item.get("selector").is_none() => {
+            return c.evaluate("document.body?.innerText ?? ''", obj!());
+        }
+        _ => {}
+    }
+    let body = match op {
+        "find" => {
+            let viewport = if c.gecko() {
+                scripts::GECKO_VIEWPORT
+                    .replace("FRAME", &c.call("GetWindowRect", obj!(), false)?.output())
+            } else {
+                let metrics = c.call("Page.getLayoutMetrics", obj!(), true)?;
+                scripts::CDP_VIEWPORT.replace(
+                    "ZOOM",
+                    &metrics
+                        .field("cssVisualViewport")?
+                        .get("zoom")
+                        .unwrap_or(&1usize.into())
+                        .output(),
+                )
+            };
+            scripts::FIND.replace("VIEWPORT", &viewport)
+        }
+        "click" => scripts::CLICK.into(),
+        "fill" => scripts::FILL.replace("VALUE", &item.field("value")?.output()),
+        _ => "return {value: element.innerText ?? element.textContent};".into(),
+    };
+    let (before, rest) = scripts::ELEMENT.split_once("SELECTOR").unwrap();
+    let expression = format!(
+        "{before}{}{}",
+        item.field("selector")?.output(),
+        rest.replace("BODY", &body)
+    );
+    let result = c.evaluate(expression, obj!())?;
+    if let Some(err) = result.get("error") {
+        return Err(Failure::new(
+            err.string()?,
+            format!("{op} failed for the selected element"),
+        ));
+    }
+    result.field("value").cloned()
+}
+fn match_tab(tabs: &[Json], title: &str) -> Result<Json> {
+    let suffixes = [
+        "Google Chrome",
+        "Chromium",
+        "Brave",
+        "Vivaldi",
+        "Microsoft Edge",
+        "Mozilla Firefox",
+        "Firefox",
+        "Zen",
+        "Zen Browser",
+        "LibreWolf",
+        "Waterfox",
+        "Floorp",
+    ];
+    let short = [" - ", " — ", " – "]
+        .iter()
+        .find_map(|sep| {
+            let (t, s) = title.rsplit_once(sep)?;
+            suffixes
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(s))
+                .then_some(t)
+        })
+        .unwrap_or(title);
+    let mut matches = tabs.iter().filter(|t| {
+        t.get("title")
+            .and_then(|v| v.string().ok())
+            .is_some_and(|s| !s.is_empty() && (s == title || s == short))
+    });
+    let first = matches.next().ok_or_else(|| {
+        Failure::new(
+            "not-found",
+            "No browser page matches the compositor window title",
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(Failure::new(
+            "ambiguous",
+            "Multiple browser pages match the compositor window title",
+        ));
+    }
+    first.field("id").cloned()
+}
+fn probe(endpoint: &Result<Endpoint>, app: &str) -> Json {
+    let protocol = endpoint
+        .as_ref()
+        .ok()
+        .map(Endpoint::protocol)
+        .or_else(|| procfs::inferred(app))
+        .map(Json::from)
+        .unwrap_or(Json::Null);
+    let ready = (|| {
+        let mut c = Client::open(endpoint.as_ref().map_err(Clone::clone)?)?;
+        c.call(
+            if c.gecko() {
+                "GetWindowHandle"
+            } else {
+                "Target.getTargets"
+            },
+            obj!(),
+            false,
+        )
+    })();
+    match ready {
+        Ok(_) => obj!("protocol"=>protocol,"ready"=>true),
+        Err(e) => obj!("protocol"=>protocol,"ready"=>false,"reason"=>e.message),
+    }
+}
+fn run(item: &Json, wid: &str, socket: &Path, input: &mut dyn Read) -> Result<(Json, i32)> {
+    if !wid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Failure {
+            status: 2,
+            ..Failure::new("invalid-target", "expected a numeric window ID")
+        });
+    }
+    let target = surfaces::identity(socket, wid, false)?;
+    let recheck = || {
+        if surfaces::identity(socket, wid, true)? != target {
+            return Err(Failure::new(
+                "window-changed",
+                "Compositor window identity changed during request",
+            ));
+        }
+        Ok(())
+    };
+    let endpoint = procfs::discover(target.pid, &target.app);
+    if let Err(e) = &endpoint
+        && e.code == "denied-app"
+    {
+        return Err(e.clone());
+    }
+    let op = item.field("op")?.string()?;
+    if op == "surfaces" {
+        return Ok((
+            obj!("ok"=>true,"result"=>surfaces::rows(wid,socket,&probe(&endpoint,&target.app))?),
+            0,
+        ));
+    }
+    let batch = op == "batch";
+    let ops = if batch {
+        let mut data = vec![];
+        input.take(MAX_FRAME as u64 + 1).read_to_end(&mut data)?;
+        if data.len() > MAX_FRAME {
+            return Err(Failure::new("frame-limit", "Batch input too large"));
+        }
+        let Json::Array(items) = json::parse_batch(&data)? else {
+            return Err(Failure::new("invalid-batch", "Expected a JSON array"));
+        };
+        items
+    } else {
+        vec![item.clone()]
+    };
+    let mut client = None;
+    let mut selected = None;
+    let mut completed = vec![];
+    for (index, item) in ops.iter().enumerate() {
+        let result = (|| {
+            let op = validate(item)?;
+            let verify = batch || !matches!(op, "status" | "tabs");
+            if verify {
+                recheck()?
+            }
+            if !verify && op == "status" {
+                return Ok(probe(&endpoint, &target.app));
+            }
+            let endpoint = endpoint.as_ref().map_err(Clone::clone)?;
+            let c = match client.as_mut() {
+                Some(c) => c,
+                None => client.insert(Client::open(endpoint)?),
+            };
+            if verify {
+                let tabs = c.tabs()?;
+                let candidate = match_tab(&tabs, &target.title)?;
+                if let Some(id) = &selected {
+                    if id != &candidate {
+                        return Err(Failure::new(
+                            "target-changed",
+                            "Browser target changed during batch",
+                        ));
+                    }
+                } else {
+                    c.select(&candidate)?;
+                    selected = Some(candidate)
+                }
+                if !c.active()? {
+                    return Err(Failure::new(
+                        "unverified-target",
+                        "The matching browser page must have focus",
+                    ));
+                }
+                recheck()?;
+                if op == "tabs" {
+                    return Ok(Json::Array(tabs));
+                }
+                if op == "status" {
+                    return Ok(obj!("protocol"=>endpoint.protocol(),"ready"=>true));
+                }
+            }
+            operation(c, item, op)
+        })();
+        match result {
+            Ok(value) => completed.push(value),
+            Err(e) if batch => {
+                let mut reply = e.json();
+                reply.set("failed_index", index.into())?;
+                reply.set("completed", completed.into())?;
+                return Ok((reply, e.status));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let answer = if batch {
+        obj!("ok"=>true,"results"=>completed)
+    } else {
+        obj!("ok"=>true,"result"=>completed.pop().unwrap())
+    };
+    Ok((answer, 0))
+}
