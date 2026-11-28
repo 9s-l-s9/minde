@@ -2,6 +2,34 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
 
+# Locate sibling executables and Scheme modules without forking dirname.
+case $0 in
+    /*) script_dir=${0%/*} ;;
+    */*) script_dir=$PWD/${0%/*} ;;
+    *) script_dir=$PWD ;;
+esac
+[ -n "$script_dir" ] || script_dir=/
+
+native_command() {
+    case ${1:-} in
+        eval|capabilities|help|search|request|call|wait|events-since|watch|batch|a11y)
+            return 0 ;;
+        query) [ "${2:-}" = desktop ] || [ "${2:-}" = windows ] ;;
+        subscribe) [ "$#" -eq 2 ] && [ "$2" = --events ] ;;
+        *) return 1 ;;
+    esac
+}
+
+if [ -z "${MINDE_NO_NATIVE_CTL+x}${MINDE_GUILE+x}" ] && native_command "$@"; then
+    for native in "$script_dir/mindectl-ipc" \
+                  "$script_dir/../target/release/mindectl-ipc" \
+                  "$script_dir/../target/debug/mindectl-ipc"; do
+        if [ -f "$native" ] && [ -x "$native" ]; then
+            exec "$native" "$@"
+        fi
+    done
+fi
+
 # The Guix package pins this to its guile store path (guix.scm rewrites the
 # line); developers can point it elsewhere with MINDE_GUILE.
 GUILE=${MINDE_GUILE:-guile}
@@ -28,11 +56,14 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl search QUERY [--scheme|--json]
        mindectl query desktop|windows [--scheme|--json]
        mindectl request [--scheme|--json]
-       mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--scheme|--json]
+       mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
-       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select WINDOW-ID [OPTIONS]
+       mindectl batch
+       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
+       mindectl browser OP WINDOW-ID [OPTIONS]
+       mindectl surfaces [WINDOW-ID] [--json]
        mindectl repl
        mindectl check-config FILE [--live] [--scheme|--json]
        mindectl query state --json
@@ -50,14 +81,6 @@ EOF
 }
 
 client_modules() {
-    # An absolute directory without a subshell or dirname process, which
-    # every command would otherwise pay for.
-    case $0 in
-        /*) script_dir=${0%/*} ;;
-        */*) script_dir=$PWD/${0%/*} ;;
-        *) script_dir=$PWD ;;
-    esac
-    [ -n "$script_dir" ] || script_dir=/
     if [ -f "$script_dir/../scheme/minde/control-client.scm" ]; then
         modules=$script_dir/../scheme
     elif [ -f "$script_dir/../share/minde/scheme/minde/control-client.scm" ]; then
@@ -209,9 +232,13 @@ case "$command" in
     eval|capabilities|help|search|request|call|wait|events-since|watch|repl|check-config|--machine|--scheme|--json)
         control_client "$@"
         ;;
+    batch)
+        echo "mindectl: batch requires mindectl-ipc" >&2
+        exit 1
+        ;;
     a11y)
         shift
-        helper=$(dirname -- "$0")/minde-a11y
+        helper=$script_dir/minde-a11y
         case ${1:-} in
             -h|--help)
                 cat <<'A11Y_HELP'
@@ -225,6 +252,7 @@ invoke --action NAME   Perform an advertised action by its exact name.
 click                  Activate a button or another clickable widget.
 set-text --value TEXT  Replace an editable field's contents.
 select --value NAME    Choose a named entry in a selection widget.
+batch                  Run multiple operations against one window.
 
 Use --role ROLE and/or --name NAME to identify a widget. Limit the search to
 a subtree with --within-role ROLE and/or --within-name NAME. Use --depth N
@@ -237,8 +265,15 @@ A11Y_HELP
         op=$1
         id=$2
         shift 2
-        case "$op" in tree|find|inspect|focus|invoke|click|set-text|select) ;; *) usage >&2; exit 2 ;; esac
+        case "$op" in tree|find|inspect|focus|invoke|click|set-text|select|batch) ;; *) usage >&2; exit 2 ;; esac
         case "$id" in ''|*[!0-9]*) echo "mindectl: expected a numeric window ID" >&2; exit 2 ;; esac
+        if "$helper" --help 2>/dev/null | grep -Eq -- '(^|[[:space:]])--window([=[:space:]]|$)'; then
+            exec "$helper" "$op" --window "$id" --ipc-socket "$socket_path" "$@"
+        fi
+        if [ "$op" = batch ]; then
+            echo "mindectl: a11y batch requires a minde-a11y helper with window support" >&2
+            exit 1
+        fi
         # Keep user arguments in the shell: Guile execl transliterates them in
         # the C locale. Emit the UTF-8 title followed by a newline and PID
         # so even trailing newlines in the title survive command substitution.
@@ -271,6 +306,19 @@ A11Y_HELP
         pid=${identity##*"$newline"}
         title=${identity%"$newline"*}
         exec "$helper" "$op" "$@" "--pid=$pid" "--title=$title"
+        ;;
+    browser)
+        shift
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        op=$1
+        id=$2
+        shift 2
+        case "$id" in ''|*[!0-9]*) echo "mindectl: expected a numeric window ID" >&2; exit 2 ;; esac
+        exec "$script_dir/minde-browser" "$op" --window "$id" --ipc-socket "$socket_path" "$@"
+        ;;
+    surfaces)
+        shift
+        exec "$script_dir/minde-browser" surfaces --ipc-socket "$socket_path" "$@"
         ;;
     query)
         if [ "${2:-}" = desktop ] || [ "${2:-}" = windows ]; then

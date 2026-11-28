@@ -1,5 +1,5 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
-(use-modules (minde control-client) (srfi srfi-1) (srfi srfi-13))
+(use-modules (minde control-client) (ice-9 textual-ports) (srfi srfi-1) (srfi srfi-13))
 (define failures 0)
 (define (check name value)
   (unless value (set! failures (+ failures 1)) (format #t "FAIL: ~a~%" name)))
@@ -87,5 +87,69 @@
                           (emit-reply '(ok ((session . "started") (windows . #(#t))))
                                       'desktop #:mode 'json)))
                  (display "projection unexpectedly succeeded"))))))))
+
+(define (run-call-without-event-socket options exchanges)
+  (let* ((directory (mkdtemp (string-copy "/tmp/minde-client-XXXXXX")))
+         (path (string-append directory "/minde-ipc.sock"))
+         (listener (socket AF_UNIX SOCK_STREAM 0))
+         (server #f))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (bind listener AF_UNIX path)
+        (listen listener 4)
+        (force-output)
+        (set! server (primitive-fork))
+        (when (zero? server)
+          (alarm 5)
+          (primitive-exit
+           (catch #t
+             (lambda ()
+               (for-each
+                (lambda (exchange)
+                  (let ((client (car (accept listener))))
+                    (unless (equal? (read-one-datum (get-string-all client)) (car exchange))
+                      (error "unexpected request"))
+                    (display (cdr exchange) client)
+                    (close-port client)))
+                exchanges)
+               0)
+             (lambda _ 1))))
+        (let* ((stdout (open-output-string))
+               (stderr (open-output-string))
+               (status
+                (with-output-to-port stdout
+                  (lambda ()
+                    (with-error-to-port stderr
+                      (lambda ()
+                        (control-client-main
+                         (append (list path "call" "focus-window!" "((window . 42))"
+                                       "--wait" "--request-id" "test:17" "--timeout-ms" "700")
+                                 options)))))))
+               (server-status (cdr (waitpid server))))
+          (set! server #f)
+          (check "expected call exchanges arrived" (equal? 0 (status:exit-val server-status)))
+          (list status (get-output-string stdout) (get-output-string stderr))))
+      (lambda ()
+        (when server (kill server SIGKILL) (waitpid server))
+        (close-port listener)
+        (when (file-exists? path) (delete-file path))
+        (rmdir directory)))))
+
+(define submission '(perform-action! 'focus-window! '((window . 42)) #:request-id "test:17"))
+(define status-query '(action-status "test:17" #:session "test"))
+(let* ((pending "(ok ((session . \"test\") (request-id . \"test:17\") (status . pending)))")
+       (applied "(ok ((session . \"test\") (request-id . \"test:17\") (status . applied)))")
+       (result (run-call-without-event-socket
+                '("--scheme") `((,submission . ,pending) (,status-query . ,pending) (,status-query . ,applied)))))
+  (check "call wait falls back to polling without an event socket" (equal? (car result) 0))
+  (check "call wait returns only the terminal receipt" (equal? (cadr result) (string-append applied "\n"))))
+
+(let ((result (run-call-without-event-socket '() `((,submission . "")))))
+  (check "call wait reports a lost submission reply as transport failure" (equal? (car result) 3))
+  (check "human transport diagnostics retain the explicit receipt ID"
+         (string-contains (caddr result) "request-id \"test:17\""))
+  (check "human transport diagnostics retain the receipt session"
+         (string-contains (caddr result) "session \"test\"")))
 
 (if (zero? failures) (display "control-client-test: all checks passed\n") (exit 1))

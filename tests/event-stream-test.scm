@@ -2,7 +2,7 @@
 ;;; Event push serialization, sanitization and lock-privacy filtering
 ;;; (scheme/event-stream.scm).
 
-(use-modules (ice-9 rdelim) (minde control))
+(use-modules (ice-9 rdelim) (rnrs bytevectors) (minde control))
 
 ;; ipc-writable-datum lives in ipc-reply.scm; event-stream.scm reuses it for
 ;; the writable-data guarantee. wm-log is a Rust gsubr at runtime; stub it so
@@ -72,6 +72,14 @@
   (check "ordinary scalar payload preserves the writer's exact output"
          (string=? (event->line 'message args #f)
                    (call-with-output-string (lambda (port) (write (cons 'message args) port))))))
+
+(for-each
+ (lambda (datum)
+   (check "common events retain Guile's exact wire encoding"
+          (string=? (event->line (car datum) (cdr datum) #f) (object->string datum))))
+ '((focus-window 42) (focus-window #f) (focus-window #nil) (destroy-window 6)
+   (new-window 42 "title" "example.app") (new-window 42 "雪 \"title\"\n" "example\\app")
+   (focus-group " I ") (message "notice") (message "\x7f")))
 
 (let ((args (list (make-string (- %ipc-reply-max-chars 1) #\x)
                   (make-string %ipc-reply-max-chars #\x)
@@ -158,6 +166,74 @@
        (and (not (wm-events-active?)) (= (length %published) 1)))
 (check "mirrored line parses to the event datum"
        (equal? (parse-line (car %published)) '(new-window 1 "t" "a")))
+
+(define (cached-event line)
+  (let ((index ((@@ (minde control) event-cache-index) line)))
+    (and index ((@@ (minde control) event-cache-ref) index line))))
+
+(let* ((title (string-copy "Original title"))
+       (data (vector (list 1 2) (u8-list->bytevector '(3 4))))
+       (expected '(new-window 19 "Original title" "example.app" #((1 2) #vu8(3 4)))))
+  (minde-mirror-event 'new-window (list 19 title "example.app" data))
+  (let ((line (car %published)))
+    (set! %journal (list (list 1 (string-copy line))))
+    (string-set! title 0 #\x)
+    (set-car! (vector-ref data 0) 99)
+    (bytevector-u8-set! (vector-ref data 1) 0 99)
+    (check "publication cached the detached datum under its exact wire line"
+           (equal? (cached-event line) expected))
+    (let* ((replayed (car (replayed-datums (events-since 0))))
+           (returned-data (list-ref replayed 4)))
+      (check "cache replay is insulated from later hook mutations"
+             (equal? replayed expected))
+      (string-set! (list-ref replayed 2) 0 #\z)
+      (set-car! (vector-ref returned-data 0) 100)
+      (bytevector-u8-set! (vector-ref returned-data 1) 0 100)
+      (vector-set! returned-data 0 'changed)
+      (check "replay returns deeply detached hook values"
+             (equal? (replayed-datums (events-since 0)) (list expected))))
+    (set! %immediate-locked? #t)
+    (check "cache hits still redact pre-lock data"
+           (equal? (replayed-datums (events-since 0)) '((new-window 19 "" ""))))
+    (set! %immediate-locked? #f)
+    (check "lock redaction leaves the cached source intact"
+           (equal? (replayed-datums (events-since 0)) (list expected)))))
+
+(let ((large (make-string 4096 #\λ)))
+  (minde-mirror-event 'message (list large))
+  (let ((line (car %published)))
+    (check "oversized hook lines do not enter the cache" (not (cached-event line)))
+    (set! %journal (list (list 1 line)))
+    (check "oversized journal rows still use the reader"
+           (equal? (replayed-datums (events-since 0)) (list (list 'message large))))
+    (check "oversized reader results do not enter the cache" (not (cached-event line)))))
+
+(let ((options (print-options)))
+  (dynamic-wind
+    (lambda () (print-enable 'r7rs-symbols))
+    (lambda ()
+      (minde-mirror-event 'extension (list (string->symbol "two words")))
+      (let ((line (car %published)))
+        (check "alternate symbol encoding goes through the journal reader"
+               (not (cached-event line)))
+        (set! %journal (list (list 1 line)))
+        (check "replay preserves the reader's interpretation of alternate text"
+               (equal? (replayed-datums (events-since 0)) (list (parse-line line))))))
+    (lambda () (print-options options))))
+
+(let ((title (string-copy "title before publication callback"))
+      (publish wm-publish-event))
+  (dynamic-wind
+    (lambda ()
+      (set! wm-publish-event
+            (lambda (line)
+              (publish line)
+              (string-set! title 0 #\X))))
+    (lambda () (minde-mirror-event 'new-window (list 20 title "example.app")))
+    (lambda () (set! wm-publish-event publish)))
+  (let ((line (car %published)))
+    (check "a replacement publisher cannot change the cached payload after encoding"
+           (equal? (cached-event line) (parse-line line)))))
 
 ;; An accepted lock must redact immediately, before locked presentation makes
 ;; suspend safe. Switching this mirror to the confirmed predicate would leak.
