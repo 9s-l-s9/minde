@@ -19,7 +19,12 @@ for executable in minde minde-session minde-cmd minde-msg mindectl mindectl-ipc 
 done
 
 [ "$(od -An -N4 -tx1 "$out/bin/mindectl" | tr -d ' \n')" = 7f454c46 ] || fail "bin/mindectl is not ELF"
-[ "$(readlink "$out/bin/mindectl-ipc")" = mindectl ] || fail "incorrect mindectl-ipc symlink"
+for name in mindectl-ipc minde-a11y minde-browser; do
+    [ "$(readlink "$out/bin/$name")" = mindectl ] || fail "incorrect bin/$name symlink"
+done
+if LC_ALL=C grep -aEir 'python|pygobject' "$out/bin" >/dev/null; then
+    fail "installed executable references Python or PyGObject"
+fi
 
 for file in \
     share/wayland-sessions/minde.desktop \
@@ -59,6 +64,10 @@ EOF
     unset GUIX_ENVIRONMENT GUILE_LOAD_PATH GUILE_LOAD_COMPILED_PATH \
         LD_LIBRARY_PATH LTDL_LIBRARY_PATH MINDE_GUILE MINDE_SCHEME_DIR
     unset MINDE_NO_NATIVE_CTL MINDE_CTL_DELEGATED MINDE_GUILE_CLIENT
+    unset MINDE_ENTRYPOINT
+    "$out/bin/minde-a11y" --help | grep -q 'usage: minde-a11y'
+    "$out/bin/minde-browser" --help | grep -q 'usage: minde-browser'
+    "$out/bin/mindectl" browser --help | grep -q 'usage: minde-browser'
     native=$(printf '["watch"]\n' | "$out/bin/mindectl" batch)
     case $native in *'not available in batch mode'*) ;; *) fail "native batch did not run" ;; esac
     if MINDE_NO_NATIVE_CTL='' "$out/bin/mindectl" batch </dev/null >"$config_dir/forced" 2>&1; then
@@ -73,7 +82,7 @@ EOF
     [ "$(MINDE_GUILE="$config_dir/guile" "$out/bin/mindectl" eval 1)" = interpreter-override ] ||
         fail "installed fallback ignored MINDE_GUILE"
     MINDE_NO_NATIVE_CTL='' "$out/bin/mindectl" check-config "$config_dir/keys.scm"
-    "$out/bin/mindectl" check-config "$config_dir/keys.scm"
+    env -i HOME="$config_dir" PATH="$PATH" "$out/bin/mindectl" check-config "$config_dir/keys.scm"
     printf '(minde-config (version 1) (prefix () "Pritn") (bindings))\n' >"$config_dir/invalid.scm"
     if "$out/bin/mindectl" check-config "$config_dir/invalid.scm" >"$config_dir/error" 2>&1; then
         fail "standalone checker accepted an unknown XKB key"

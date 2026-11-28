@@ -8,7 +8,14 @@ if [ "${1:-}" != --isolated ]; then
     trap 'rm -rf "$bus_runtime"' EXIT
     unset DISPLAY WAYLAND_DISPLAY AT_SPI_BUS_ADDRESS
     export XDG_RUNTIME_DIR="$bus_runtime"
-    dbus-run-session -- sh tests/a11y-e2e.sh --isolated
+    # The development manifest has no interpreter. Add it only to the demo
+    # app's environment when the caller provided GTK bindings without one.
+    if command -v guix >/dev/null && ! python3 -c 'import gi' 2>/dev/null; then
+        dbus-run-session -- guix shell -m manifest.scm python python-pygobject \
+            gtk+@3 at-spi2-core dbus gobject-introspection -- sh tests/a11y-e2e.sh --isolated
+    else
+        dbus-run-session -- sh tests/a11y-e2e.sh --isolated
+    fi
     exit $?
 fi
 . tests/lib/nested-compositor.sh
@@ -32,11 +39,6 @@ tool=$(jq -er '.[] | select(.kind == "cli-tool") | .name' "$out/discovery.json")
 scripts/mindectl help "$tool" --json | jq -e '.windows == "mindectl query windows --json"
     and .start == "mindectl a11y tree WINDOW-ID --depth 4"' >/dev/null
 scripts/mindectl capabilities --json | jq -e --arg name "$tool" '.tools | any(.name == $name)' >/dev/null
-
-# Make a one-shot fallback observable even when its output would match the
-# daemon's. This also detects accidentally running the Guile launcher.
-printf '%s\n' '#!/bin/sh' 'exit 97' >"$out/fallback-helper"
-chmod +x "$out/fallback-helper"
 
 for backend in wayland x11; do
     if [ "$backend" = x11 ]; then
@@ -80,25 +82,11 @@ for backend in wayland x11; do
         LC_ALL=C timeout 18 scripts/minde-a11y "$operation" --window "$id" \
             --ipc-socket "$XDG_RUNTIME_DIR/minde-ipc.sock" "$@"
     }
-    # Compare the direct window-ID path against the original live traversal on
-    # each backend, including scoped uniqueness and a non-ASCII name.
-    MINDE_A11Y_DAEMON=0 MINDE_A11Y_SNAPSHOT=0 helper tree --depth 4 >"$out/$backend-live.json"
-    helper tree --depth 4 >"$out/$backend-auto.json"
-    for _ in $(seq 1 100); do
-        [ -S "$XDG_RUNTIME_DIR/minde/a11y.sock" ] && break
-        sleep 0.05
-    done
-    [ -S "$XDG_RUNTIME_DIR/minde/a11y.sock" ]
-    fallback_status=0
-    MINDE_A11Y_HELPER="$out/fallback-helper" MINDE_A11Y_DAEMON=0 a11y tree --depth 4 || fallback_status=$?
-    [ "$fallback_status" = 97 ]
-    warm_a11y() {
-        MINDE_A11Y_HELPER="$out/fallback-helper" a11y "$@"
-    }
-    warm_a11y tree --depth 4 >"$out/$backend-warm.json"
-    cmp "$out/$backend-live.json" "$out/$backend-auto.json"
-    cmp "$out/$backend-live.json" "$out/$backend-warm.json"
-    warm_a11y find --within-name Geräteeinstellungen --role push-button --name Duplicate \
+    helper tree --depth 4 >"$out/$backend-standalone.json"
+    a11y tree --depth 4 >"$out/$backend-mindectl.json"
+    cmp "$out/$backend-standalone.json" "$out/$backend-mindectl.json"
+    [ ! -e "$XDG_RUNTIME_DIR/minde/a11y.sock" ]
+    helper find --within-name Geräteeinstellungen --role push-button --name Duplicate \
         | jq -e '.ok and .result.name == "Duplicate"' >/dev/null
     if a11y click --role push-button --name Missing >"$out/missing.json" 2>"$out/missing.err"; then
         echo "Missing button unexpectedly accepted" >&2; exit 1
@@ -108,7 +96,7 @@ for backend in wayland x11; do
         echo "Ambiguous button unexpectedly accepted" >&2; exit 1
     fi
     jq -e '.error == "ambiguous"' "$out/duplicate.json"
-    warm_a11y batch >"$out/$backend-batch.json" <<'OPS'
+    a11y batch >"$out/$backend-batch.json" <<'OPS'
 [{"op":"select","role":"combo-box","name":"Model time units","value":"hours"},
  {"op":"set-text","role":"text","name":"Capacity","value":"3"},
  {"op":"inspect","role":"text","name":"Capacity"}]

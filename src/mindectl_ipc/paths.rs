@@ -4,7 +4,7 @@
 //! `src/runtime_dir.rs` derive them.
 
 use std::ffi::OsString;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub fn effective_uid() -> u32 {
@@ -33,25 +33,6 @@ pub fn ipc_socket() -> PathBuf {
 
 pub fn events_socket() -> PathBuf {
     runtime_dir().join("minde-events.sock")
-}
-
-/// Match minde-a11y's lstat checks on both directories and the socket.
-pub fn private_a11y_socket() -> Option<PathBuf> {
-    let root = runtime_dir();
-    let directory = root.join("minde");
-    let socket = directory.join("a11y.sock");
-    let private = |path: &Path, kind: fn(&std::fs::FileType) -> bool| {
-        entry_metadata(path).is_ok_and(|metadata| {
-            kind(&metadata.file_type())
-                && metadata.uid() == effective_uid()
-                && metadata.mode() & 0o077 == 0
-        })
-    };
-    (root.is_absolute()
-        && private(&root, std::fs::FileType::is_dir)
-        && private(&directory, std::fs::FileType::is_dir)
-        && private(&socket, std::fs::FileType::is_socket))
-    .then_some(socket)
 }
 
 /// A private directory owned by the effective user.

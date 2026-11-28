@@ -94,6 +94,7 @@ fn client_command(client: &Path, arguments: &[OsString]) -> Command {
     let mut command = Command::new(client);
     command
         .args(arguments)
+        .env_remove("MINDE_ENTRYPOINT")
         .env("MINDE_NO_NATIVE_CTL", "1")
         .env("MINDE_CTL_DELEGATED", "1");
     command

@@ -810,6 +810,8 @@ pub(crate) fn satisfy_output_captures<R>(
                                         AutomationStatus::Failed
                                     }
                                 };
+                                drop(encoder);
+                                drop(slot);
                                 record_and_publish(token, AutomationOperation::Screenshot, status);
                             });
                             if let Err(error) = spawned {

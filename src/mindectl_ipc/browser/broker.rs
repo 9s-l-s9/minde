@@ -124,7 +124,7 @@ pub fn launch(program: &OsStr, args: &[OsString]) -> Result<(Chromium, File, Fil
     let input = above_four(&input)?;
     let output = above_four(&output)?;
     let mut cmd = Command::new(program);
-    cmd.args(args);
+    cmd.args(args).env_remove("MINDE_ENTRYPOINT");
     // SAFETY: only async-signal-safe dup2 and errno retrieval after fork.
     // Both sources are CLOEXEC and above both destinations.
     unsafe {

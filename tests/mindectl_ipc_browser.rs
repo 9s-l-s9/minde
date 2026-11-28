@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native entry points are exercised directly until CLI dispatch is merged.
+//! Exercise native browser operations against local protocol fixtures.
 #![allow(dead_code)]
-#[path = "../src/mindectl_ipc/a11y.rs"]
+#[path = "../src/mindectl_ipc/a11y/mod.rs"]
 mod a11y;
 #[path = "../src/mindectl_ipc/browser/mod.rs"]
 mod browser;
@@ -292,15 +292,19 @@ fn cdp(conn: TcpStream, state: &Shared) {
             }
             "Page.getFrameTree" => obj!("frameTree"=>obj!("frame"=>obj!("id"=>"main"))),
             "Page.createIsolatedWorld" => {
-                assert_eq!(p, &obj!("frameId"=>"main","worldName"=>"minde-target"));
-                obj!("executionContextId"=>73usize)
+                assert_eq!(string(p, "frameId"), "main");
+                let id = match string(p, "worldName") {
+                    "minde-target" => 73usize,
+                    "minde-browser" => 74usize,
+                    name => panic!("unexpected world {name}"),
+                };
+                obj!("executionContextId"=>id)
             }
             "Page.getLayoutMetrics" => {
                 obj!("cssVisualViewport"=>obj!("zoom"=>Json::Number("1.25".into())))
             }
             "Runtime.evaluate" => {
-                let value = if let Some(ctx) = p.get("contextId") {
-                    assert_eq!(ctx, &73usize.into());
+                let value = if p.get("contextId") == Some(&73usize.into()) {
                     assert!(string(p, "expression").contains("document.hasFocus()"));
                     if s.verify_lock {
                         s.locked = true
@@ -517,7 +521,7 @@ impl Fixture {
             .iter()
             .filter(|(m, p)| {
                 (m == "Runtime.evaluate" || m == "ExecuteScript")
-                    && p.get("contextId").is_none()
+                    && p.get("contextId") != Some(&73usize.into())
                     && p.get("sandbox").is_none()
             })
             .map(|(_, p)| p.clone())
@@ -559,10 +563,33 @@ fn cdp_batch_masking_fragmentation_and_byte_lengths() {
         &Json::Array(vec![text().into(); 2])
     );
     assert_eq!(f.count("Target.attachToTarget"), 1);
-    assert_eq!(f.count("Page.createIsolatedWorld"), 2);
+    assert_eq!(f.count("Page.createIsolatedWorld"), 3);
     assert_eq!(f.page_calls().len(), 2);
     assert!(f.state.lock().unwrap().pongs > 0)
 }
+#[test]
+fn cdp_dom_helpers_use_the_isolated_world_and_eval_uses_the_main_world() {
+    let f = Fixture::setup(false);
+    f.state.lock().unwrap().value = obj!("value"=>true);
+    for (op, args) in [
+        ("find", &["--selector", "#hit"][..]),
+        ("click", &["--selector", "#hit"]),
+        ("fill", &["--selector", "#hit", "--value", "abc"]),
+        ("text", &["--selector", "#hit"]),
+        ("text", &[]),
+        ("eval", &["--expression", "window.pageValue"]),
+    ] {
+        assert_eq!(field(&f.run(op, args), "ok"), &true.into());
+        let calls = f.page_calls();
+        let call = calls.last().unwrap();
+        if op == "eval" {
+            assert!(call.get("contextId").is_none());
+        } else {
+            assert_eq!(field(call, "contextId"), &74usize.into(), "{op}");
+        }
+    }
+}
+
 #[test]
 fn cdp_tabs() {
     let f = Fixture::setup(false);
@@ -1031,7 +1058,7 @@ fn fake_chromium(dir: &Path) {
     let bash = std::str::from_utf8(&sh.stdout).unwrap().trim();
     let path = dir.join("chromium");
     let script = r#"
-[[ "$1" == --remote-debugging-pipe ]] || exit 9
+[[ -z ${MINDE_ENTRYPOINT+x} && "$1" == --remote-debugging-pipe ]] || exit 9
 while IFS= read -r -d '' req <&3; do
   [[ "$req" =~ \"id\":([0-9]+) ]] || exit 10
   printf '{"id":%s,"result":{"targetInfos":[{"targetId":"probe","type":"page","title":"Pipe","url":"about:blank"}]}}\0' "${BASH_REMATCH[1]}" >&4
@@ -1048,6 +1075,7 @@ fn fixture_process(mode: &str, dir: &Path) -> Command {
     )
     .unwrap();
     cmd.args(["--exact", "broker_fixture_process", "--nocapture"])
+        .env("MINDE_ENTRYPOINT", "minde-browser")
         .env("MINDE_TEST_BROWSER_MODE", mode)
         .env("XDG_RUNTIME_DIR", dir)
         .env("PATH", path);
