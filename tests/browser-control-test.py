@@ -40,6 +40,8 @@ class IdentityPeer(socketserver.StreamRequestHandler):
             reply = "#t" if fixture.locked else "#f"
         elif fixture.locked:
             reply = "locked"
+        elif "(desktop-snapshot)" in request:
+            reply = "(" + " ".join(map(str, fixture.windows)) + ")"
         elif not fixture.pid:
             reply = "#f"
         else:
@@ -176,6 +178,7 @@ class BrowserTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.ipc = self.root / "control.sock"
         self.pid = 0
+        self.windows = [7, 12]
         self.title = TITLE
         self.app_id = "chromium"
         self.locked = self.lock_after_eval = False
@@ -228,11 +231,11 @@ class BrowserTest(unittest.TestCase):
         self.addCleanup(child.stdin.close)
         self.pid = child.pid
 
-    def invoke(self, command, *args, batch=None, success=True):
+    def invoke(self, command, *args, batch=None, success=True, target=True):
         env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
                    MINDE_A11Y_DAEMON="0", AT_SPI_BUS_ADDRESS="unix:path=" + str(self.root / "unused"))
-        process = subprocess.run([sys.executable, str(HELPER), command, "--window", "7",
-                                  "--ipc-socket", str(self.ipc), *args], env=env,
+        process = subprocess.run([sys.executable, str(HELPER), command, "--ipc-socket", str(self.ipc),
+                                  *(["--window", "7"] if target else []), *args], env=env,
                                  input=json_bytes(batch) if batch is not None else b"",
                                  timeout=8, capture_output=True)
         self.assertEqual(process.returncode == 0, success, (process.stdout, process.stderr))
@@ -382,7 +385,7 @@ while True:
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                    XDG_RUNTIME_DIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
                    MINDE_A11Y_DAEMON="0", AT_SPI_BUS_ADDRESS="unix:path=" + str(self.root / "unused"))
-        proc = subprocess.Popen([sys.executable, str(HELPER), "broker", "--chromium",
+        proc = subprocess.Popen([str(HELPER.with_name("mindectl")), "browser", "broker", "--chromium",
                                  "--user-data-dir", str(self.root / "browser-profile"),
                                  "--", "--headless"], env=env, start_new_session=True,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -413,6 +416,24 @@ while True:
         self.title = "Pipe"
         self.assertEqual(self.invoke("tabs")["result"], [
             {"id": "probe", "url": "about:blank", "title": "Pipe"}])
+
+    def test_surface_window_arguments_and_enumeration(self):
+        self.browser()
+        for args in (("7",), ("7", "--json"), ("--window", "7")):
+            with self.subTest(args=args):
+                rows = self.invoke("surfaces", *args, target=False)["result"]
+                self.assertEqual([row["name"] for row in rows], ["native", "cdp", "a11y", "visual"])
+        for args in ((), ("--json",)):
+            with self.subTest(args=args):
+                result = self.invoke("surfaces", *args, target=False)["result"]
+                self.assertEqual([entry["window"] for entry in result], self.windows)
+                for entry in result:
+                    command = entry["surfaces"][1]["command"]
+                    self.assertEqual(command[command.index("--window") + 1], str(entry["window"]))
+        self.windows.clear()
+        self.assertEqual(self.invoke("surfaces", target=False)["result"], [])
+        self.locked = True
+        self.assertEqual(self.invoke("surfaces", target=False, success=False)["error"], "locked")
 
     def test_ordered_surfaces_with_commands(self):
         self.browser()

@@ -113,7 +113,6 @@
             (setenv "MINDE_GUILE" (string-append directory "/guard-guile"))
             (setenv "MINDE_TEST_SOCKET" socket-path))
           (setenv "XDG_STATE_HOME" directory)
-          (setenv "MINDE_NO_NATIVE_CTL" "1")
           (setenv "GUILE_AUTO_COMPILE" "0")
           (when status-text (setenv "MINDE_STATUS_PATH" status-path))
           (when locale (setenv "LC_ALL" locale))
@@ -185,9 +184,32 @@
      (test-equal "fallback IPC response" "3\n" (vector-ref result 1))
      (test-equal "fallback IPC reaches the owned listener" '("(+ 1 2)") (sent result))))
  '(missing empty))
+(for-each
+ (lambda (args)
+   (let ((result (run-client (cons "surfaces" args) '("(ok locked)"))))
+     (test-equal "surface lookup checks the requested window" 1 (vector-ref result 0))
+     (test-equal "surface lookup reports the lock" "locked" (ref (json result) "error"))
+     (test-assert "window option and positional argument select one window"
+       (string-contains (car (sent result)) "(wm-window-title 42)"))))
+ '(("42") ("42" "--json") ("--window" "42")))
+(for-each
+ (lambda (args)
+   (let ((result (run-client (cons "surfaces" args) '("(ok ())"))))
+     (test-equal "surface enumeration exits successfully" 0 (vector-ref result 0))
+     (test-equal "empty desktop has no surfaces" #() (ref (json result) "result"))
+     (test-assert "surface enumeration queries the desktop"
+       (string-contains (car (sent result)) "(desktop-snapshot)"))))
+ '(() ("--json")))
+(let ((result (run-client '("browser" "--help") '())))
+  (test-equal "browser help succeeds" 0 (vector-ref result 0))
+  (test-assert "browser help describes broker mode" (string-contains (vector-ref result 1) "broker")))
+(let ((result (run-client '("browser" "status" "42") '("(ok locked)"))))
+  (test-equal "browser lookup reports the lock" "locked" (ref (json result) "error"))
+  (test-assert "browser positional ID reaches the compositor"
+    (string-contains (car (sent result)) "(wm-window-title 42)")))
 (let* ((directory (mkdtemp (string-copy "/tmp/minde-report-cli-XXXXXX")))
        (report (string-append directory "/nested/report with spaces"))
-       (state "{\"schema_version\":1,\"focused_window\":null}")
+       (state "{\"schema_version\":1,\n \"title\":\"Über λ\", \"focused_window\":null}")
        (success (format #f "(ok ~s)" state)))
   (dynamic-wind
     (lambda () #t)

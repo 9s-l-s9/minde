@@ -10,7 +10,7 @@ use super::json;
 use super::output::Output;
 use super::paths;
 use super::sexp::{self, Datum, ReadError};
-use super::transport::{self, Verdict, Wake, now_ms};
+use super::transport::{self, TransportError, Verdict, Wake, now_ms};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::fs::FileTypeExt;
@@ -26,11 +26,14 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl search QUERY [--scheme|--json]
        mindectl query desktop|windows [--scheme|--json]
        mindectl request [--scheme|--json]
-       mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--scheme|--json]
+       mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
-       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select WINDOW-ID [OPTIONS]
+       mindectl batch
+       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
+       mindectl browser OP WINDOW-ID [OPTIONS]
+       mindectl surfaces [WINDOW-ID] [--json]
        mindectl repl
        mindectl check-config FILE [--live] [--scheme|--json]
        mindectl query state --json
@@ -401,6 +404,42 @@ fn handler_reply(thrown: &Thrown) -> Datum {
     )
 }
 
+fn valid_allocation(receipt: &Datum) -> bool {
+    receipt.as_list().is_some()
+        && ["request-id", "session"]
+            .iter()
+            .all(|key| matches!(assq(receipt, key), Datum::Str(value) if !value.is_empty()))
+        && matches!(assq(receipt, "revision"), Datum::Int(value) if !value.starts_with('-'))
+}
+
+fn check_action_reply(reply: Datum) -> Datum {
+    if is_error(&reply) {
+        return reply;
+    }
+    let receipt = &reply.as_list().expect("validated ok envelope")[1];
+    if receipt.is_symbol_alist() && assq(receipt, "status").as_sym().is_some() {
+        reply
+    } else {
+        TransportError::new("invalid-reply", "invalid action receipt", true).datum()
+    }
+}
+
+fn pending(reply: &Datum) -> bool {
+    !is_error(reply)
+        && matches!(
+            assq(&payload(reply), "status").as_sym(),
+            Some("pending" | "ready")
+        )
+}
+
+fn transport_error(reply: &Datum) -> bool {
+    is_error(reply)
+        && reply
+            .as_list()
+            .and_then(|items| items.get(5))
+            .is_some_and(|meta| assq(meta, "stage").is_sym("transport"))
+}
+
 /// Adds `(request-id . ID) (session . S)` to an error reply's metadata, as
 /// the Scheme does; replies without metadata stay as they are.
 fn with_recovery(reply: Datum, options: &Options) -> Datum {
@@ -569,7 +608,7 @@ impl Client<'_> {
         };
         // A failing projection here would be uncaught in Guile; nothing
         // better exists than the exit status.
-        let _ = self.emit_reply(&handler_reply(thrown), "raw", mode, false);
+        let _ = self.emit_reply(&handler_reply(thrown), "raw", mode, false, false);
         2
     }
 
@@ -604,8 +643,8 @@ impl Client<'_> {
     }
 
     /// `ipc-request`, with the exchange kept for a possible replay.
-    fn exchange(&mut self, expression: &str, timeout_ms: i64) -> Result<Datum, Abort> {
-        let response = transport::request(&self.ipc, expression, timeout_ms);
+    fn exchange_until(&mut self, expression: &str, deadline: i64) -> Result<Datum, Abort> {
+        let response = transport::request_until(&self.ipc, expression, deadline);
         match response.raw {
             Some(reply) => self.recorded.push(Exchange {
                 request: expression.as_bytes().to_vec(),
@@ -628,9 +667,8 @@ impl Client<'_> {
 
     /// `request-before-deadline`.
     fn request_before_deadline(&mut self, expression: &str, deadline: i64) -> Result<Datum, Abort> {
-        let remaining = deadline - now_ms();
-        if remaining > 0 {
-            self.exchange(expression, remaining)
+        if now_ms() < deadline {
+            self.exchange_until(expression, deadline)
         } else {
             Ok(transport::expired_before_sending().datum())
         }
@@ -643,6 +681,7 @@ impl Client<'_> {
         kind: &str,
         mode: Mode,
         backtrace: bool,
+        recovery: bool,
     ) -> Result<i32, Abort> {
         let failed = is_error(reply);
         let items = reply.as_list().ok_or(Abort::Throw(Thrown::Other))?;
@@ -673,17 +712,24 @@ impl Client<'_> {
                 sexp::display(&items[3], &mut line);
                 line.push('\n');
                 self.put(true, &line)?;
+                if recovery && transport_error(reply) {
+                    let id = assq(&items[5], "request-id");
+                    if !id.is_false() {
+                        let mut line = format!("mindectl: request-id {}", written(&id));
+                        let session = assq(&items[5], "session");
+                        if !session.is_false() {
+                            line.push_str(&format!(", session {}", written(&session)));
+                        }
+                        self.put(true, &format!("{line}\n"))?;
+                    }
+                }
                 if backtrace && let Datum::Str(trace) = &items[4] {
                     self.put(true, trace)?;
                 }
             }
         }
         Ok(if failed {
-            if items.len() > 5 && assq(&items[5], "stage").is_sym("transport") {
-                3
-            } else {
-                1
-            }
+            if transport_error(reply) { 3 } else { 1 }
         } else if kind == "action" && assq(&items[1], "status").is_sym("error") {
             1
         } else {
@@ -738,7 +784,13 @@ impl Client<'_> {
             }
             _ => {
                 let reply = self.request_command(command, &args, &mut options)?;
-                self.emit_reply(&reply, kind, mode, backtrace)
+                self.emit_reply(
+                    &reply,
+                    kind,
+                    mode,
+                    backtrace,
+                    options.get("--wait").is_some(),
+                )
             }
         }
     }
@@ -761,16 +813,6 @@ impl Client<'_> {
             .number("--timeout-ms")
             .map_or(default_timeout, |value| value as i64);
         let deadline = now_ms() + timeout;
-        let call = if command == "call" {
-            Some(parse_call(args)?)
-        } else {
-            None
-        };
-        let expression = if call.is_none() && command != "wait" {
-            Some(build_expression(command, args, options)?)
-        } else {
-            None
-        };
         let mut wake = Wake::new();
         if command == "wait" {
             let &[id] = args else {
@@ -779,83 +821,119 @@ impl Client<'_> {
             let id = sexp::string(id).ok_or(Abort::Unsure)?;
             let expression = status_expression(&id, options.get("--session"));
             wake.connect(&self.ipc, deadline);
-            return self.observe(&expression, deadline, &mut wake);
+            return self.observe(&expression, deadline, &mut wake, None);
         }
+        if command != "call" {
+            return self
+                .request_before_deadline(&build_expression(command, args, options)?, deadline);
+        }
+
+        let call = parse_call(args)?;
         if waiting {
             wake.connect(&self.ipc, deadline);
         }
-        let allocation = if call.is_some() && options.get("--request-id").is_none() {
-            Some(self.request_before_deadline("(new-action-request)", deadline)?)
-        } else {
-            None
-        };
-        if let Some(receipt) = allocation.as_ref().filter(|reply| !is_error(reply)) {
-            let receipt = payload(receipt);
-            options.push("--request-id", assq(&receipt, "request-id"));
-            if options.get("--session").is_none() {
-                options.push("--session", assq(&receipt, "session"));
+        if options.get("--request-id").is_none() {
+            let allocation = self.request_before_deadline("(new-action-request)", deadline)?;
+            if is_error(&allocation) {
+                return Ok(allocation);
             }
-            if options.get("--revision").is_none() {
-                options.push("--revision", assq(&receipt, "revision"));
+            let receipt = payload(&allocation);
+            if waiting && !valid_allocation(&receipt) {
+                return Ok(TransportError::new(
+                    "invalid-reply",
+                    "invalid action request allocation",
+                    false,
+                )
+                .datum());
+            }
+            for (option, field) in [
+                ("--request-id", "request-id"),
+                ("--session", "session"),
+                ("--revision", "revision"),
+            ] {
+                if options.get(option).is_none() {
+                    options.push(option, assq(&receipt, field));
+                }
             }
         }
-        let mut reply = match allocation {
-            Some(reply) if is_error(&reply) => reply,
-            _ => {
-                let text = match (&call, expression) {
-                    (Some(call), _) => call_expression(call, options),
-                    (None, expression) => expression.unwrap_or_default(),
-                };
-                self.request_before_deadline(&text, deadline)?
+        let mut reply = self.request_before_deadline(&call_expression(&call, options), deadline)?;
+        if waiting {
+            reply = check_action_reply(reply);
+            let submitted_pending = pending(&reply);
+            if submitted_pending {
+                let receipt = payload(&reply);
+                for (option, field) in [("--request-id", "request-id"), ("--session", "session")] {
+                    let value = assq(&receipt, field);
+                    if !value.is_false() {
+                        options.push(option, value);
+                    }
+                }
             }
-        };
-        if call.is_some() && is_error(&reply) && options.get("--request-id").is_some() {
+            if options.get("--session").is_none()
+                && let Some(Datum::Str(id)) = options.get("--request-id")
+                && let Some((session, _)) = id.rsplit_once(':')
+                && !session.is_empty()
+            {
+                options.push("--session", Datum::Str(session.into()));
+            }
+            if submitted_pending && let Some(id) = options.get("--request-id") {
+                let expression = status_expression(id, options.get("--session"));
+                return self.observe(&expression, deadline, &mut wake, Some(options));
+            }
+        }
+        if is_error(&reply) && options.get("--request-id").is_some() {
             reply = with_recovery(reply, options);
-        }
-        if waiting
-            && !is_error(&reply)
-            && matches!(
-                assq(&payload(&reply), "status").as_sym(),
-                Some("pending" | "ready")
-            )
-            && let Some(id) = options.get("--request-id")
-        {
-            let expression = status_expression(id, options.get("--session"));
-            reply = self.observe(&expression, deadline, &mut wake)?;
-            if is_error(&reply) {
-                reply = with_recovery(reply, options);
-            }
         }
         Ok(reply)
     }
 
-    /// The observation loop of `wait-for-action`: status queries, with
-    /// event wakeups or bounded polling in between. Expiry never cancels
-    /// the action.
+    /// Observe a submitted call under its original deadline. Standalone wait
+    /// retains its own per-query cap and diagnostics.
     fn observe(
         &mut self,
         expression: &str,
         deadline: i64,
         wake: &mut Wake,
+        submitted: Option<&Options>,
     ) -> Result<Datum, Abort> {
+        let timeout = || match submitted {
+            Some(options) => with_recovery(
+                TransportError::new(
+                    "observation-timeout",
+                    "Action observation deadline exceeded. The action may still complete.",
+                    true,
+                )
+                .datum(),
+                options,
+            ),
+            None => transport::observation_timeout().datum(),
+        };
         let mut delay = 50;
         loop {
-            let remaining = (deadline - now_ms()).max(1);
-            let reply = self.exchange(expression, remaining.min(2000))?;
-            let pending = !is_error(&reply)
-                && matches!(
-                    assq(&payload(&reply), "status").as_sym(),
-                    Some("pending" | "ready")
-                );
-            if !pending {
+            let reply = if let Some(options) = submitted {
+                let reply = check_action_reply(self.request_before_deadline(expression, deadline)?);
+                if transport_error(&reply) {
+                    let fields = reply.as_list().expect("validated error envelope");
+                    if fields[1].is_sym("timeout") {
+                        return Ok(timeout());
+                    }
+                    let error = TransportError::reply(fields[1].clone(), fields[3].clone(), true);
+                    return Ok(with_recovery(error, options));
+                }
+                reply
+            } else {
+                let now = now_ms();
+                self.exchange_until(expression, deadline.clamp(now + 1, now + 2000))?
+            };
+            if !pending(&reply) {
                 return Ok(reply);
             }
             if now_ms() >= deadline {
-                return Ok(transport::observation_timeout().datum());
+                return Ok(timeout());
             }
             let event = wake.await_event(&self.ipc, deadline, delay);
             if now_ms() >= deadline {
-                return Ok(transport::observation_timeout().datum());
+                return Ok(timeout());
             }
             delay = if event { 50 } else { 1000.min(delay * 2) };
         }
@@ -885,7 +963,7 @@ impl Client<'_> {
                     written(&session)
                 )
             };
-            let reply = self.exchange(&expression, 2000)?;
+            let reply = self.exchange_until(&expression, now_ms() + 2000)?;
             if is_error(&reply) {
                 let mut line = String::from("mindectl watch: ");
                 if let Some(code) = reply.as_list().and_then(|items| items.get(1)) {
@@ -956,9 +1034,9 @@ impl Client<'_> {
     }
 
     fn state_request(&mut self) -> Result<i32, Abort> {
-        let reply = self.exchange("(current-state-json)", 2000)?;
+        let reply = self.exchange_until("(current-state-json)", now_ms() + 2000)?;
         if is_error(&reply) {
-            return self.emit_reply(&reply, "raw", Mode::Human, false);
+            return self.emit_reply(&reply, "raw", Mode::Human, false, false);
         }
         let mut text = String::new();
         sexp::display(&payload(&reply), &mut text);

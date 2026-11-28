@@ -14,7 +14,7 @@ fail() {
     exit 1
 }
 
-for executable in minde minde-session minde-cmd minde-msg mindectl minde-agent minde-a11y; do
+for executable in minde minde-session minde-cmd minde-msg mindectl mindectl-ipc minde-agent minde-a11y minde-browser; do
     [ -x "$out/bin/$executable" ] || fail "missing executable bin/$executable"
 done
 

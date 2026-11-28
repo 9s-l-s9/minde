@@ -70,8 +70,13 @@ check-control: compile-scheme
 	$(GUILE) tests/message-cli-test.scm
 	$(GUILE) tests/control-transport-test.scm
 	$(GUILE) tests/control-cli-test.scm
+	@if [ -z "$${MINDE_NO_NATIVE_CTL+x}$${MINDE_GUILE+x}" ] && \
+	    { [ -x scripts/mindectl-ipc ] || [ -x target/release/mindectl-ipc ] || [ -x target/debug/mindectl-ipc ]; }; then \
+		MINDE_NO_NATIVE_CTL=1 $(GUILE) tests/control-cli-test.scm; \
+	fi
 	$(GUILE) tests/control-agent-test.scm
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/a11y-selector-test.py
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/browser-control-test.py
 
 check-control-e2e:
 	sh tests/control-e2e.sh

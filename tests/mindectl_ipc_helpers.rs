@@ -75,6 +75,7 @@ fn mctl(dir: &Dir) -> Command {
     for name in [
         "MINDE_GUILE_CLIENT",
         "MINDE_A11Y_DAEMON",
+        "MINDE_A11Y_SNAPSHOT",
         "MINDE_A11Y_HELPER",
         "MINDE_CTL_DELEGATED",
         "MINDE_NO_NATIVE_CTL",
@@ -131,7 +132,9 @@ fn private_a11y_dir(dir: &Dir) -> PathBuf {
 /// Serves one connection on `minde/a11y.sock`: records the request, writes
 /// REPLY and closes. None when nobody connected within five seconds.
 fn daemon_mock(dir: &Dir, reply: Vec<u8>) -> JoinHandle<Option<Vec<u8>>> {
-    let listener = UnixListener::bind(private_a11y_dir(dir).join("a11y.sock")).unwrap();
+    let path = private_a11y_dir(dir).join("a11y.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
         let start = Instant::now();
@@ -145,6 +148,9 @@ fn daemon_mock(dir: &Dir, reply: Vec<u8>) -> JoinHandle<Option<Vec<u8>>> {
             }
         };
         stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut header = String::new();
         reader.read_line(&mut header).unwrap();
@@ -155,6 +161,11 @@ fn daemon_mock(dir: &Dir, reply: Vec<u8>) -> JoinHandle<Option<Vec<u8>>> {
             .collect();
         let mut body = vec![0; sizes.iter().sum()];
         reader.read_exact(&mut body).unwrap();
+        assert_eq!(
+            reader.read(&mut [0]).unwrap(),
+            0,
+            "request must be half-closed"
+        );
         let _ = stream.write_all(&reply);
         Some([header.into_bytes(), body].concat())
     })
@@ -289,6 +300,12 @@ fn a11y_reaches_the_helper_when_the_daemon_is_unusable() {
         command.env("MINDE_A11Y_DAEMON", "0");
     });
     drop(mock); // times out on its own, nobody connected
+    let dir = Dir::new();
+    let mock = daemon_mock(&dir, reply_frame(0, b"", b""));
+    run(&dir, &|command| {
+        command.env("MINDE_A11Y_SNAPSHOT", "0");
+    });
+    drop(mock);
     // Absent socket.
     let dir = Dir::new();
     private_a11y_dir(&dir);
@@ -299,9 +316,26 @@ fn a11y_reaches_the_helper_when_the_daemon_is_unusable() {
     fs::set_permissions(dir.path("minde"), fs::Permissions::from_mode(0o755)).unwrap();
     run(&dir, &|_| {});
     drop(mock);
+    // Public runtime root, socket permissions, and symlinks are all refused
+    // by the Python client even when the immediate parent looks private.
+    for entry in ["", "minde/a11y.sock"] {
+        let dir = Dir::new();
+        let mock = daemon_mock(&dir, reply_frame(0, b"", b""));
+        fs::set_permissions(dir.path(entry), fs::Permissions::from_mode(0o755)).unwrap();
+        run(&dir, &|_| {});
+        drop(mock);
+    }
+    for entry in ["minde", "minde/a11y.sock"] {
+        let dir = Dir::new();
+        let mock = daemon_mock(&dir, reply_frame(0, b"", b""));
+        fs::rename(dir.path(entry), dir.path("real")).unwrap();
+        std::os::unix::fs::symlink(dir.path("real"), dir.path(entry)).unwrap();
+        run(&dir, &|_| {});
+        drop(mock);
+    }
     // Clean version mismatch.
     let dir = Dir::new();
-    let mock = daemon_mock(&dir, b"MINDE-A11Y-V2 0 0 0\n".to_vec());
+    let mock = daemon_mock(&dir, b"MINDE-A11Y-VERSION-MISMATCH\n".to_vec());
     run(&dir, &|_| {});
     assert!(mock.join().unwrap().is_some(), "the daemon was asked once");
 }
@@ -309,11 +343,17 @@ fn a11y_reaches_the_helper_when_the_daemon_is_unusable() {
 #[test]
 fn a11y_batch_stdin_survives_the_direct_path() {
     let dir = Dir::new();
-    let helper = fake_helper(&dir);
-    let mock = daemon_mock(&dir, b"MINDE-A11Y-V9 x\n".to_vec());
-    let mut child = mctl(&dir)
+    fs::copy(BINARY, dir.path("mindectl-ipc")).unwrap();
+    fs::rename(fake_helper(&dir), dir.path("minde-a11y")).unwrap();
+    let mock = daemon_mock(&dir, b"MINDE-A11Y-BUS-MISMATCH\n".to_vec());
+    let mut child = Command::new(dir.path("mindectl-ipc"))
+        .env("XDG_RUNTIME_DIR", &dir.0)
+        .env_remove("MINDE_A11Y_HELPER")
+        .env_remove("MINDE_A11Y_DAEMON")
+        .env_remove("MINDE_A11Y_SNAPSHOT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .args(["a11y", "batch", "3"])
-        .env("MINDE_A11Y_HELPER", &helper)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -332,7 +372,13 @@ fn a11y_lost_connection_never_reruns_mutating_operations() {
         ("set-text", true),
         ("tree", false),
     ] {
-        for reply in [&b""[..], b"garbage\n", b"MINDE-A11Y-V1 0 5 0\nab"] {
+        for reply in [
+            &b""[..],
+            b"garbage\n",
+            b"MINDE-A11Y-BUS-MISMATCH",
+            b"MINDE-A11Y-V9 x\n",
+            b"MINDE-A11Y-V1 0 5 0\nab",
+        ] {
             let dir = Dir::new();
             let helper = fake_helper(&dir);
             let mock = daemon_mock(&dir, reply.to_vec());
