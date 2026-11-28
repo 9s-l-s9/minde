@@ -10,6 +10,7 @@ import runpy
 import socket
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -135,11 +136,37 @@ class IdentityTest(LocalTest):
         self.assertEqual(json.loads(response.stdout)["error"], "locked")
         self.assertIn("wm-session-locked?", self.server.queries[0])
 
+    def test_socket_parent_is_resolved_in_filesystem_order(self):
+        public = self.runtime / "public"
+        public.mkdir(mode=0o755)
+        child = self.runtime / "child"
+        child.mkdir()
+        (public / "link").symlink_to(child)
+        path = public / "link/../minde-ipc.sock"
+        self.assertEqual(bridge["resolve_identity"](42, path), (23, "Uber"))
+
+    def test_reject_foreign_compositor_peer_before_sending(self):
+        sock = Mock()
+        sock.getsockopt.return_value = struct.pack("=iII", os.getpid(), os.geteuid() + 1, 0)
+        with patch.object(socket, "socket", return_value=contextlib.nullcontext(sock)):
+            with self.assertRaises(bridge["Failure"]) as caught:
+                bridge["ipc_reply"](self.ipc, "(wm-session-locked?)")
+        self.assertEqual(caught.exception.code, "transport")
+        sock.sendall.assert_not_called()
+
+    def test_reject_duplicate_targets(self):
+        for option in ("--window=43", "--ipc-socket=/another.sock"):
+            with self.subTest(option=option):
+                response = self.cli(["tree", *self.wid, option], MINDE_A11Y_DAEMON="0")
+                self.assertEqual(response.returncode, 2, response)
+                self.assertIn(b"only once", response.stderr)
+        self.assertEqual(self.server.queries, [])
+
 
 class BatchTest(LocalTest):
     entry_result = {"role": "text", "name": "Entry", "bounds": None}
 
-    def run_batch(self, ops, target=None):
+    def run_batch(self, ops, target=None, on_click=None, **engine):
         mutations = []
         api = Mock()
         api.init.return_value = 0
@@ -156,6 +183,8 @@ class BatchTest(LocalTest):
             self.assertIs(widget, ok)
             self.assertEqual(index, 0)
             mutations.append(("click", widget.get_name()))
+            if on_click is not None:
+                on_click(entry)
             return True
 
         def set_text(widget, value):
@@ -167,7 +196,7 @@ class BatchTest(LocalTest):
         api.EditableText.set_text_contents.side_effect = set_text
         run = bridge["run_request"]
         stdout = io.StringIO()
-        with patch.dict(run.__globals__, load_atspi=lambda: api), \
+        with patch.dict(run.__globals__, load_atspi=lambda: api, **engine), \
                 patch.dict(os.environ, MINDE_A11Y_SNAPSHOT="0"), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
             code = run(["batch", *(self.wid if target is None else target)], json.dumps(ops).encode())
@@ -187,7 +216,7 @@ class BatchTest(LocalTest):
         code, data, mutations = self.run_batch([{"op": "click", "name": "OK"}],
                                                ["--pid", "23", "--title", "Uber", "--ipc-socket", str(self.ipc)])
         self.assertEqual((code, data, mutations), (0, {"ok": True, "results": [True]}, [("click", "OK")]))
-        self.assertEqual(self.server.queries, ["(wm-session-locked?)"] * 2)
+        self.assertEqual(self.server.queries, ["(wm-session-locked?)"] * 3)
 
     def test_batch_stops_at_first_failure(self):
         code, data, mutations = self.run_batch([
@@ -200,13 +229,48 @@ class BatchTest(LocalTest):
 
     def test_lock_during_batch(self):
         initial = self.server.reply
-        self.server.reply = lambda expr: (initial(expr) if len(self.server.queries) == 1
+        self.server.reply = lambda expr: (initial(expr) if len(self.server.queries) <= 2
                                           else b"(ok locked)\n")
         code, data, mutations = self.run_batch([
             {"op": "find", "name": "Entry"}, {"op": "click", "name": "OK"}])
         self.assertEqual((code, data["ok"], data["failed_index"], data["completed"]),
                          (1, False, 1, [self.entry_result]))
         self.assertFalse(mutations)
+
+    def test_click_then_lock_refuses_inspect(self):
+        def lock(_entry):
+            self.server.reply = lambda _: b"(ok locked)\n"
+
+        code, data, mutations = self.run_batch([
+            {"op": "click", "name": "OK"}, {"op": "inspect", "name": "Entry"}], on_click=lock)
+        self.assertEqual((code, data["error"], data["failed_index"], data["completed"]), (1, "locked", 1, [True]))
+        self.assertEqual(mutations, [("click", "OK")])
+        self.assertEqual(len(self.server.queries), 4)
+
+    def test_mutation_invalidates_snapshot_for_later_reads(self):
+        snapshot = Mock()
+        snapshot.children.return_value = [(0, accessible("Entry", "text"))]
+        make_snapshot = Mock(return_value=snapshot)
+
+        def rename(entry):
+            entry.get_name.return_value = "Edited"
+
+        code, data, _ = self.run_batch([
+            {"op": "tree", "depth": 1}, {"op": "click", "name": "OK"}, {"op": "tree", "depth": 1}],
+            on_click=rename, make_snapshot=make_snapshot)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["results"][0][1]["name"], "Entry")
+        self.assertEqual(data["results"][2][1]["name"], "Edited")
+        make_snapshot.assert_called_once()
+
+    def test_batch_response_limit_retains_completed_mutation(self):
+        operations = [{"op": "click", "name": "OK"}, {"op": "tree"},
+                      {"op": "tree"}, {"op": "click", "name": "OK"}]
+        code, data, mutations = self.run_batch(operations, MAX_BODY=340)
+        self.assertEqual((code, data["error"]["code"], data["failed_index"]), (1, "response-too-large", 2))
+        self.assertEqual(len(data["completed"]), 2)
+        self.assertIs(data["completed"][0], True)
+        self.assertEqual(mutations, [("click", "OK")])
 
 
 class DaemonTest(LocalTest):
@@ -281,6 +345,39 @@ class DaemonTest(LocalTest):
         self.assertEqual((status, stdout), (2, b""))
         self.assertIn(b"--bad-option", stderr)
         self.assertEqual(self.wire(["batch", *self.wid], b"[]")[0], 0)
+
+    def test_foreign_peer_rejected_before_reading_matching_bus(self):
+        conn = Mock()
+        conn.getsockopt.return_value = struct.pack("=iII", os.getpid(), os.geteuid() + 1, 0)
+        handle = bridge["handle_connection"]
+        same_bus = Mock(return_value=True)
+        with patch.dict(handle.__globals__, same_bus=same_bus):
+            with self.assertRaises(PermissionError):
+                handle(conn)
+        conn.makefile.assert_not_called()
+        same_bus.assert_not_called()
+
+    def test_daemon_caps_total_response_body_bytes(self):
+        handle = bridge["handle_connection"]
+        bus = self.env["AT_SPI_BUS_ADDRESS"].encode()
+
+        def oversized(*args, **kwargs):
+            print("o" * 120)
+            print("é" * 30, file=sys.stderr)
+            return 0
+
+        with contextlib.ExitStack() as stack:
+            server, client = map(stack.enter_context, socket.socketpair())
+            client.settimeout(1)
+            client.sendall(f"MINDE-A11Y-V1 4 0 {len(bus)}\n".encode() + bus + b"tree")
+            with patch.dict(os.environ, self.env), patch.dict(handle.__globals__, run_request=oversized, MAX_BODY=150):
+                handle(server)
+                reply = stack.enter_context(client.makefile("rb"))
+                status, out, err = bridge["sizes"](reply.readline(), response=True)
+                self.assertEqual((status, err), (1, 0))
+                data = json.loads(reply.read(out))
+                self.assertEqual((data["error"]["code"], data["completed"]), ("response-too-large", []))
+                self.assertEqual(bridge["sizes"](b"MINDE-A11Y-V1 3 100 50\n", response=True), (3, 100, 50))
 
     def test_stale_socket_duplicate_daemon_and_idle_exit(self):
         self.path.parent.mkdir(mode=0o700)
@@ -383,6 +480,7 @@ class SnapshotTest(unittest.TestCase):
         self.app.get_process_id.return_value = 23
         self.api = SimpleNamespace(init=lambda: 0,
                                    get_desktop=lambda _: accessible("desk", "desktop", self.app),
+                                   Cache=SimpleNamespace(NONE=0),
                                    Role=Role, role_get_name=lambda r: Role(r).name.lower(),
                                    StateType=SimpleNamespace(MANAGES_DESCENDANTS=31, DEFUNCT=6, STALE=27))
         self.args = SimpleNamespace(operation="tree", pid=23, title="Properties",
@@ -417,6 +515,38 @@ class SnapshotTest(unittest.TestCase):
         with self.assertRaises(bridge["Failure"]) as caught:
             self.tree(self.rows)
         self.assertEqual(caught.exception.code, "not-found")
+
+    def test_mutation_requires_live_widget_and_scope_uniqueness(self):
+        self.args.operation = "click"
+        self.args.name, self.args.role = "Übersicht", None
+        duplicate = SnapshotNode("other", Role.LABEL, "Übersicht")
+        self.panel.kids = [self.leaf, duplicate]
+        self.api.Action = Mock()
+        for scope in (None, "Section"):
+            with self.subTest(scope=scope):
+                if scope is not None:
+                    self.panel.kids = [self.leaf]
+                    self.window.kids = [self.panel, SnapshotNode("other-panel", Role.PANEL, scope)]
+                    self.args.within_name = scope
+                with self.assertRaises(bridge["Failure"]) as caught:
+                    self.tree(self.rows)
+                self.assertEqual(caught.exception.code, "ambiguous")
+        self.app.set_cache_mask.assert_called_with(self.api.Cache.NONE)
+        self.api.Action.do_action.assert_not_called()
+
+    def test_cached_miss_and_ambiguity_retry_live(self):
+        self.args.operation = "find"
+        self.args.name, self.args.role = "Fresh", None
+        self.leaf.name = "Fresh"
+        self.leaf.get_component_iface = lambda: None
+        self.assertEqual(self.tree(self.rows)["name"], "Fresh")
+
+        other = SnapshotNode("other", Role.LABEL, "Fresh")
+        self.panel.kids = [self.leaf, other]
+        rows = [self.window.row("/app", 0), self.panel.row("/frame", 0),
+                self.leaf.row("/panel", 0), other.row("/panel", 1)]
+        other.name = "Old"
+        self.assertEqual(self.tree(rows)["name"], "Fresh")
 
     def test_cached_scope_and_depth(self):
         self.args.within_name = "Section"

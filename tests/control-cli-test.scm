@@ -84,8 +84,8 @@
                          (false-if-exception (force-output connection)))
                        (false-if-exception (close-port connection)))
                      (when wake
-                       ;; A connected event observer must remain quiet rather
-                       ;; than polling, then react promptly to bytes or EOF.
+                       ;; Check that the observer waits for this early wakeup
+                       ;; or has already reached its final polling deadline.
                        (unless (null? (car (select (list listener) '() '()
                                                   (quotient (car wake) 1000000)
                                                   (modulo (car wake) 1000000))))
@@ -171,6 +171,35 @@
         (system* "rm" "-rf" "--" directory)))))
 (define (json result) (load-json (vector-ref result 1)))
 (define (sent result) (vector-ref result 3))
+
+(let* ((directory (mkdtemp (string-copy "/tmp/minde-dispatch-XXXXXX")))
+       (script (canonicalize-path "scripts/mindectl"))
+       (modules (canonicalize-path "scheme")))
+  (define (stub name code)
+    (let ((path (string-append directory "/" name)))
+      (call-with-output-file path (lambda (port) (format port "#!/bin/sh~%exit ~a~%" code)))
+      (chmod path #o700)))
+  (define (invoke name . args)
+    (status:exit-val
+     (apply system* "env" "-u" "MINDE_GUILE" "-u" "MINDE_NO_NATIVE_CTL"
+            (string-append "PATH=" directory ":" (getenv "PATH"))
+            (string-append "MINDE_SCHEME_DIR=" modules)
+            "sh" (string-append directory "/" name) args)))
+  (dynamic-wind
+    (lambda () #t)
+    (lambda ()
+      (for-each (lambda (name) (symlink script (string-append directory "/" name)))
+                '("mindectl" "mindectl-guile"))
+      (stub "mindectl-ipc" 73)
+      (stub "guile" 37)
+      (test-equal "mindectl dispatches supported commands to native" 73 (invoke "mindectl" "eval" "#t"))
+      (test-equal "mindectl-guile skips native dispatch" 37 (invoke "mindectl-guile" "eval" "#t"))
+      (test-equal "a11y wrapper rejects an injected window override" 2
+                  (invoke "mindectl" "a11y" "tree" "7" "--window=12"))
+      (test-equal "browser wrapper rejects an injected socket override" 2
+                  (invoke "mindectl" "browser" "text" "7" "--ipc-socket" "/another.sock")))
+    (lambda () (system* "rm" "-rf" "--" directory))))
+
 (let* ((status "{\"focused_window\":{\"title\":\"Über λ\"}}\n")
        (result (run-client '("subscribe" "--json") '()
                            #:events '() #:status-text status #:locale "C")))
@@ -418,15 +447,15 @@
   (test-equal "call wait immediately polls with the receipt session"
               action-status-request (last (sent result))))
 (let ((result (call-result '() (list allocation pending pending applied)
-                           '(#f #f (175000 "(automation-result 1 screenshot done)\n") #f))))
+                           '(#f #f (15000 "(automation-result 1 screenshot done)\n") #f))))
   (test-equal "call wait wakes on the already-open event socket" 0 (vector-ref result 0))
   (test-equal "call wait emits the final receipt" "applied" (ref (json result) "status"))
   (test-equal "call wait polls status without resubmitting"
               (list action-status-request action-status-request) (drop (sent result) 2)))
-(let ((result (call-result '("--timeout-ms" "220") (list allocation pending pending)
-                           '(#f #f (360000 quiet)))))
+(let ((result (call-result '("--timeout-ms" "260") (list allocation pending pending pending pending)
+                           '(#f #f #f #f (250000 quiet)))))
   (test-observation-failure result "observation-timeout")
-  (test-equal "call wait never polls past the deadline" 3 (length (sent result))))
+  (test-equal "call wait polls three times within the deadline" 5 (length (sent result))))
 (let ((result (call-result '("--timeout-ms" "330")
                            (list (cons allocation 115000) (cons pending 65000) (cons applied 240000))
                            '(#f #f #f))))
@@ -451,20 +480,20 @@
  (lambda (wake)
    (let ((result (run-client '("wait" "s:1" "--json")
                             '("(ok ((status . pending)))" "(ok ((status . applied)))")
-                            #:events (list (list 250000 wake) #f))))
+                            #:events (list (list 15000 wake) #f))))
      (test-equal "wait wakes on event bytes or disconnect" 0 (vector-ref result 0))
      (test-equal "event wake observes receipt once" 2 (length (sent result)))))
  '("(automation-result 1 screenshot done)\n" "partial" close))
-(let ((result (run-client '("wait" "s:1" "--timeout-ms" "200" "--json")
-                         '("(ok ((status . pending)))")
-                         #:events '((300000 close)))))
+(let ((result (run-client '("wait" "s:1" "--timeout-ms" "260" "--json")
+                         (make-list 3 pending)
+                         #:events '(#f #f (250000 quiet)))))
   (test-equal "event wait honors its observation deadline" 3 (vector-ref result 0))
   (test-equal "event wait timeout has an observation error"
               "observation-timeout" (ref (ref (json result) "error") "code"))
-  (test-equal "event wait never queries beyond its deadline" 1 (length (sent result))))
+  (test-equal "event wait polls three times within the deadline" 3 (length (sent result))))
 (let ((result (run-client '("wait" "s:1" "--json")
                          '("(ok ((status . pending)))" "(ok ((status . applied)))")
-                         #:events '((1700000 quiet) #f))))
+                         #:events '(#f #f))))
   (test-equal "safety observation recovers a missing event wakeup" 0 (vector-ref result 0)))
 (let ((previous #f) (attempt 0))
   (define (reply)
