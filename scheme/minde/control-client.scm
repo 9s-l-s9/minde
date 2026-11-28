@@ -87,7 +87,10 @@
 (define* (ipc-request path expression #:key (timeout-ms 2000))
   "One bounded request/response exchange, with no automatic request replay. A lost
 reply after sending is an unknown outcome; timeout does not cancel evaluation."
-  (let ((sock #f) (sent? #f) (deadline (+ (milliseconds) timeout-ms)))
+  (ipc-request-until path expression (+ (milliseconds) timeout-ms)))
+
+(define (ipc-request-until path expression deadline)
+  (let ((sock #f) (sent? #f))
     (catch #t
       (lambda ()
         (let ((request (string->utf8 expression)))
@@ -166,10 +169,12 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
                              "IPC connection failed; inspect receipt before retrying any action"
                              sent?))))))
 
-(define (request-before-deadline path expression deadline)
+(define* (request-before-deadline path expression deadline #:optional (absolute? #f))
   (let ((remaining (- deadline (milliseconds))))
     (if (positive? remaining)
-        (ipc-request path expression #:timeout-ms remaining)
+        (if absolute?
+            (ipc-request-until path expression deadline)
+            (ipc-request path expression #:timeout-ms remaining))
         (transport-error 'timeout "IPC deadline exceeded before sending request" #f))))
 
 (define (quote-datum datum) (list 'quote datum))
@@ -208,7 +213,10 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
 (define (reply-failed? reply kind)
   (or (eq? (car reply) 'error)
       (and (eq? kind 'action) (eq? (assq-ref (cadr reply) 'status) 'error))))
-(define* (emit-reply reply kind #:key (mode 'human) (backtrace? #f))
+(define (transport-error? reply)
+  (and (eq? (car reply) 'error) (> (length reply) 5)
+       (eq? (assq-ref (list-ref reply 5) 'stage) 'transport)))
+(define* (emit-reply reply kind #:key (mode 'human) (backtrace? #f) (recovery? #f))
   "Machine modes keep errors on stdout; diagnostics never contaminate it."
   (cond
    ((eq? mode 'json)
@@ -219,10 +227,16 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
    ((eq? (car reply) 'ok) (write (cadr reply)) (newline))
    (else
     (format (current-error-port) "mindectl: ~a: ~a~%" (cadr reply) (list-ref reply 3))
+    (when (and recovery? (transport-error? reply))
+      (let* ((metadata (list-ref reply 5)) (id (assq-ref metadata 'request-id))
+             (session (assq-ref metadata 'session)))
+        (when id
+          (if session
+              (format (current-error-port) "mindectl: request-id ~s, session ~s~%" id session)
+              (format (current-error-port) "mindectl: request-id ~s~%" id)))))
     (when (and backtrace? (not (string-null? (list-ref reply 4))))
       (display (list-ref reply 4) (current-error-port)))))
-  (cond ((and (eq? (car reply) 'error) (> (length reply) 5)
-              (eq? (assq-ref (list-ref reply 5) 'stage) 'transport)) 3)
+  (cond ((transport-error? reply) 3)
         ((reply-failed? reply kind) 1) (else 0)))
 
 (define (check-configuration path file live? timeout-ms)
@@ -322,6 +336,101 @@ Expiry stops observation, never the action."
                       (loop (if event? 50 (min 1000 (* 2 delay)))))))))))
         (lambda () (close-event-wakeup! wake)))))
 
+(define (pending-action? reply)
+  (and (eq? (car reply) 'ok) (memq (assq-ref (cadr reply) 'status) '(pending ready))))
+
+(define (check-action-reply reply)
+  (if (and (eq? (car reply) 'ok)
+           (let ((receipt (cadr reply)))
+             (not (and (list? receipt)
+                       (every (lambda (field) (and (pair? field) (symbol? (car field)))) receipt)
+                       (symbol? (assq-ref receipt 'status))))))
+      (transport-error 'invalid-reply "invalid action receipt" #t)
+      reply))
+
+(define (with-recovery-receipt reply id session)
+  (append (take reply 5)
+          (list (append (list-ref reply 5) `((request-id . ,id) (session . ,session))))))
+
+(define (session-from-receipt-id id)
+  ;; Server-issued receipt IDs have the form session:counter.
+  (let ((separator (and (string? id) (string-rindex id #\:))))
+    (and separator (> separator 0) (substring id 0 separator))))
+
+(define (observe-called-action path wake deadline id session)
+  (define expression
+    (scheme-string `(action-status ,id ,@(if session (list #:session session) '()))))
+  (define (observation-timeout)
+    (with-recovery-receipt
+     (transport-error 'observation-timeout "Action observation deadline exceeded. The action may still complete." #t)
+     id session))
+  ;; The event connection is already open. Poll once immediately to cover
+  ;; completion before subscriber registration, then wait for event wakeups.
+  (let loop ((delay 50))
+    (let ((reply (check-action-reply (request-before-deadline path expression deadline #t))))
+      (cond
+       ((transport-error? reply)
+        (if (eq? (cadr reply) 'timeout)
+            (observation-timeout)
+            (with-recovery-receipt (transport-error (cadr reply) (list-ref reply 3) #t) id session)))
+       ((not (pending-action? reply)) reply)
+       (else
+        (let ((event? (await-event! wake path deadline delay)))
+          (if (>= (milliseconds) deadline)
+              (observation-timeout)
+              (loop (if event? 50 (min 1000 (* 2 delay)))))))))))
+
+(define (valid-allocation? receipt)
+  (and (list? receipt)
+       (let ((id (assq-ref receipt 'request-id))
+             (session (assq-ref receipt 'session))
+             (revision (assq-ref receipt 'revision)))
+         (and (string? id) (not (string-null? id))
+              (string? session) (not (string-null? session))
+              (exact-integer? revision) (>= revision 0)))))
+
+(define (submit-action path call options deadline wait?)
+  (let* ((explicit-id (option options "--request-id" #f))
+         (allocation (and (not explicit-id)
+                          (request-before-deadline path "(new-action-request)" deadline wait?))))
+    (cond
+     ((and allocation (eq? (car allocation) 'error))
+      (values allocation #f #f))
+     ((and wait? allocation (not (valid-allocation? (cadr allocation))))
+      (values (transport-error 'invalid-reply "invalid action request allocation" #f) #f #f))
+     (else
+      (let* ((receipt (and allocation (cadr allocation)))
+             (id (or explicit-id (assq-ref receipt 'request-id)))
+             (session (or (option options "--session" #f)
+                          (and allocation (assq-ref receipt 'session))))
+             (revision (or (option options "--revision" #f)
+                           (and allocation (assq-ref receipt 'revision))))
+             (expression (call-expression call `(("--session" . ,session)
+                                                 ("--revision" . ,revision)
+                                                 ("--request-id" . ,id)))))
+        (values (request-before-deadline path expression deadline wait?) id session))))))
+
+(define (run-action-call path call options deadline wait?)
+  (define (invoke wake)
+    (call-with-values (lambda () (submit-action path call options deadline wait?))
+      (lambda (submission id session)
+        (let ((reply (if wake (check-action-reply submission) submission)))
+          (cond
+           ((and wake (pending-action? reply))
+            (let* ((receipt (cadr reply)) (id (or (assq-ref receipt 'request-id) id))
+                   (session (or (assq-ref receipt 'session) session (session-from-receipt-id id))))
+              (observe-called-action path wake deadline id session)))
+           ((and id (eq? (car reply) 'error) (> (length reply) 5))
+            (with-recovery-receipt reply id (or session (and wake (session-from-receipt-id id)))))
+           (else reply))))))
+  (if wait?
+      (let ((wake (vector #f 0 #f)))
+        (dynamic-wind
+          (lambda () (connect-event-wakeup! wake path deadline))
+          (lambda () (invoke wake))
+          (lambda () (close-event-wakeup! wake))))
+      (invoke #f)))
+
 (define* (watch-desktop path #:key (mode 'scheme) (count #f) (interval-ms 200))
   "Emit a snapshot, then journal pages. Snapshot's cursor is the handoff;
 advance to each page's watermark, including empty redacted pages. Read-only
@@ -370,7 +479,7 @@ reconnection always obtains a fresh snapshot, never retries an action."
   (let loop ((remaining arguments) (positionals '()) (options '()))
     (match remaining
       (() (values (reverse positionals) options))
-      (((or "--machine" "--scheme" "--json" "--backtrace" "--live") . rest)
+      (((or "--machine" "--scheme" "--json" "--backtrace" "--live" "--wait") . rest)
        (loop rest positionals (acons (car remaining) #t options)))
       (((or "--session" "--revision" "--request-id" "--timeout-ms" "--count") value . rest)
        (let* ((name (car remaining))
@@ -399,7 +508,7 @@ reconnection always obtains a fresh snapshot, never retries an action."
      (let ((name (car entry)))
        (unless (cond
                 ((member name '("--session")) (member command '("call" "wait" "events-since")))
-                ((member name '("--revision" "--request-id")) (string=? command "call"))
+                ((member name '("--revision" "--request-id" "--wait")) (string=? command "call"))
                 ((string=? name "--count") (string=? command "watch"))
                 ((string=? name "--live") (string=? command "check-config"))
                 ((string=? name "--timeout-ms") (not (member command '("watch" "repl"))))
@@ -509,37 +618,20 @@ reconnection always obtains a fresh snapshot, never retries an action."
                ((string=? command "repl")
                 (if (null? args) (repl path) (throw 'client-error "repl accepts no positional arguments")))
                (else
-                  (let* ((deadline (+ (milliseconds) (option options "--timeout-ms" 2000)))
-                         (call (and (string=? command "call") (parse-call args)))
-                         (expression (and (not call) (not (string=? command "wait"))
-                                          (build-control-expression command args options)))
-                         (allocation (and call
-                                          (not (option options "--request-id" #f))
-                                          (request-before-deadline path "(new-action-request)" deadline))))
-                    (when (and allocation (eq? (car allocation) 'ok))
-                      (let ((receipt (cadr allocation)))
-                        (set! options (acons "--request-id" (assq-ref receipt 'request-id) options))
-                        (unless (option options "--session" #f)
-                          (set! options (acons "--session" (assq-ref receipt 'session) options)))
-                        (unless (option options "--revision" #f)
-                          (set! options (acons "--revision" (assq-ref receipt 'revision) options)))))
-                    (let ((reply
-                           (cond
-                            ((and allocation (eq? (car allocation) 'error)) allocation)
-                            ((string=? command "wait")
-                             (unless (= (length args) 1) (throw 'client-error "wait requires a receipt ID"))
-                             (wait-for-action path (car args) #:session (option options "--session" #f)
-                                              #:timeout-ms (option options "--timeout-ms" 10000)))
-                            (else
-                             (request-before-deadline path (if call (call-expression call options) expression)
-                                                      deadline)))))
-                      (when (and call (eq? (car reply) 'error)
-                                 (> (length reply) 5) (option options "--request-id" #f))
-                        (set! reply (append (take reply 5)
-                                            (list (append (list-ref reply 5)
-                                                          `((request-id . ,(option options "--request-id" #f))
-                                                            (session . ,(option options "--session" #f))))))))
-                      (emit-reply reply kind #:mode mode #:backtrace? (option options "--backtrace" #f)))))))))))
+                (let* ((wait? (option options "--wait" #f))
+                       (deadline (+ (milliseconds) (option options "--timeout-ms" (if wait? 10000 2000))))
+                       (reply
+                        (cond
+                         ((string=? command "call")
+                          (run-action-call path (parse-call args) options deadline wait?))
+                         ((string=? command "wait")
+                          (unless (= (length args) 1) (throw 'client-error "wait requires a receipt ID"))
+                          (wait-for-action path (car args) #:session (option options "--session" #f)
+                                           #:timeout-ms (option options "--timeout-ms" 10000)))
+                         (else
+                          (request-before-deadline path (build-control-expression command args options) deadline)))))
+                  (emit-reply reply kind #:mode mode #:backtrace? (option options "--backtrace" #f)
+                              #:recovery? wait?)))))))))
     (lambda (key . args)
       (let* ((validation? (memq key '(client-error read-error)))
              (message (if (eq? key 'client-error) (car args)
