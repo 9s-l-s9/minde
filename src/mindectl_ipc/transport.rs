@@ -5,14 +5,18 @@
 
 use super::paths;
 use super::sexp::{self, Datum, ReadError};
+use std::cell::RefCell;
 use std::ffi::c_int;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const STREAM_HEADER: &[u8] = b"MINDE-IPC-STREAM-V1\n";
+const STREAM_PROBE: &[u8] = b"(quote minde-ipc-stream-v1)";
+const STREAM_PROBE_MS: i64 = 100;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
 
 /// Milliseconds on the monotonic clock, as `(milliseconds)` in the Scheme.
@@ -487,6 +491,152 @@ fn read_bytes(fd: RawFd, cap: usize, deadline: Budget<'_>) -> Result<Vec<u8>, Fa
     Ok(reply)
 }
 
+fn read_frame(fd: RawFd, deadline: Budget<'_>) -> Result<Vec<u8>, Failure> {
+    let mut length = 0;
+    let mut digits = 0;
+    loop {
+        let mut byte = [0u8];
+        read_exact(fd, &mut byte, deadline)?;
+        match byte[0] {
+            b'\n' if digits > 0 => break,
+            b'0'..=b'9' if digits < 7 => {
+                length = length * 10 + usize::from(byte[0] - b'0');
+                if length > MAX_REPLY_BYTES {
+                    return Err(Failure::ReplyTooLarge);
+                }
+                digits += 1;
+            }
+            _ => return Err(Failure::InvalidReply("invalid IPC reply frame length")),
+        }
+    }
+    let mut reply = vec![0; length];
+    read_exact(fd, &mut reply, deadline)?;
+    Ok(reply)
+}
+
+fn read_exact(fd: RawFd, mut buffer: &mut [u8], deadline: Budget<'_>) -> Result<(), Failure> {
+    while !buffer.is_empty() {
+        wait_ready(fd, false, deadline)?;
+        match receive(fd, buffer)? {
+            None => {}
+            Some(0) => return Err(Failure::Other),
+            Some(count) => buffer = &mut buffer[count..],
+        }
+    }
+    Ok(())
+}
+
+fn stream_exchange(
+    fd: RawFd,
+    request: &[u8],
+    deadline: Budget<'_>,
+) -> Result<Vec<u8>, TransportError> {
+    use std::io::Write;
+    let mut frame = Vec::with_capacity(request.len() + 6);
+    writeln!(frame, "{}", request.len()).expect("writing into Vec");
+    frame.extend_from_slice(request);
+    let mut sent = false;
+    let result = send_all(fd, &frame, deadline, &mut sent).and_then(|()| read_frame(fd, deadline));
+    result.map_err(|failure| failure.error(sent))
+}
+
+fn open_batch_stream(path: &Path, deadline: Budget<'_>) -> Result<Option<OwnedFd>, Failure> {
+    check_runtime_directory(path)?;
+    let metadata = paths::entry_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Failure::ConnectFailed
+        } else {
+            Failure::Other
+        }
+    })?;
+    if !metadata.file_type().is_socket() || metadata.uid() != paths::effective_uid() {
+        return Err(Failure::Unsafe);
+    }
+    let socket = connect_socket(path, deadline)?;
+    let fd = socket.as_raw_fd();
+    let probe_deadline = deadline.end.min(now_ms() + STREAM_PROBE_MS).into();
+    // Old servers wait for EOF. Since they receive only the marker and this
+    // inert probe, falling back cannot repeat any user-supplied expression.
+    let supported = send_all(fd, STREAM_HEADER, probe_deadline, &mut false).is_ok()
+        && stream_exchange(fd, STREAM_PROBE, probe_deadline).is_ok_and(|reply| {
+            matches!(
+                reply.as_slice(),
+                b"(ok minde-ipc-stream-v1)" | b"(ok minde-ipc-stream-v1)\n"
+            )
+        });
+    Ok(supported.then_some(socket))
+}
+
+#[derive(Default)]
+struct BatchStream {
+    path: PathBuf,
+    socket: Option<OwnedFd>,
+    legacy: bool,
+}
+
+impl BatchStream {
+    fn exchange(
+        &mut self,
+        path: &Path,
+        request: &[u8],
+        deadline: Budget<'_>,
+    ) -> Result<Vec<u8>, TransportError> {
+        if self.path != path {
+            *self = Self {
+                path: path.to_owned(),
+                ..Self::default()
+            };
+        }
+        if request.len() > MAX_REQUEST_BYTES {
+            return exchange_bytes(path, request, deadline);
+        }
+        if let Some(socket) = self.socket.take() {
+            let result = stream_exchange(socket.as_raw_fd(), request, deadline);
+            match &result {
+                Ok(_) => {
+                    self.socket = Some(socket);
+                    return result;
+                }
+                // A peer that closed the idle connection can be replaced
+                // only if the kernel accepted no part of the request frame.
+                Err(error) if !error.sent && error.code == "connection-failed" => {}
+                Err(_) => return result,
+            }
+        }
+        if !self.legacy {
+            match open_batch_stream(path, deadline).map_err(|failure| failure.error(false))? {
+                Some(socket) => {
+                    let result = stream_exchange(socket.as_raw_fd(), request, deadline);
+                    if result.is_ok() {
+                        self.socket = Some(socket);
+                    }
+                    return result;
+                }
+                None => self.legacy = true,
+            }
+        }
+        exchange_bytes(path, request, deadline)
+    }
+}
+
+thread_local! {
+    // The shared CLI entry point stays unchanged. Only requests made inside
+    // the batch driver opt into persistent IPC. Replay uses exchange_bytes.
+    static BATCH_STREAM: RefCell<Option<BatchStream>> = const { RefCell::new(None) };
+}
+
+pub(super) fn with_batch_stream<T>(run: impl FnOnce() -> T) -> T {
+    struct ResetBatchStream;
+    impl Drop for ResetBatchStream {
+        fn drop(&mut self) {
+            BATCH_STREAM.with(|stream| stream.replace(None));
+        }
+    }
+    BATCH_STREAM.with(|stream| stream.replace(Some(BatchStream::default())));
+    let _reset = ResetBatchStream;
+    run()
+}
+
 pub(super) fn replay_request(fd: RawFd, deadline: Budget<'_>) -> Option<Vec<u8>> {
     read_bytes(fd, MAX_REQUEST_BYTES, deadline).ok()
 }
@@ -497,7 +647,12 @@ pub(super) fn replay_reply(fd: RawFd, bytes: &[u8], deadline: Budget<'_>) -> boo
 
 /// `ipc-request`: one bounded exchange with no replay of its own.
 pub fn request_until(path: &Path, expression: &str, deadline: i64) -> Response {
-    let raw = match exchange_bytes(path, expression.as_bytes(), deadline.into()) {
+    let request = expression.as_bytes();
+    let raw = BATCH_STREAM.with(|stream| match stream.borrow_mut().as_mut() {
+        Some(stream) => stream.exchange(path, request, deadline.into()),
+        None => exchange_bytes(path, request, deadline.into()),
+    });
+    let raw = match raw {
         Ok(raw) => raw,
         Err(error) => {
             return Response {
