@@ -590,6 +590,51 @@
          (vector-map (lambda (e) (assq-ref e 'sequence)) (assq-ref page 'events))
          '#(3 4)))
 
+(let* ((line "(automation-result 507 screenshot done (\"raw result\")) ; Rust row")
+       (index ((@@ (minde control) event-cache-index) line))
+       (cached (lambda () ((@@ (minde control) event-cache-ref) index line))))
+  (set! %journal (list (list 11 line) (list 12 (string-copy line))))
+  (set! %cursor 12)
+  (check "raw journal event starts outside the cache" (cached) #f)
+  (let ((events (assq-ref (events-since 10) 'events)))
+    (check "journal owns sequence even for two identical lines"
+           (vector-map (lambda (event) (assq-ref event 'sequence)) events) '#(11 12))
+    (let ((first-args (assq-ref (vector-ref events 0) 'arguments))
+          (second-args (assq-ref (vector-ref events 1) 'arguments)))
+      (string-set! (car (vector-ref first-args 3)) 0 #\x)
+      (check "identical lines produce independent replay results"
+             second-args '#(507 screenshot done ("raw result")))))
+  (check "valid fallback data is memoized under the raw line including its comment"
+         (cached) '(automation-result 507 screenshot done ("raw result"))))
+
+(set! %journal '((14 "(message \"filtered\")") (15 "malformed-event") (16) (17 #f)))
+(set! %cursor 17)
+(let ((page (events-since 12 #:redact? #t)))
+  (check "replay can filter every journal row" (assq-ref page 'events) '#())
+  (check "a fully filtered replay keeps the Rust watermark" (assq-ref page 'sequence) 17))
+
+(let* ((line "(extension #e1e200)")
+       (index ((@@ (minde control) event-cache-index) line)))
+  (set! %journal (list (list 18 line)))
+  (set! %cursor 18)
+  (check "short raw lines can carry large exact numbers"
+         (assq-ref (vector-ref (assq-ref (events-since 17) 'events) 0) 'arguments)
+         (vector (expt 10 200)))
+  (check "a large number does not amplify cache memory"
+         ((@@ (minde control) event-cache-ref) index line) #f))
+
+(let ((line "(extension #z)"))
+  (set! %journal (list (list 19 line)))
+  (set! %cursor 19)
+  (for-each
+   (lambda (value)
+     (parameterize ((read-hash-procedures
+                     (acons #\z (lambda (char port) value) (read-hash-procedures))))
+       (check "replay with custom reader bindings respects the current parser"
+              (assq-ref (vector-ref (assq-ref (events-since 18) 'events) 0) 'arguments)
+              (vector value))))
+   '(first second)))
+
 ;; Aliases must not execute a mutation, reserve its receipt, or retain bulk
 ;; caller text. A later canonical submission and replay still execute once.
 (for-each
