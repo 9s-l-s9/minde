@@ -503,6 +503,10 @@ fn parse_number(token: &str) -> Result<Datum, ReadError> {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || digits.len() > 4 {
             return Err(ReadError::Exotic);
         }
+        // Guile bounds the exponent before considering even a zero mantissa.
+        if digits.parse::<u16>().map_err(|_| ReadError::Exotic)? > 308 {
+            return Err(ReadError::Exotic);
+        }
         exponent = Some(format!("{sign}{digits}"));
         rest = "";
     }

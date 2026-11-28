@@ -113,8 +113,14 @@ impl Destination {
         &self.path
     }
 
-    pub(crate) fn write_bgra(&self, width: u32, height: u32, pixels: &[u8]) -> io::Result<()> {
-        self.publish(|out| crate::png::write_bgra_compressed(out, width, height, pixels))
+    pub(crate) fn write_bgra(
+        &self,
+        encoder: &mut crate::png::Encoder,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> io::Result<()> {
+        self.publish(|out| encoder.write(out, width, height, pixels))
     }
 
     fn publish(
@@ -196,7 +202,9 @@ mod tests {
         let root = Directory::new("png");
         let target = root.prepare("image.png").unwrap();
         assert!(!target.path().exists());
-        target.write_bgra(1, 1, &[255, 0, 0, 255]).unwrap();
+        target
+            .write_bgra(&mut Default::default(), 1, 1, &[255, 0, 0, 255])
+            .unwrap();
         let bytes = fs::read(target.path()).unwrap();
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert!(bytes.windows(4).any(|v| v == b"IEND"));
@@ -220,7 +228,9 @@ mod tests {
         // A missing level below the link is created, as below a plain root.
         let root = linked.join("minde");
         let target = Destination::prepare_at(&root, &root.join("image.png")).unwrap();
-        target.write_bgra(1, 1, &[255, 0, 0, 255]).unwrap();
+        target
+            .write_bgra(&mut Default::default(), 1, 1, &[255, 0, 0, 255])
+            .unwrap();
         assert!(real.0.join("minde/image.png").is_file());
         // Links below the configured directory remain rejected.
         symlink(&holder.0, root.join("escape")).unwrap();
@@ -268,7 +278,9 @@ mod tests {
         let target = root.prepare("child/image.png").unwrap();
         fs::rename(root.0.join("child"), root.0.join("original")).unwrap();
         symlink(&outside.0, root.0.join("child")).unwrap();
-        target.write_bgra(1, 1, &[0; 4]).unwrap();
+        target
+            .write_bgra(&mut Default::default(), 1, 1, &[0; 4])
+            .unwrap();
         assert!(root.0.join("original/image.png").is_file());
         assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
     }

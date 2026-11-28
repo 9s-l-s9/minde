@@ -28,7 +28,16 @@ mod transport;
 fn main() {
     let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut out = output::Output::direct();
-    let code = cli::run(&arguments, &mut out);
-    let _ = out.flush();
+    let code = if ["MINDE_NO_NATIVE_CTL", "MINDE_GUILE"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        fallback::delegate(&arguments, &mut out)
+    } else {
+        cli::run(&arguments, &mut out)
+    };
+    if let Err(error) = out.flush() {
+        std::process::exit(output::write_error(error));
+    }
     std::process::exit(code);
 }

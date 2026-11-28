@@ -130,6 +130,7 @@ fn exotic_and_invalid() {
         "#,a",
         "[a]",
         "|a|",
+        "0e9999",
         "1e400",
         "1e-400",
         "1d3",
@@ -889,7 +890,15 @@ fn differential_against_guile() {
     }
     let root = option_env!("CARGO_MANIFEST_DIR").unwrap_or(".");
     let dir = std::env::temp_dir().join(format!("mindectl-ipc-sexp-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
     let cases = corpus();
     // Only texts Rust models go to Guile.
     let mut plan = Vec::new();
@@ -986,7 +995,6 @@ fn differential_against_guile() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     eprintln!(
         "differential: {} cases, fast path {fast}, exotic {exotic}, invalid {invalid} ({:.0}% fast)",
         cases.len(),

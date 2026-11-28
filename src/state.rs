@@ -437,6 +437,7 @@ pub struct MindeState {
     next_synthetic_sequence: u64,
     synthetic_keys: Vec<(u64, u32)>,
     synthetic_keymaps: SyntheticKeymaps,
+    keymap_generation: u64,
     unicode_keymaps: crate::unicode_input::UnicodeKeymapCache,
     pub(crate) unicode_stroke: Option<crate::unicode_input::UnicodeStroke>,
     /// Client-only modifier projection for one synthetic chord event. The
@@ -889,6 +890,8 @@ impl MindeState {
             next_synthetic_sequence: 0,
             synthetic_keys: Vec::new(),
             synthetic_keymaps: SyntheticKeymaps::default(),
+            // Both startup keyboard installation paths above produce one seat map.
+            keymap_generation: 1,
             unicode_keymaps: Default::default(),
             unicode_stroke: None,
             synthetic_key_modifiers: None,
@@ -1787,6 +1790,14 @@ impl MindeState {
             self.keyboard_layout_snapshot = previous;
             return;
         };
+        // Layout-group switches and virtual keyboards leave the physical
+        // seat keymap intact. A replacement starts a fresh generation.
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.keymap != update.keymap)
+        {
+            self.keymap_generation += 1;
+        }
         let active = update.active;
         let names = Arc::clone(&update.names);
         self.keyboard_layout_snapshot = Some(update);
@@ -2060,6 +2071,7 @@ impl MindeState {
             .get_data::<smithay::xwayland::XWaylandClientData>()
             .is_some();
         // The closure receives `self` as its data argument, so lend it the cache.
+        let generation = self.keymap_generation;
         let mut cache = std::mem::take(&mut self.unicode_keymaps);
         self.unicode_stroke = keyboard.with_xkb_state(self, |ctx| {
             let guard = ctx.xkb().lock().unwrap();
@@ -2069,13 +2081,13 @@ impl MindeState {
                 let code = xkb::Keycode::new(*code);
                 !pressed.contains(&code) && original.key_get_name(code).is_some()
             })?;
-            crate::unicode_input::UnicodeStroke::new(
-                ch,
-                keycode,
-                original,
-                &mut cache,
+            let (temporary, restore) = cache.lookup(generation, original, keycode, ch)?;
+            crate::unicode_input::UnicodeStroke::prepare(
+                temporary,
+                restore,
                 modifiers,
                 keyboards.clone(),
+                keycode,
                 deferred,
             )
         });

@@ -54,10 +54,31 @@ pub fn private_a11y_socket() -> Option<PathBuf> {
     .then_some(socket)
 }
 
-/// The client-side trust check: a directory (symlinks followed, as Guile's
-/// `stat` does) owned by the effective user with no group or other access.
+/// A private directory owned by the effective user.
 pub fn is_private_directory(directory: &Path) -> bool {
-    std::fs::metadata(directory).is_ok_and(|metadata| {
+    std::fs::symlink_metadata(directory).is_ok_and(|metadata| {
         metadata.is_dir() && metadata.uid() == effective_uid() && metadata.mode() & 0o077 == 0
     })
+}
+
+/// Authenticate the connected endpoint before exchanging any application bytes.
+pub fn same_user_peer(socket: std::os::fd::RawFd) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let size = std::mem::size_of_val(&cred) as libc::socklen_t;
+    let mut len = size;
+    // SAFETY: cred and len are writable and describe the complete ucred.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && len == size && cred.uid == effective_uid()
 }

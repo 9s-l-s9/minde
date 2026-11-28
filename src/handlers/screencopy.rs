@@ -30,7 +30,10 @@
 //! supply buffer damage; wlr copy-with-damage waits for a scene change. Capture
 //! images and their bounded damage history are shared across matching requests.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 mod cache;
 pub use cache::{CaptureCache, CaptureHistory};
@@ -120,19 +123,36 @@ pub struct PendingCapture {
     pub origin: Point<i32, Logical>,
     /// Physical size of the destination buffer.
     pub size: Size<i32, Physical>,
+    file_slot: Option<EncoderSlot>,
     geometry: CaptureGeometry,
     history: Option<CaptureHistory>,
 }
+
+type EncoderSlot = Arc<Mutex<crate::png::Encoder>>;
 
 /// Each output owns its waiters, in request order. Servicing a head leaves
 /// every other head's queue in place, including unchanged damage waiters.
 #[derive(Default)]
 pub struct PendingCaptures {
     by_output: HashMap<Output, Vec<PendingCapture>>,
+    file_slots: [EncoderSlot; 4],
 }
 
 impl PendingCaptures {
-    pub(crate) fn push(&mut self, capture: PendingCapture) {
+    pub(crate) fn push(&mut self, mut capture: PendingCapture) {
+        // The event loop is the sole producer. Each pending or running PNG
+        // owns one clone until failure, cancellation, or encoder completion.
+        if matches!(capture.frame, CaptureFrame::File { .. }) {
+            let Some(slot) = self
+                .file_slots
+                .iter()
+                .find(|slot| Arc::strong_count(slot) == 1)
+            else {
+                capture.frame.fail(CaptureFailureReason::Unknown);
+                return;
+            };
+            capture.file_slot = Some(Arc::clone(slot));
+        }
         self.by_output
             .entry(capture.output.clone())
             .or_default()
@@ -190,6 +210,7 @@ impl PendingCapture {
             draw_cursor,
             origin,
             size,
+            file_slot: None,
             geometry,
             history,
         }
@@ -774,8 +795,11 @@ pub(crate) fn satisfy_output_captures<R>(
                     match scene.snapshot_bgra(renderer) {
                         Ok(pixels) => {
                             let size = capture.size;
-                            std::thread::spawn(move || {
+                            let spawned = std::thread::Builder::new().name("minde-png".into()).spawn(move || {
+                                let slot = capture.file_slot.expect("queued file capture has an encoder");
+                                let mut encoder = slot.lock().unwrap_or_else(|e| e.into_inner());
                                 let status = match destination.write_bgra(
+                                    &mut encoder,
                                     size.w as u32,
                                     size.h as u32,
                                     &pixels,
@@ -788,6 +812,14 @@ pub(crate) fn satisfy_output_captures<R>(
                                 };
                                 record_and_publish(token, AutomationOperation::Screenshot, status);
                             });
+                            if let Err(error) = spawned {
+                                tracing::warn!(%error, "wm-screenshot encoder unavailable");
+                                record_and_publish(
+                                    token,
+                                    AutomationOperation::Screenshot,
+                                    AutomationStatus::Failed,
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(%err, "wm-screenshot readback failed");
@@ -945,6 +977,25 @@ mod tests {
                 (8, 8).into(),
             )
         };
+        // Queued captures reserve their encoder before framebuffer readback.
+        // A worker holding the slot still counts after removal from the queue.
+        let mut pending = PendingCaptures::default();
+        for _ in 0..5 {
+            pending.push(capture(false));
+        }
+        assert_eq!(pending.len(), 4);
+        let running = pending
+            .by_output
+            .get_mut(&output)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .file_slot;
+        pending.push(capture(false));
+        assert_eq!(pending.len(), 3);
+        drop(running);
+        pending.push(capture(false));
+        assert_eq!(pending.len(), 4);
         let wakes = Rc::new(Cell::new(0));
         let observed = wakes.clone();
         let (ping, source) = make_ping().unwrap();

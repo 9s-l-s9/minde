@@ -5,34 +5,17 @@
 //! client. Everything runs in private temporary directories against mock
 //! listeners; nothing touches the live session.
 
-// The replay server is exercised in process, so the shipped modules are
-// compiled into this test crate instead of adding a test hook to the binary.
-#[allow(dead_code)]
-#[path = "../src/mindectl_ipc/fallback.rs"]
-mod fallback;
-#[allow(dead_code)]
-#[path = "../src/mindectl_ipc/output.rs"]
-mod output;
-#[allow(dead_code)]
-#[path = "../src/mindectl_ipc/paths.rs"]
-mod paths;
-
-use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_mindectl-ipc");
-
-/// Serializes the tests that change this process's own environment.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct Dir(PathBuf);
 
@@ -73,6 +56,7 @@ impl Drop for Dir {
 fn mctl(dir: &Dir) -> Command {
     let mut command = Command::new(BINARY);
     for name in [
+        "MINDE_GUILE",
         "MINDE_GUILE_CLIENT",
         "MINDE_A11Y_DAEMON",
         "MINDE_A11Y_SNAPSHOT",
@@ -93,16 +77,16 @@ fn mctl(dir: &Dir) -> Command {
 
 /// Another test thread forking while a fresh copy is open for writing makes
 /// exec fail with ETXTBSY for a moment; retry.
-fn output_retrying(command: &mut Command) -> Output {
+fn run_copy<T>(command: &mut Command, run: fn(&mut Command) -> std::io::Result<T>) -> T {
     for _ in 0..100 {
-        match command.output() {
-            Err(error) if error.raw_os_error() == Some(26) => {
+        match run(command) {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             result => return result.unwrap(),
         }
     }
-    command.output().unwrap()
+    run(command).unwrap()
 }
 
 fn code(output: &Output) -> i32 {
@@ -346,17 +330,18 @@ fn a11y_batch_stdin_survives_the_direct_path() {
     fs::copy(BINARY, dir.path("mindectl-ipc")).unwrap();
     fs::rename(fake_helper(&dir), dir.path("minde-a11y")).unwrap();
     let mock = daemon_mock(&dir, b"MINDE-A11Y-BUS-MISMATCH\n".to_vec());
-    let mut child = Command::new(dir.path("mindectl-ipc"))
-        .env("XDG_RUNTIME_DIR", &dir.0)
-        .env_remove("MINDE_A11Y_HELPER")
-        .env_remove("MINDE_A11Y_DAEMON")
-        .env_remove("MINDE_A11Y_SNAPSHOT")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(["a11y", "batch", "3"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = run_copy(
+        Command::new(dir.path("mindectl-ipc"))
+            .env("XDG_RUNTIME_DIR", &dir.0)
+            .env_remove("MINDE_A11Y_HELPER")
+            .env_remove("MINDE_A11Y_DAEMON")
+            .env_remove("MINDE_A11Y_SNAPSHOT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(["a11y", "batch", "3"])
+            .stdin(Stdio::piped()),
+        Command::spawn,
+    );
     child.stdin.take().unwrap().write_all(b"payload\n").unwrap();
     let output = child.wait_with_output().unwrap();
     mock.join().unwrap().unwrap();
@@ -390,6 +375,7 @@ fn a11y_lost_connection_never_reruns_mutating_operations() {
             mock.join().unwrap().unwrap();
             if mutating {
                 assert_eq!(code(&output), 3, "{op} {reply:?}");
+                assert_eq!(output.stdout, b"{\"ok\": false, \"error\": \"transport\", \"message\": \"lost a11y response; inspect the target before retrying\"}\n");
                 assert_eq!(
                     output.stderr,
                     b"mindectl: a11y helper connection lost; the operation may have been performed\n"
@@ -462,6 +448,67 @@ fn fallback_runs_the_client_with_its_environment() {
 }
 
 #[test]
+fn forced_fallback_preserves_empty_switches_and_argument_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Dir::new();
+    let client = dir.script("client", "printf '%s' \"$2\"");
+    for switch in ["MINDE_GUILE", "MINDE_NO_NATIVE_CTL"] {
+        let run = || {
+            let mut cmd = mctl(&dir);
+            cmd.env(switch, "")
+                .env("MINDE_GUILE_CLIENT", &client)
+                .arg("eval")
+                .arg(std::ffi::OsStr::from_bytes(b"bad\xff"));
+            cmd
+        };
+        let output = run().output().unwrap();
+        assert_eq!((code(&output), output.stdout), (0, b"bad\xff".to_vec()));
+        assert_eq!(
+            code(&run().env("MINDE_CTL_DELEGATED", "1").output().unwrap()),
+            1
+        );
+    }
+}
+
+#[test]
+fn control_rejects_a_symlinked_runtime_root_before_sending() {
+    let dir = Dir::new();
+    let alias = dir.path("alias");
+    std::os::unix::fs::symlink(&dir.0, &alias).unwrap();
+    let listener = UnixListener::bind(dir.path("minde-ipc.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let result = mctl(&dir)
+        .env("XDG_RUNTIME_DIR", alias)
+        .args(["eval", "x", "--scheme"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&result), 3);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("unsafe-runtime-directory"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn final_flush_failure_changes_exit_status() {
+    let dir = Dir::new();
+    let server = counting_server(&dir, b"(ok 42)", 1);
+    let result = mctl(&dir)
+        .args(["eval", "1"])
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(1));
+    server.join().unwrap();
+}
+
+#[test]
 fn fallback_never_recurses() {
     let dir = Dir::new();
     let client = dir.script("client.sh", "touch \"$0.ran\"\n");
@@ -492,7 +539,7 @@ fn fallback_discovers_siblings_of_the_executable() {
             .env_remove("MINDE_CTL_DELEGATED")
             .env("XDG_RUNTIME_DIR", &dir.0)
             .stdin(Stdio::null());
-        output_retrying(&mut command)
+        run_copy(&mut command, Command::output)
     };
     let output = run(&dir);
     assert_eq!(code(&output), 1, "nothing next to the executable yet");
@@ -505,157 +552,154 @@ fn fallback_discovers_siblings_of_the_executable() {
     let copy2 = dir.path("mindectl-ipc");
     fs::copy(BINARY, &copy2).unwrap();
     std::os::unix::fs::symlink(&copy2, dir.path("mindectl")).unwrap();
-    let output = output_retrying(
+    let output = run_copy(
         Command::new(&copy2)
             .args(["check-config", "q"])
             .env_remove("MINDE_GUILE_CLIENT")
             .env_remove("MINDE_CTL_DELEGATED")
             .stdin(Stdio::null()),
+        Command::output,
     );
     assert_eq!(code(&output), 1);
 }
 
-/// A Python stand-in for the Guile client: every argument is one request on
-/// its own connection; prints each reply, the events link and the markers.
-const REPLAY_CLIENT: &str = r#"#!/usr/bin/env python3
-import os, socket, sys
+/// Drive the public binary into replay with one Guile-only reply. The
+/// fixture receives its requests in its own environment, independently of
+/// every other test and of the native argv.
+fn replay_command(dir: &Dir, requests: &str) -> Option<Command> {
+    let python = Command::new("python3")
+        .args([
+            "-c",
+            "import os, sys; print(os.path.realpath(sys.executable))",
+        ])
+        .output()
+        .ok()?;
+    assert!(python.status.success());
+    let python = std::str::from_utf8(&python.stdout).unwrap().trim();
+    assert!(Path::new(python).is_absolute());
+    let body = r#"
+import os, socket, time
 d = os.environ["XDG_RUNTIME_DIR"]
-for a in sys.argv[1:]:
-    s = socket.socket(socket.AF_UNIX)
-    s.connect(d + "/minde-ipc.sock")
-    s.sendall(a.encode())
-    s.shutdown(socket.SHUT_WR)
-    r = b""
-    while True:
-        c = s.recv(4096)
-        if not c:
-            break
-        r += c
-    print("reply:" + r.decode())
+with open(os.environ["READY"], "w") as f: print(os.getpid(), d, file=f)
+time.sleep(float(os.environ.get("REPLAY_DELAY", "0")))
+for a in os.environ["REQUESTS"].splitlines():
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(d + "/minde-ipc.sock")
+        s.sendall(a.encode())
+        s.shutdown(socket.SHUT_WR)
+        print(s.makefile("rb").read().decode())
 print("events:" + os.readlink(d + "/minde-events.sock"))
 print("env:" + os.environ["MINDE_NO_NATIVE_CTL"] + os.environ["MINDE_CTL_DELEGATED"])
 print("mode:" + oct(os.stat(d).st_mode & 0o777))
 "#;
-
-fn real_compositor(dir: &Dir) -> JoinHandle<Vec<Vec<u8>>> {
-    let listener = UnixListener::bind(dir.path("real.sock")).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(4) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    let mut request = Vec::new();
-                    stream.read_to_end(&mut request).unwrap();
-                    let mut reply = b"REAL:".to_vec();
-                    reply.extend_from_slice(&request);
-                    stream.write_all(&reply).unwrap();
-                    seen.push(request);
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
-        seen
-    })
-}
-
-fn replay(dir: &Dir, arguments: &[&str], recorded: &[fallback::Exchange]) -> (i32, String, String) {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let client = dir.path("replay-client");
-    fs::write(&client, REPLAY_CLIENT).unwrap();
-    fs::set_permissions(&client, fs::Permissions::from_mode(0o755)).unwrap();
-    // SAFETY: serialized by ENV_LOCK; other tests pass explicit environments to children.
-    unsafe {
-        std::env::set_var("MINDE_GUILE_CLIENT", &client);
-        std::env::set_var("XDG_RUNTIME_DIR", &dir.0);
-        std::env::remove_var("MINDE_CTL_DELEGATED");
-    }
-    let mut out = output::Output::captured();
-    let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
-    let status =
-        fallback::delegate_with_replay(&arguments, recorded, &dir.path("real.sock"), &mut out);
-    (
-        status,
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    fs::write(&client, format!("#!{python}\n{body}")).unwrap();
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = mctl(dir);
+    cmd.args(["eval", "(one)"])
+        .env("MINDE_GUILE_CLIENT", client)
+        .env("READY", dir.path("ready"))
+        .env("REQUESTS", requests);
+    Some(cmd)
 }
 
 #[test]
 fn replay_serves_recorded_exchanges_then_relays() {
-    if Command::new("python3").arg("-V").output().is_err() {
-        eprintln!("skipping: python3 not found");
-        return;
-    }
     let dir = Dir::new();
-    let compositor = real_compositor(&dir);
-    let recorded = [fallback::Exchange {
-        request: b"ONE".to_vec(),
-        reply: b"(ok 1)".to_vec(),
-    }];
-    let (status, stdout, stderr) = replay(&dir, &["ONE", "TWO"], &recorded);
-    assert_eq!(status, 0, "{stderr}");
-    let events = paths_events(&dir);
+    let Some(mut cmd) = replay_command(&dir, "(one)\n(two)") else {
+        return;
+    };
+    let server = counting_server(&dir, b"(ok 1/2)", 1);
+    let output = cmd.output().unwrap();
+    assert_eq!(code(&output), 0, "{:?}", output.stderr);
     assert_eq!(
-        stdout,
-        format!("reply:(ok 1)\nreply:REAL:TWO\nevents:{events}\nenv:11\nmode:0o700\n")
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "(ok 1/2)\n(ok 1/2)\nevents:{}\nenv:11\nmode:0o700\n",
+            dir.path("minde-events.sock").display()
+        )
     );
-    assert_eq!(compositor.join().unwrap(), vec![b"TWO".to_vec()]);
-    let leftovers: Vec<_> = fs::read_dir(&dir.0)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("minde-ctl-replay"))
-        .collect();
-    assert!(leftovers.is_empty(), "{leftovers:?}");
-}
-
-fn paths_events(dir: &Dir) -> String {
-    dir.path("minde-events.sock").display().to_string()
+    assert_eq!(server.join().unwrap(), [b"(one)", b"(two)"]);
+    assert!(!fs::read_dir(&dir.0).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("minde-ctl-replay")
+    }));
 }
 
 #[test]
-fn replay_never_answers_a_different_question() {
-    if Command::new("python3").arg("-V").output().is_err() {
-        eprintln!("skipping: python3 not found");
-        return;
-    }
+fn mismatched_replay_cannot_advance_to_live_forwarding() {
     let dir = Dir::new();
-    let compositor = real_compositor(&dir);
-    let recorded = [fallback::Exchange {
-        request: b"ONE".to_vec(),
-        reply: b"(ok 1)".to_vec(),
-    }];
-    let (_, stdout, _) = replay(&dir, &["DIFFERENT"], &recorded);
-    assert!(stdout.starts_with("reply:\n"), "{stdout:?}");
-    assert!(
-        compositor.join().unwrap().is_empty(),
-        "nothing is forwarded"
+    let Some(mut cmd) = replay_command(&dir, "(different)\n(one)") else {
+        return;
+    };
+    let server = counting_server(&dir, b"(ok 1/2)", 1);
+    let output = cmd.output().unwrap();
+    assert_eq!(code(&output), 3);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("replay request mismatch"));
+    assert_eq!(
+        server.join().unwrap(),
+        [b"(one)"],
+        "only the original request reached the compositor"
     );
 }
 
 #[test]
-fn replay_without_a_client_reports_exit_two() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: serialized by ENV_LOCK.
-    unsafe {
-        std::env::set_var("MINDE_CTL_DELEGATED", "1");
+fn replay_signals_reap_the_child_and_remove_its_directory() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let dir = Dir::new();
+        let Some(mut cmd) = replay_command(&dir, "(one)") else {
+            return;
+        };
+        let server = counting_server(&dir, b"(ok 1/2)", 1);
+        let mut process = cmd.env("REPLAY_DELAY", "30").spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(4);
+        let ready = loop {
+            let text = dir.text("ready");
+            if text.ends_with('\n') {
+                break text;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (child, replay_dir) = ready.trim_end().split_once(' ').unwrap();
+        // SAFETY: target the specific live test subprocess.
+        assert_eq!(unsafe { libc::kill(process.id() as i32, signal) }, 0);
+        assert_eq!(process.wait().unwrap().code(), Some(128 + signal));
+        assert!(!Path::new(replay_dir).exists());
+        assert!(!Path::new("/proc").join(child).exists());
+        server.join().unwrap();
     }
-    let mut out = output::Output::captured();
-    let status = fallback::delegate_with_replay(&[], &[], Path::new("/nonexistent"), &mut out);
-    // SAFETY: serialized by ENV_LOCK.
-    unsafe {
-        std::env::remove_var("MINDE_CTL_DELEGATED");
-    }
-    assert_eq!(status, 2);
-    assert_eq!(
-        out.stderr,
-        b"mindectl: reply needs the Guile client, which was not found (set MINDE_GUILE_CLIENT)\n"
-    );
 }
 
-// ------------------------------------------------- native vs. real Guile
+#[test]
+fn replay_deadline_prevents_a_fresh_exchange() {
+    let dir = Dir::new();
+    let Some(mut cmd) = replay_command(&dir, "(one)\n(two)") else {
+        return;
+    };
+    let server = counting_server(&dir, b"(ok 1/2)", 1);
+    let output = cmd
+        .args(["--timeout-ms", "150"])
+        .env("REPLAY_DELAY", "0.2")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("timeout"));
+    assert_eq!(server.join().unwrap(), [b"(one)"]);
+}
+
+#[test]
+fn replay_without_a_client_fails_without_retrying() {
+    let dir = Dir::new();
+    let server = counting_server(&dir, b"(ok 1/2)", 1);
+    let result = mctl(&dir)
+        .args(["eval", "(one)"])
+        .env("MINDE_CTL_DELEGATED", "1")
+        .output()
+        .unwrap();
+    assert_eq!(code(&result), 2);
+    assert_eq!(server.join().unwrap(), [b"(one)"]);
+}
 
 fn cli_is_real() -> bool {
     include_str!("../src/mindectl_ipc/cli.rs").contains("transport::")
@@ -748,6 +792,38 @@ fn batch_command(dir: &Dir, framed: bool) -> Command {
 
 fn socket_arg(dir: &Dir) -> String {
     dir.path("minde-ipc.sock").display().to_string()
+}
+
+#[test]
+fn delegated_capture_caps_combined_stdout_and_stderr() {
+    let dir = Dir::new();
+    let helper = dir.script(
+        "large",
+        "head -c 8388608 /dev/zero; head -c 8388609 /dev/zero >&2",
+    );
+    let mut child = batch_command(&dir, true)
+        .env_remove("MINDE_CTL_DELEGATED")
+        .env("MINDE_GUILE_CLIENT", &helper)
+        .env("MINDE_A11Y_HELPER", &helper)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for args in [
+        &[&b"check-config"[..], b"x"][..],
+        &[&b"a11y"[..], b"tree", b"1"],
+    ] {
+        stdin.write_all(&frame(args)).unwrap();
+    }
+    drop(stdin);
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(code(&result), 0);
+    let mut reader = &result.stdout[..];
+    for _ in 0..2 {
+        let (code, out, err) = read_frame(&mut reader);
+        assert_ne!(code, 0);
+        assert!(out.is_empty());
+        assert!(String::from_utf8_lossy(&err).contains("exceeds 16 MiB"));
+    }
 }
 
 #[test]

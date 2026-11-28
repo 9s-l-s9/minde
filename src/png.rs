@@ -143,9 +143,7 @@ const TILE: usize = 16 * 1024;
 /// intermediate. A stored-block boundary can split a pixel or a filter byte
 /// can begin a new block.
 ///
-/// Screenshots go through [`write_bgra_compressed`]; this encoder stays as
-/// the exact-byte reference that its output must decode identically to.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Tiny screenshots use this stored encoder directly.
 pub fn write_bgra(out: &mut impl Write, width: u32, height: u32, bgra: &[u8]) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid PNG image dimensions");
     if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
@@ -298,6 +296,7 @@ const HASH_BITS: u32 = 13;
 
 /// LSB-first bit buffer over a fixed byte buffer. Eight bytes are stored after
 /// every put and `pos` only advances past whole bytes, so there is no branch.
+#[derive(Default)]
 struct Bits {
     out: Vec<u8>,
     pos: usize,
@@ -443,116 +442,152 @@ fn encode_block(
     }
 }
 
-/// Same PNG as [`write_bgra`] decodes to, but zlib-compressed: each 32 KiB of
-/// the filtered stream becomes one fixed-Huffman block, or a stored block when
-/// screening or the result shows it would barely shrink. Filter type 0 only;
-/// the row-above match already captures what Up would, at lower cost.
-pub fn write_bgra_compressed(
+/// Each file-encoding slot retains its buffers across screenshots. All
+/// buffers stay empty until the first image large enough for compression.
+#[derive(Default)]
+pub(crate) struct Encoder {
+    bits: Bits,
+    window: Vec<u8>,
+    table: Option<Box<[u32; 1 << HASH_BITS]>>,
+}
+
+impl Encoder {
+    /// Same PNG as [`write_bgra`] decodes to, but zlib-compressed: each 32 KiB of
+    /// the filtered stream becomes one fixed-Huffman block, or a stored block when
+    /// screening or the result shows it would barely shrink. Identical rows
+    /// outside the DEFLATE window use the PNG Up filter (all zero differences).
+    pub(crate) fn write(
+        &mut self,
+        out: &mut impl Write,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> io::Result<()> {
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidInput, "invalid PNG image dimensions");
+        if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(invalid());
+        }
+        let stride = (width as usize).checked_mul(4).ok_or_else(invalid)?;
+        let pixels = stride.checked_mul(height as usize).ok_or_else(invalid)?;
+        let bgra = bgra.get(..pixels).ok_or_else(invalid)?;
+        if pixels < 64 * 1024 {
+            return write_bgra(out, width, height, bgra);
+        }
+        let mut ihdr = [0u8; 13];
+        ihdr[..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8..10].copy_from_slice(&[8, 6]);
+        out.write_all(b"\x89PNG\r\n\x1a\n")?;
+        chunk(out, b"IHDR", &ihdr)?;
+
+        let bits = &mut self.bits;
+        bits.out.resize(OUT_LEN, 0);
+        (bits.pos, bits.acc, bits.n) = (0, 0, 0);
+        bits.put(0x0178, 16);
+        let buf = &mut self.window;
+        buf.resize(BUF_LEN + 16, 0);
+        let table = self
+            .table
+            .get_or_insert_with(|| Box::new([0; 1 << HASH_BITS]));
+        table.fill(0);
+        let (mut head, mut abs, mut adler) = (0usize, 0u32, 1u32);
+        let (mut row, mut off) = (0usize, 0usize);
+        let mut up = false;
+        while row < height as usize {
+            if head + SEG + 8 > BUF_LEN {
+                // Slide the window: keep only what a match can still reach.
+                let keep = head.min(WINDOW);
+                buf.copy_within(head - keep..head, 0);
+                abs = abs.wrapping_add((head - keep) as u32);
+                head = keep;
+            }
+            // Fill one segment with whole scanline pieces; a piece is cut on a pixel
+            // boundary when the scanline does not fit the remaining room.
+            let start = head;
+            let mut end = start;
+            while end - start < SEG && row < height as usize {
+                let first = usize::from(off == 0);
+                let room = SEG - (end - start);
+                let take = if stride - off + first <= room {
+                    stride - off
+                } else {
+                    (room - first) & !3
+                };
+                if take == 0 {
+                    break;
+                }
+                if first == 1 {
+                    up = stride >= WINDOW
+                        && row != 0
+                        && bgra[row * stride..][..stride] == bgra[(row - 1) * stride..][..stride];
+                    buf[end] = if up { 2 } else { 0 };
+                    end += 1;
+                }
+                if up {
+                    buf[end..end + take].fill(0);
+                } else {
+                    let src = &bgra[row * stride + off..][..take];
+                    for (dst, px) in buf[end..end + take]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<4>().0)
+                    {
+                        let p = u32::from_le_bytes(*px);
+                        *dst =
+                            ((p & 0xff00_ff00) | (p.rotate_left(16) & 0x00ff_00ff)).to_le_bytes();
+                    }
+                }
+                end += take;
+                off += take;
+                if off == stride {
+                    (row, off) = (row + 1, 0);
+                }
+            }
+            let last = row == height as usize;
+            adler = update_adler(adler, &buf[start..end]);
+            if bits.pos >= FLUSH {
+                chunk(out, b"IDAT", &bits.out[..bits.pos])?;
+                bits.pos = 0;
+            }
+            let win = Window {
+                buf,
+                abs,
+                row: stride + 1,
+            };
+            let saved = (bits.pos, bits.acc, bits.n);
+            let mut done = false;
+            if compressible(&win, start, end) {
+                bits.put(if last { 3 } else { 2 }, 3);
+                encode_block(bits, table, &win, start, end);
+                bits.put(0, 7);
+                // Keep it only if clearly smaller than the stored block.
+                done = (bits.pos - saved.0) * 16 <= (end - start) * 15;
+                if !done {
+                    (bits.pos, bits.acc, bits.n) = saved;
+                }
+            }
+            if !done {
+                bits.stored(&buf[start..end], last);
+            }
+            head = end;
+        }
+        bits.align();
+        bits.put(adler.swap_bytes(), 32);
+        chunk(out, b"IDAT", &bits.out[..bits.pos])?;
+        chunk(out, b"IEND", &[])
+    }
+}
+
+#[cfg(test)]
+fn write_bgra_compressed(
     out: &mut impl Write,
     width: u32,
     height: u32,
     bgra: &[u8],
 ) -> io::Result<()> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid PNG image dimensions");
-    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Err(invalid());
-    }
-    let stride = (width as usize).checked_mul(4).ok_or_else(invalid)?;
-    let pixels = stride.checked_mul(height as usize).ok_or_else(invalid)?;
-    let bgra = bgra.get(..pixels).ok_or_else(invalid)?;
-    let mut ihdr = [0u8; 13];
-    ihdr[..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8..10].copy_from_slice(&[8, 6]);
-    out.write_all(b"\x89PNG\r\n\x1a\n")?;
-    chunk(out, b"IHDR", &ihdr)?;
-
-    let mut bits = Bits {
-        out: vec![0; OUT_LEN],
-        pos: 0,
-        acc: 0,
-        n: 0,
-    };
-    bits.put(0x0178, 16);
-    let mut buf = vec![0u8; BUF_LEN + 16];
-    let mut table = Box::new([0u32; 1 << HASH_BITS]);
-    let (mut head, mut abs, mut adler) = (0usize, 0u32, 1u32);
-    let (mut row, mut off) = (0usize, 0usize);
-    while row < height as usize {
-        if head + SEG + 8 > BUF_LEN {
-            // Slide the window: keep only what a match can still reach.
-            let keep = head.min(WINDOW);
-            buf.copy_within(head - keep..head, 0);
-            abs = abs.wrapping_add((head - keep) as u32);
-            head = keep;
-        }
-        // Fill one segment with whole scanline pieces; a piece is cut on a pixel
-        // boundary when the scanline does not fit the remaining room.
-        let start = head;
-        let mut end = start;
-        while end - start < SEG && row < height as usize {
-            let first = usize::from(off == 0);
-            let room = SEG - (end - start);
-            let take = if stride - off + first <= room {
-                stride - off
-            } else {
-                (room - first) & !3
-            };
-            if take == 0 {
-                break;
-            }
-            if first == 1 {
-                buf[end] = 0;
-                end += 1;
-            }
-            let src = &bgra[row * stride + off..][..take];
-            for (dst, px) in buf[end..end + take]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
-            {
-                let p = u32::from_le_bytes(*px);
-                *dst = ((p & 0xff00_ff00) | (p.rotate_left(16) & 0x00ff_00ff)).to_le_bytes();
-            }
-            end += take;
-            off += take;
-            if off == stride {
-                (row, off) = (row + 1, 0);
-            }
-        }
-        let last = row == height as usize;
-        adler = update_adler(adler, &buf[start..end]);
-        if bits.pos >= FLUSH {
-            chunk(out, b"IDAT", &bits.out[..bits.pos])?;
-            bits.pos = 0;
-        }
-        let win = Window {
-            buf: &buf,
-            abs,
-            row: stride + 1,
-        };
-        let saved = (bits.pos, bits.acc, bits.n);
-        let mut done = false;
-        if compressible(&win, start, end) {
-            bits.put(if last { 3 } else { 2 }, 3);
-            encode_block(&mut bits, &mut table, &win, start, end);
-            bits.put(0, 7);
-            // Keep it only if clearly smaller than the stored block.
-            done = (bits.pos - saved.0) * 16 <= (end - start) * 15;
-            if !done {
-                (bits.pos, bits.acc, bits.n) = saved;
-            }
-        }
-        if !done {
-            bits.stored(&buf[start..end], last);
-        }
-        head = end;
-    }
-    bits.align();
-    bits.put(adler.swap_bytes(), 32);
-    chunk(out, b"IDAT", &bits.out[..bits.pos])?;
-    chunk(out, b"IEND", &[])
+    Encoder::default().write(out, width, height, bgra)
 }
 
 #[cfg(test)]
@@ -1051,7 +1086,18 @@ mod tests {
         write_bgra(&mut stored, w, h, bgra).unwrap();
         assert_eq!(png[..33], stored[..33], "signature + IHDR chunk");
         assert_eq!(png[png.len() - 12..], stored[stored.len() - 12..], "IEND");
-        let decoded = decode_png(&png);
+        let mut decoded = decode_png(&png);
+        let row = w as usize * 4 + 1;
+        for y in 0..h as usize {
+            let start = y * row;
+            if decoded.raw[start] == 2 {
+                assert!(y > 0);
+                decoded.raw[start] = 0;
+                for i in start + 1..start + row {
+                    decoded.raw[i] = decoded.raw[i].wrapping_add(decoded.raw[i - row]);
+                }
+            }
+        }
         assert_eq!((decoded.width, decoded.height), (w, h));
         assert!(
             decoded.raw == expected_raw(w, h, bgra),
@@ -1095,6 +1141,22 @@ mod tests {
                 check_compressed(w, h, frame);
             }
         }
+    }
+
+    #[test]
+    fn tiny_png_uses_stored_bytes_and_wide_repeated_rows_use_up() {
+        let pixels = noise(63, 64, 3);
+        let (mut tiny, mut stored) = (Vec::new(), Vec::new());
+        let mut encoder = Encoder::default();
+        encoder.write(&mut tiny, 63, 64, &pixels).unwrap();
+        assert!(
+            encoder.window.is_empty() && encoder.bits.out.is_empty() && encoder.table.is_none()
+        );
+        write_bgra(&mut stored, 63, 64, &pixels).unwrap();
+        assert_eq!(tiny, stored);
+        let pixels = noise(8192, 1, 7).repeat(16);
+        let (compressed, stored) = check_compressed(8192, 16, &pixels);
+        assert!(compressed < stored / 10);
     }
 
     #[test]

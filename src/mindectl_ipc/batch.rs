@@ -75,6 +75,30 @@ fn execute(arguments: Vec<OsString>) -> (i32, Output) {
             .extend_from_slice(b"mindectl batch: nested batch is not supported\n");
         return (2, out);
     }
+    // Identify the command before UTF-8 conversion, option validation or
+    // Guile delegation. Options with an operand may precede the command.
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        if matches!(
+            word.to_str(),
+            Some("--count" | "--revision" | "--request-id" | "--session" | "--timeout-ms")
+        ) {
+            words.next();
+            continue;
+        }
+        if word.as_encoded_bytes().starts_with(b"--") {
+            continue;
+        }
+        if matches!(word.to_str(), Some("subscribe" | "watch" | "repl")) {
+            out.stderr = format!(
+                "mindectl batch: {} is not available in batch mode\n",
+                word.display()
+            )
+            .into_bytes();
+            return (2, out);
+        }
+        break;
+    }
     let code = cli::run(&arguments, &mut out);
     (code, out)
 }
@@ -372,14 +396,47 @@ fn run_framed(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<i
                     .collect(),
             )
         };
-        let size = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        let mut response = Vec::with_capacity(12 + out.stdout.len() + out.stderr.len());
-        response.extend_from_slice(&u32::from_le_bytes(code.to_le_bytes()).to_le_bytes());
-        response.extend_from_slice(&size(&out.stdout).to_le_bytes());
-        response.extend_from_slice(&size(&out.stderr).to_le_bytes());
-        response.extend_from_slice(&out.stdout[..size(&out.stdout) as usize]);
-        response.extend_from_slice(&out.stderr[..size(&out.stderr) as usize]);
-        output.write_all(&response)?;
+        let stdout_size = frame_size(out.stdout.len())?;
+        let stderr_size = frame_size(out.stderr.len())?;
+        output.write_all(&code.to_le_bytes())?;
+        output.write_all(&stdout_size.to_le_bytes())?;
+        output.write_all(&stderr_size.to_le_bytes())?;
+        output.write_all(&out.stdout)?;
+        output.write_all(&out.stderr)?;
         output.flush()?;
+    }
+}
+
+fn frame_size(length: usize) -> io::Result<u32> {
+    u32::try_from(length).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "response exceeds u32 frame length",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interactive_commands_are_rejected_before_dispatch() {
+        for args in [
+            vec!["subscribe", "--events"],
+            vec!["subscribe", "--json"],
+            vec!["watch", "--count", "1"],
+            vec!["--scheme", "repl"],
+            vec!["--json", "--count", "#x1", "watch"],
+        ] {
+            let (code, out) = execute(args.into_iter().map(OsString::from).collect());
+            assert_eq!(code, 2);
+            assert!(out.stderr.ends_with(b"is not available in batch mode\n"));
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn frame_length_never_truncates() {
+        assert_eq!(frame_size(u32::MAX as usize).unwrap(), u32::MAX);
+        assert!(frame_size(u32::MAX as usize + 1).is_err());
     }
 }

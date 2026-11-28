@@ -51,3 +51,12 @@ impl Output {
         result
     }
 }
+
+/// Shell-compatible status for a failed write, including the final flush.
+pub fn write_error(error: io::Error) -> i32 {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        return 141;
+    }
+    let _ = writeln!(io::stderr().lock(), "mindectl: output error: {error}");
+    1
+}
