@@ -214,6 +214,14 @@ for kind in native x11 initial-x11; do
     if [ "$kind" != initial-x11 ]; then
         assert_pixel "$kind-panel-visible" 10 10 A02020
         if [ "$kind" = x11 ]; then
+            eval_wm '(begin (define (x11-snapshot-width)
+                (vector-ref (assq-ref (vector-ref (assq-ref (desktop-snapshot) (quote windows)) 0)
+                                      (quote geometry)) 2))
+                (define x11-original-width (x11-snapshot-width)) #t)' >/dev/null
+            command_client extents
+            check_expr 'X11 property updates cached desktop geometry' '(= (x11-snapshot-width) (- x11-original-width 16))'
+            command_client clear-extents
+            check_expr 'clearing X11 extents restores cached geometry' '(= (x11-snapshot-width) x11-original-width)'
             command_client resize
             # Inspect real X11 geometry, not the compositor's cached rectangle.
             sleep 0.3

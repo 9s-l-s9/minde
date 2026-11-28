@@ -769,6 +769,16 @@
   (check "narrow windows projection also redacts under lock"
          (assq-ref (procedure) 'windows) (assq-ref (desktop-snapshot) 'windows))
   (set! %locked? #f))
+(let ((install (@@ (minde commands) install-capabilities-reader!))
+      (saved (@@ (minde commands) %read-capabilities)))
+  (install (lambda () 'compiled-reader))
+  (check "compiled capabilities dispatches through installed reader" (capabilities) 'compiled-reader)
+  (install saved))
+(let ((saved minde-ipc-eval))
+  (set! minde-ipc-eval (lambda (_) "custom"))
+  (check "a previously replaced evaluator disables a new stream reader"
+         (((@@ (minde control) make-ipc-cached-reader)) #t) #f)
+  (set! minde-ipc-eval saved))
 (let* ((cached (@@ (minde control) cached-desktop-snapshot))
        (snapshot (cached #f))
        (redacted (cached #t)))
@@ -801,10 +811,13 @@
          (+ 1 (vector-length (assq-ref before 'groups)))))
 (let* ((g (create-group-in-background! "cache-hidden-tree"))
        (name (group-name g))
+       (request (new-action-request))
        (snapshot (desktop-snapshot))
        (policy-before ((@@ (minde compositor revision) policy-revision))))
   (check "the hidden group initially has one frame" (frame-count name) 1)
   (restore-group-frames! g '((hsplit 1/2 leaf leaf) (() ()) (#f #f) 0))
+  (check "a hidden frame rebuild rejects an outstanding request"
+         (code (act 'switch-group! '((group . "cache-hidden-tree")) request)) 'stale-state)
   (check "the hidden frame change does not sync the policy"
          ((@@ (minde compositor revision) policy-revision)) policy-before)
   (check "the cached desktop sees a hidden frame rebuild without a sync"
@@ -870,6 +883,16 @@
  '("/tmp/outside.png" "/tmp/minde-control-screenshots-other/x.png"
    "/tmp/minde-control-screenshots/../outside.png"))
 
+(let ((install (@@ (minde commands) install-capabilities-reader!))
+      (saved (@@ (minde commands) %read-capabilities)))
+  (install (lambda () 'compiled-reader))
+  (check "compiled capabilities dispatches through installed reader" (capabilities) 'compiled-reader)
+  (install saved))
+(let ((saved minde-ipc-eval))
+  (set! minde-ipc-eval (lambda (_) "custom"))
+  (check "a previously replaced evaluator disables a new stream reader"
+         (((@@ (minde control) make-ipc-cached-reader)) #t) #f)
+  (set! minde-ipc-eval saved))
 (let* ((cached (@@ (minde control) cached-capabilities))
        (build (@@ (minde commands) build-capabilities))
        (read-cached ((@@ (minde control) make-ipc-cached-reader)))
@@ -891,8 +914,14 @@
   (check "cached desktop wire reply redacts when locked"
          (read-cached #f #t) (minde-ipc-eval "(desktop-snapshot)"))
   (set! %locked? #f)
-  (register-command! 'cache-test (lambda () #t)
-                     #:category 'test #:summary "First summary" #:effects '(read))
+  (let ((label (string-copy "First summary")) (effects (list 'read)) (scope (vector 'window)))
+    (register-command! 'cache-test (lambda () #t)
+                       #:category 'test #:summary label #:effects effects #:scope scope)
+    (cached)
+    (string-set! label 0 #\X)
+    (set-car! effects 'other)
+    (vector-set! scope 0 'other)
+    (check "registration owns summary, effects and scope" (build) (capabilities)))
   (let ((returned (summary 'cache-test)))
     (check "registration immediately invalidates capabilities"
            (assq-ref returned 'summary) "First summary")

@@ -213,6 +213,11 @@ impl XwmHandler for MindeState {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if matches!(property, WmWindowProperty::FrameExtents)
+            && let Some((id, _)) = self.window_for_x11(&window)
+        {
+            self.publish_window_geometry(id);
+        }
         if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class)
             && let Some((_, element)) = self.window_for_x11(&window)
         {

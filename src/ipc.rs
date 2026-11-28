@@ -208,7 +208,7 @@ impl Exchange {
             if !STREAM_HEADER.starts_with(&self.request) {
                 self.protocol = Protocol::OneShot;
             } else if self.request.len() == STREAM_HEADER.len() {
-                if self.streams.get() >= MAX_STREAMS {
+                if Instant::now() >= self.deadline || self.streams.get() >= MAX_STREAMS {
                     return Ok(ReadState::Closed);
                 }
                 self.streams.set(self.streams.get() + 1);
@@ -286,7 +286,7 @@ impl Exchange {
                 ReadState::Complete => {}
             }
             let start = Instant::now();
-            if start >= self.deadline {
+            if start >= self.deadline && matches!(self.protocol, Protocol::Stream) {
                 return Ok(PostAction::Remove);
             }
             let framed = matches!(self.protocol, Protocol::Stream);
@@ -377,6 +377,18 @@ impl EventSource for Client {
         // The timer only wakes us. Check the current deadline in case the
         // loop has already queued readiness for an older deadline.
         if Instant::now() >= self.exchange.deadline {
+            let exchange = &mut self.exchange;
+            if exchange.reply.is_some() || matches!(exchange.protocol, Protocol::Stream) {
+                return Ok(PostAction::Remove);
+            }
+            // A timer wakeup can precede socket dispatch after a loop stall.
+            // Only a complete, already buffered one-shot gets a reply budget.
+            let result = exchange.drive(self.socket.get_ref(), &mut callback);
+            if matches!(result, Ok(PostAction::Continue)) && exchange.reply.is_some() {
+                exchange.deadline = Instant::now() + CLIENT_DEADLINE;
+                self.timer.set_deadline(exchange.deadline);
+                return Ok(PostAction::Reregister);
+            }
             return Ok(PostAction::Remove);
         }
 
@@ -539,6 +551,21 @@ mod tests {
             )
             .unwrap();
         client
+    }
+
+    #[test]
+    fn expired_one_shot_serves_buffered_request() {
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let mut client = attach(&event_loop, &Rc::new(Cell::new(0)), STREAM_IDLE, "(ok 1)");
+        client.write_all(b"1").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        std::thread::sleep(CLIENT_DEADLINE);
+        let mut seen = vec![];
+        event_loop.dispatch(Duration::ZERO, &mut seen).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "(ok 1)\n");
+        assert_eq!(seen, [b"1"]);
     }
 
     #[test]

@@ -11,7 +11,7 @@ pub const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const CALL_TIMEOUT: Duration = Duration::from_millis(1200);
 const FRAME_LIMIT: usize = 64 << 20;
 
-fn remaining(end: Instant) -> Result<Duration> {
+pub(super) fn remaining(end: Instant) -> Result<Duration> {
     end.checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| {
@@ -176,7 +176,7 @@ impl Bus {
                 .ok()
                 .filter(|s| !s.is_empty());
             let mut bus = if let Some(s) = session {
-                Self::open(&s, deadline)?
+                Self::open(&s, deadline, None)?
             } else {
                 use std::os::unix::ffi::OsStrExt;
                 Self::hello(
@@ -186,21 +186,30 @@ impl Bus {
                         deadline,
                     )?,
                     deadline,
+                    None,
                 )?
             };
+            let service = Value::Str("org.a11y.Bus".into());
+            // GetNameOwner does not activate a service on a fresh session bus.
             bus.one(
-                "org.a11y.Bus",
-                "/org/a11y/bus",
-                "org.a11y.Bus",
-                "GetAddress",
-                &[],
-            )?
-            .text()?
-            .to_owned()
+                DBUS,
+                DBUS_PATH,
+                DBUS,
+                "StartServiceByName",
+                &[service.clone(), Value::U32(0)],
+            )?;
+            let owner = bus.one(DBUS, DBUS_PATH, DBUS, "GetNameOwner", &[service])?;
+            let owner = owner.text()?;
+            if !owner.starts_with(':') {
+                return Err(malformed());
+            }
+            bus.one(owner, "/org/a11y/bus", "org.a11y.Bus", "GetAddress", &[])?
+                .text()?
+                .to_owned()
         };
-        Self::open(&address, deadline)
+        Self::open(&address, deadline, None)
     }
-    fn open(address: &str, end: Instant) -> Result<Self> {
+    pub(super) fn open(address: &str, end: Instant, peer: Option<u32>) -> Result<Self> {
         let mut last = Error::new(ErrorKind::InvalidInput, "no supported Unix D-Bus address");
         for candidate in address.split(';').filter_map(|s| s.strip_prefix("unix:")) {
             for (key, value) in candidate.split(',').filter_map(|s| s.split_once('=')) {
@@ -208,14 +217,22 @@ impl Bus {
                     continue;
                 }
                 match connect(&unescape(value)?, key == "abstract", end) {
-                    Ok(stream) => return Self::hello(stream, end),
+                    Ok(stream) => return Self::hello(stream, end, peer),
                     Err(e) => last = e,
                 }
             }
         }
         Err(last)
     }
-    fn hello(stream: UnixStream, deadline: Instant) -> Result<Self> {
+    fn hello(stream: UnixStream, deadline: Instant, peer: Option<u32>) -> Result<Self> {
+        if let Some(pid) = peer
+            && paths::peer_pid(stream.as_raw_fd()).and_then(|n| u32::try_from(n).ok()) != Some(pid)
+        {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "AT-SPI application PID changed",
+            ));
+        }
         let end = deadline.min(Instant::now() + CALL_TIMEOUT);
         let uid: String = paths::effective_uid()
             .to_string()
@@ -249,7 +266,9 @@ impl Bus {
             serial: 0,
             deadline,
         };
-        bus.one(DBUS, DBUS_PATH, DBUS, "Hello", &[])?.text()?;
+        if peer.is_none() {
+            bus.one(DBUS, DBUS_PATH, DBUS, "Hello", &[])?.text()?;
+        }
         Ok(bus)
     }
 
@@ -294,7 +313,9 @@ impl Bus {
         header(1, b'o', path)?;
         header(2, b's', iface)?;
         header(3, b's', member)?;
-        header(6, b's', dest)?;
+        if !dest.is_empty() {
+            header(6, b's', dest)?;
+        }
         if !args.is_empty() {
             header(8, b'g', &wire::signature(args))?;
         }

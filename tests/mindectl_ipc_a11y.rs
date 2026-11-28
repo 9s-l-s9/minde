@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use wire::{Reader, Value as V};
 
@@ -59,6 +59,9 @@ impl State {
                 &["/frame", "/other"]
             }
             ROOT => &["/frame"],
+            "/frame" | "/child0" if self.case == "wide-deep" => {
+                return (0..3000).map(|i| format!("/child{i}")).collect();
+            }
             "/frame" if self.case == "other-window" => &[],
             "/other" if self.case == "other-window" => &["/panel"],
             "/frame" if self.case == "duplicate-scope" => &["/panel", "/panel2"],
@@ -162,7 +165,11 @@ impl State {
         self.calls.push((path.into(), member.into()));
         Some(match member {
             "Hello" => s(":1.90"),
+            "GetNameOwner" => s(":1.91"),
+            "StartServiceByName" => V::U32(1),
+            "GetApplicationBusAddress" => s(&self.address.replace("spi%20socket", "app.sock")),
             "GetAddress" => s(&self.address),
+            "GetConnectionUnixProcessID" if self.case == "peer-cache" => V::U32(std::process::id()),
             "GetConnectionUnixProcessID" | "GetProcessId" => V::U32(23),
             "GetItems" if self.case == "cache-disconnect" => return None,
             "GetItems" => self.cache(),
@@ -170,7 +177,7 @@ impl State {
             "GetChildren" => array("(so)", self.children(path).iter().map(|n| object(n))),
             "GetChildAtIndex" => {
                 let [V::I32(i)] = args else { panic!() };
-                if self.case == "moved" && path == "/panel" {
+                if matches!(self.case, "moved" | "select-reordered") && path == "/panel" {
                     object("/moved")
                 } else {
                     object(&self.children(path)[*i as usize])
@@ -197,7 +204,7 @@ impl State {
             "GetState" => words(if self.case == "disabled" { 0 } else { 1 << 8 }),
             "GetInterfaces" => array(
                 "s",
-                (if self.case == "select" && path == "/panel" {
+                (if matches!(self.case, "select" | "select-reordered") && path == "/panel" {
                     vec!["Accessible", "Selection"]
                 } else if matches!(self.case, "inspect" | "password") && path == "/entry" {
                     vec!["Accessible", "Text", "Value"]
@@ -329,6 +336,10 @@ fn bus(mut stream: UnixStream, shared: &Mutex<State>) {
         let Some(result) = shared.lock().unwrap().answer(dest, path, member, &args) else {
             return;
         };
+        if member == "GetAddress" {
+            assert_eq!(dest, ":1.91");
+            write_reply(&mut stream, 2, word(8), s("bad-address"), ":1.92");
+        }
         if member == "Hello" {
             write_reply(&mut stream, 4, word(8), s("signal"), dest);
             write_reply(&mut stream, 2, word(8) + 90, s("different serial"), dest);
@@ -342,9 +353,10 @@ fn bus(mut stream: UnixStream, shared: &Mutex<State>) {
             assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
             return;
         }
-        if case == "legacy-indexed"
-            && (member == "GetConnectionUnixProcessID"
-                || (path == "/panel" && member == "GetChildren"))
+        if (case == "peer-cache" && member == "GetItems" && !dest.is_empty())
+            || case == "legacy-indexed"
+                && (member == "GetConnectionUnixProcessID"
+                    || (path == "/panel" && member == "GetChildren"))
         {
             write_reply(&mut stream, 3, word(8), s("unknown method"), dest);
         } else if member == "Hello" && case == "big-endian" {
@@ -417,7 +429,11 @@ impl Fixture {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = vec![];
-        for (listener, is_bus) in [(listener, true), (comp, false)] {
+        let mut listeners = vec![(listener, true), (comp, false)];
+        if case == "peer-cache" {
+            listeners.push((UnixListener::bind(dir.join("app.sock")).unwrap(), true));
+        }
+        for (listener, is_bus) in listeners {
             let shared = state.clone();
             let done = stop.clone();
             listener.set_nonblocking(true).unwrap();
@@ -442,7 +458,12 @@ impl Fixture {
                             } else {
                                 "(ok (23 (34 92 128578 10)))"
                             };
-                            s.write_all(reply.as_bytes()).unwrap();
+                            if state.case == "slow-batch" {
+                                thread::sleep(Duration::from_millis(750));
+                                let _ = s.write_all(reply.as_bytes());
+                            } else {
+                                s.write_all(reply.as_bytes()).unwrap();
+                            }
                         }
                         Ok((s, _)) => bus(s, &shared),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -684,6 +705,10 @@ fn scope_depth_and_4096_node_boundary() {
         &["tree", "42", "--within-name", "Section", "--depth", "0"],
         "not-found",
     );
+    let wide = Fixture::new("wide-deep");
+    let output = wide.run(&["tree", "42"], "", false, false);
+    assert!(status(output, 1).contains("tree-limit"));
+    assert_eq!(wide.count("/child0", "GetChildren"), 1);
     err(&Fixture::new("limit"), &["tree", "42"], "tree-limit");
     assert_eq!(
         tree(&Fixture::new("exact-limit"))
@@ -692,6 +717,26 @@ fn scope_depth_and_4096_node_boundary() {
         4096
     );
 }
+#[test]
+fn gtk_private_peer_supplies_request_local_cache() {
+    let f = Fixture::new("peer-cache");
+    f.state.lock().unwrap().reply =
+        Some(format!("(ok ({} (34 92 128578 10)))", std::process::id()));
+    assert!(tree(&f).contains("Section"));
+    assert_eq!(f.count("/org/a11y/atspi/cache", "GetItems"), 2);
+    assert_eq!(f.count("/panel", "GetChildren"), 0);
+}
+#[test]
+fn batch_deadline_covers_every_operation() {
+    let f = Fixture::new("slow-batch");
+    let operations = [r#"{"op":"tree","depth":0}"#; 25].join(",");
+    let start = Instant::now();
+    let output = status(f.call(&["batch", "42"], &format!("[{operations}]")), 1);
+    assert!(output.contains("failed_index") && output.contains("completed"));
+    assert!(start.elapsed() < Duration::from_secs(17));
+    assert!(f.state.lock().unwrap().queries.len() < 25);
+}
+
 #[test]
 fn batch_success_pid_title_and_first_failure() {
     let f = Fixture::new("");
@@ -1031,6 +1076,13 @@ fn inspected_text_value_states_custom_roles_and_password_redaction() {
 }
 #[test]
 fn select_focus_invoke_bounds_and_declined_actions() {
+    let reordered = Fixture::new("select-reordered");
+    err(
+        &reordered,
+        &["select", "42", "--name", "Section", "--value", "OK"],
+        "stale-target",
+    );
+    assert!(reordered.state.lock().unwrap().mutations.is_empty());
     let f = Fixture::new("select");
     status(
         f.call(&["select", "42", "--name", "Section", "--value", "OK"], ""),

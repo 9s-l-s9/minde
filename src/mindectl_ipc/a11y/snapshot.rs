@@ -28,17 +28,34 @@ pub struct Snapshot {
     pub children: HashMap<Node, Vec<(i32, Node)>>,
 }
 impl Snapshot {
-    pub fn load(bus: &mut Bus, app: &str) -> std::io::Result<Option<Self>> {
-        let result = match bus.call(
-            app,
-            "/org/a11y/atspi/cache",
-            "org.a11y.atspi.Cache",
-            "GetItems",
-            &[],
-        ) {
+    pub fn load(bus: &mut Bus, app: &str, pid: u32) -> std::io::Result<Option<Self>> {
+        let items = |bus: &mut Bus, dest: &str| {
+            bus.call(
+                dest,
+                "/org/a11y/atspi/cache",
+                "org.a11y.atspi.Cache",
+                "GetItems",
+                &[],
+            )
+        };
+        let result = match items(bus, app) {
             Ok(items) => items,
             Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::NotFound) => {
-                return Ok(None);
+                // GTK bridges may export the cache only on their private peer.
+                let address = bus.one(
+                    app,
+                    super::atspi::ROOT,
+                    "org.a11y.atspi.Application",
+                    "GetApplicationBusAddress",
+                    &[],
+                )?;
+                let Ok(mut peer) = Bus::open(address.text()?, bus.deadline, Some(pid)) else {
+                    return Ok(None);
+                };
+                let Ok(result) = items(&mut peer, "") else {
+                    return Ok(None);
+                };
+                result
             }
             Err(e) => return Err(e),
         };

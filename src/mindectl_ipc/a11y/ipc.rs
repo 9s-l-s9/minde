@@ -2,12 +2,18 @@
 use super::{Failure, Res};
 use crate::{sexp::Datum, transport};
 use std::path::Path;
+use std::time::Instant;
 
-fn reply(path: &Path, expr: &str) -> Res<Datum> {
+fn reply(path: &Path, expr: &str, end: Instant) -> Res<Datum> {
     let path = path
         .canonicalize()
         .map_err(|e| Failure::transport(e.to_string()))?;
-    let r = transport::request_until(&path, expr, transport::now_ms() + 2000);
+    let remaining = super::dbus::remaining(end)?.as_millis();
+    let r = transport::request_until(
+        &path,
+        expr,
+        transport::now_ms() + remaining.min(2000) as i64,
+    );
     if r.raw
         .as_ref()
         .is_some_and(|b| b.trim_ascii_start().starts_with(b"(error "))
@@ -20,6 +26,9 @@ fn reply(path: &Path, expr: &str) -> Res<Datum> {
         {
             Ok(fields.remove(1))
         }
+        transport::Verdict::Error(e) if remaining <= 2000 && e.code == "timeout" => Err(
+            Failure::new("timeout", "AT-SPI request exceeded its time limit"),
+        ),
         transport::Verdict::Error(e) => Err(Failure::transport(e.message)),
         _ => Err(Failure::transport("invalid compositor reply")),
     }
@@ -33,20 +42,20 @@ fn unknown() -> Failure {
 fn locked() -> Failure {
     Failure::new("locked", "session is locked")
 }
-pub fn lock(path: &Path) -> Res<()> {
-    match reply(path, "(wm-session-locked?)") {
+pub fn lock(path: &Path, end: Instant) -> Res<()> {
+    match reply(path, "(wm-session-locked?)", end) {
         Ok(Datum::Bool(false)) => Ok(()),
         Ok(Datum::Bool(true)) => Err(locked()),
-        Err(e) if e.code == "transport" => Err(e),
+        Err(e) if matches!(e.code, "transport" | "timeout") => Err(e),
         _ => Err(Failure::transport("invalid lock reply from compositor")),
     }
 }
-pub fn identity(path: &Path, id: &str) -> Res<(u32, String)> {
+pub fn identity(path: &Path, id: &str, end: Instant) -> Res<(u32, String)> {
     let expr = format!(
         "(if (wm-session-locked?) 'locked (let ((title (wm-window-title {id})) (pid (wm-window-pid {id}))) (and title pid (list pid (map char->integer (string->list (car title)))))))"
     );
     let invalid = || Failure::transport("invalid window identity reply from compositor");
-    match reply(path, &expr)? {
+    match reply(path, &expr, end)? {
         d if d.is_sym("locked") => Err(locked()),
         Datum::Bool(false) => Err(unknown()),
         Datum::List(fields, None) => {

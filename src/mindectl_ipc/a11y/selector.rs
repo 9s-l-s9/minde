@@ -85,13 +85,26 @@ impl Children<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Traversal<'a> {
+    Live,
+    // A shallow query in a large application often touches a small dialog.
+    // Avoid fetching every window's cache until this lookup visits 64 nodes.
+    Probe,
+    Cached(&'a Snapshot),
+}
+
 fn walk(
     b: &mut Bus,
     root: &Node,
     depth: Option<usize>,
-    snapshot: Option<&Snapshot>,
+    traversal: Traversal<'_>,
     mut visit: impl FnMut(&mut Bus, &Visit<'_>) -> Res<()>,
 ) -> Res<()> {
+    let snapshot = match traversal {
+        Traversal::Cached(snapshot) => Some(snapshot),
+        _ => None,
+    };
     let mut stack = vec![Children::Live(LiveChildren::List(
         vec![(-1, root.clone())].into_iter(),
     ))];
@@ -104,6 +117,9 @@ fn walk(
             continue;
         };
         count += 1;
+        if count == 64 && matches!(traversal, Traversal::Probe) {
+            return Err(Failure::new("load-cache", ""));
+        }
         if count > 4096 {
             return Err(limit());
         }
@@ -119,7 +135,14 @@ fn walk(
                 Children::Cached(cached.iter())
             } else {
                 v.verify(b)?;
-                Children::Live(node.children(b)?)
+                let queued: usize = stack
+                    .iter()
+                    .map(|it| match it {
+                        Children::Live(LiveChildren::List(nodes)) => nodes.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                Children::Live(node.children(b, 4096usize.saturating_sub(count + queued))?)
             };
             stack.push(children);
         } else {
@@ -136,10 +159,10 @@ fn lookup(
     name: Option<&str>,
     label: &str,
     depth: Option<usize>,
-    snapshot: Option<&Snapshot>,
+    traversal: Traversal<'_>,
 ) -> Res<Node> {
     let mut found = None;
-    walk(b, root, depth, snapshot, |b, v| {
+    walk(b, root, depth, traversal, |b, v| {
         if let Some(role) = role
             && v.role(b)? != role
         {
@@ -264,6 +287,7 @@ fn mutate(
     if !state(&node.states(b)?, 8) {
         return Err(Failure::new("disabled", "The target widget is disabled"));
     }
+    let mut selected_child = None;
     let (target, iface, method, args) = match o.op.as_str() {
         "click" => {
             let i = activate(b, &node)?;
@@ -303,7 +327,7 @@ fn mutate(
         }
         "select" => {
             let mut selected = None;
-            walk(b, &node, None, None, |b, v| {
+            walk(b, &node, None, Traversal::Live, |b, v| {
                 let [.., parent, item] = v.trail else {
                     return Ok(());
                 };
@@ -334,6 +358,7 @@ fn mutate(
             let (select, parent, index, item) =
                 selected.ok_or_else(|| Failure::missing("selectable entry"))?;
             if select {
+                selected_child = Some((index, item));
                 (parent, SELECTION, "SelectChild", vec![V::I32(index)])
             } else {
                 let i = activate(b, &item)?;
@@ -343,6 +368,11 @@ fn mutate(
         _ => unreachable!(),
     };
     recheck()?;
+    if let Some((index, expected)) = selected_child
+        && target.child(b, index)? != expected
+    {
+        return Err(Failure::new("stale-target", "Selectable child changed"));
+    }
     match target.call(b, iface, method, &args)? {
         V::Bool(true) => Ok("true".into()),
         V::Bool(false) => Err(Failure::new(
@@ -360,38 +390,24 @@ pub fn request(
     recheck: &mut impl FnMut() -> Res<()>,
 ) -> Res<String> {
     let mut window = super::atspi::window(b, target.0, &target.1)?;
-    let snapshot = if use_cache && o.read_only() && o.depth != Some(0) {
-        match Snapshot::load(b, &window.bus) {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                // A timeout can leave half a frame on this socket. Reconnect
-                // and resolve the window again before doing the live walk.
-                *b = Bus::atspi(b.deadline)?;
-                window = super::atspi::window(b, target.0, &target.1)?;
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let mut run = |b: &mut Bus, snapshot: Option<&Snapshot>| {
+    let mut run = |b: &mut Bus, window: &Node, traversal: Traversal| {
         let depth = o.depth.map(|d| d as usize);
         let scope = if o.within_role.is_some() || o.within_name.is_some() {
             lookup(
                 b,
-                &window,
+                window,
                 o.within_role.as_deref(),
                 o.within_name.as_deref(),
                 "scope",
                 depth,
-                snapshot,
+                traversal,
             )?
         } else {
             window.clone()
         };
         if o.op == "tree" {
             let mut result = String::from("[");
-            walk(b, &scope, depth.or(Some(6)), snapshot, |b, v| {
+            walk(b, &scope, depth.or(Some(6)), traversal, |b, v| {
                 let row = format!(
                     r#"{{"depth": {}, "role": {}, "name": {}}}"#,
                     v.trail.len() - 1,
@@ -417,7 +433,7 @@ pub fn request(
             o.name.as_deref(),
             "widget",
             depth,
-            snapshot,
+            traversal,
         )?;
         if !o.read_only() {
             return mutate(b, node, o, recheck);
@@ -432,15 +448,39 @@ pub fn request(
         } else {
             Ok(format!(
                 r#"{{{desc}, "bounds": {}}}"#,
-                bounds(b, &node, &window)?
+                bounds(b, &node, window)?
             ))
         }
     };
-    let result = run(b, snapshot.as_ref());
+    if use_cache && o.read_only() && o.depth.is_some_and(|d| d > 0) {
+        let result = run(b, &window, Traversal::Probe);
+        if !matches!(&result, Err(e) if e.code == "load-cache") {
+            return result;
+        }
+    }
+    let snapshot = if use_cache && o.read_only() && o.depth != Some(0) {
+        match Snapshot::load(b, &window.bus, target.0) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                // A timeout can leave half a frame on this socket. Reconnect
+                // and resolve the window again before doing the live walk.
+                *b = Bus::atspi(b.deadline)?;
+                window = super::atspi::window(b, target.0, &target.1)?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let result = run(
+        b,
+        &window,
+        snapshot.as_ref().map_or(Traversal::Live, Traversal::Cached),
+    );
     if snapshot.is_some()
         && matches!(&result,Err(e) if matches!(e.code,"ambiguous"|"not-found"|"stale-snapshot"))
     {
-        run(b, None)
+        run(b, &window, Traversal::Live)
     } else {
         result
     }

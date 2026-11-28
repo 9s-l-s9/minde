@@ -121,6 +121,7 @@ enum Change {
     Lock,
     Duplicate,
     Replace,
+    Navigate,
 }
 struct State {
     pid: u32,
@@ -284,6 +285,14 @@ fn cdp(conn: TcpStream, state: &Shared) {
         if method.starts_with("Page.") || method.starts_with("Runtime.") {
             assert_eq!(string(&req, "sessionId"), "session")
         }
+        if method == "Runtime.callFunctionOn" && matches!(s.change, Change::Navigate) {
+            assert_eq!(string(p, "objectId"), "verified-global");
+            let error = obj!("id"=>field(&req,"id").clone(),"error"=>obj!("message"=>"Execution context was destroyed"));
+            let mut bytes = Vec::new();
+            frame(&mut bytes, 1, error.compact().as_bytes(), true);
+            r.get_mut().write_all(&bytes).unwrap();
+            continue;
+        }
         let result = match method {
             "Target.getTargets" => obj!("targetInfos"=>s.targets.clone()),
             "Target.attachToTarget" => {
@@ -303,8 +312,9 @@ fn cdp(conn: TcpStream, state: &Shared) {
             "Page.getLayoutMetrics" => {
                 obj!("cssVisualViewport"=>obj!("zoom"=>Json::Number("1.25".into())))
             }
-            "Runtime.evaluate" => {
-                let value = if p.get("contextId") == Some(&73usize.into()) {
+            "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                let object = p.get("contextId").is_some();
+                let value = if object {
                     assert!(string(p, "expression").contains("document.hasFocus()"));
                     if s.verify_lock {
                         s.locked = true
@@ -319,7 +329,11 @@ fn cdp(conn: TcpStream, state: &Shared) {
                     }
                     s.value.clone()
                 };
-                obj!("result"=>obj!("value"=>value))
+                if object && s.active {
+                    obj!("result"=>obj!("objectId"=>"verified-global"))
+                } else {
+                    obj!("result"=>obj!("value"=>value))
+                }
             }
             "Page.captureScreenshot" => obj!("data"=>"mock-png"),
             other => panic!("unexpected CDP method {other}"),
@@ -520,8 +534,8 @@ impl Fixture {
             .calls
             .iter()
             .filter(|(m, p)| {
-                (m == "Runtime.evaluate" || m == "ExecuteScript")
-                    && p.get("contextId") != Some(&73usize.into())
+                (m == "Runtime.evaluate" || m == "Runtime.callFunctionOn" || m == "ExecuteScript")
+                    && p.get("contextId").is_none()
                     && p.get("sandbox").is_none()
             })
             .map(|(_, p)| p.clone())
@@ -563,7 +577,7 @@ fn cdp_batch_masking_fragmentation_and_byte_lengths() {
         &Json::Array(vec![text().into(); 2])
     );
     assert_eq!(f.count("Target.attachToTarget"), 1);
-    assert_eq!(f.count("Page.createIsolatedWorld"), 3);
+    assert_eq!(f.count("Page.createIsolatedWorld"), 2);
     assert_eq!(f.page_calls().len(), 2);
     assert!(f.state.lock().unwrap().pongs > 0)
 }
@@ -585,11 +599,22 @@ fn cdp_dom_helpers_use_the_isolated_world_and_eval_uses_the_main_world() {
         if op == "eval" {
             assert!(call.get("contextId").is_none());
         } else {
-            assert_eq!(field(call, "contextId"), &74usize.into(), "{op}");
+            assert_eq!(field(call, "objectId"), &"verified-global".into(), "{op}");
         }
     }
 }
 
+#[test]
+fn cdp_navigation_invalidates_the_verified_helper_target() {
+    let f = Fixture::setup(false);
+    f.state.lock().unwrap().change = Change::Navigate;
+    fail(
+        &f.run("click", &["--selector", "#button"]),
+        "protocol-error",
+    );
+    assert_eq!(f.count("Page.createIsolatedWorld"), 1);
+    assert_eq!(f.count("Runtime.callFunctionOn"), 1);
+}
 #[test]
 fn cdp_tabs() {
     let f = Fixture::setup(false);
@@ -713,7 +738,7 @@ fn cdp_find_requests_page_zoom_before_bounds() {
         &value
     );
     assert_eq!(f.count("Page.getLayoutMetrics"), 1);
-    assert!(string(&f.page_calls()[0], "expression").contains("const zoom = 1.25;"))
+    assert!(string(&f.page_calls()[0], "functionDeclaration").contains("const zoom = 1.25;"))
 }
 #[test]
 fn marionette_find_refuses_uncalibrated_viewport() {
@@ -929,16 +954,20 @@ fn oversized_chromium_reply_fails_only_its_call() {
     broker::nonblocking(&writer).unwrap();
     let replies = broker::Replies::default();
     thread::scope(|scope| {
-        let drain = scope.spawn(|| replies.drain(reader, 100));
+        let drain = scope.spawn(|| replies.drain(reader, 1024, &writer));
         let peer = scope.spawn(move || {
             let mut r = BufReader::new(commands);
             let mut req = vec![];
             r.read_until(0, &mut req).unwrap();
-            let large = "x".repeat(70000);
-            write!(responses, "{{\"result\":{{\"value\":\"{large}\"}},\"id\":1}}\0").unwrap();
+            let nested = format!("{}0{}", "[".repeat(300), "]".repeat(300));
+            write!(responses, "{{\"id\":1,\"result\":{nested}}}\0").unwrap();
             req.clear();
             r.read_until(0, &mut req).unwrap();
-            write!(responses, "{{\"method\":\"Log.entryAdded\",\"params\":{{\"id\":2,\"text\":\"{large}\"}}}}\0{{\"result\":\"{large}\",\"id\":1}}\0{{\"id\":2,\"result\":\"ok\"}}\0").unwrap()
+            let large = "x".repeat(70000);
+            write!(responses, "{{\"result\":{{\"value\":\"{large}\"}},\"id\":2}}\0").unwrap();
+            req.clear();
+            r.read_until(0, &mut req).unwrap();
+            write!(responses, "{{\"method\":\"Log.entryAdded\",\"params\":{{\"id\":2,\"text\":\"{large}\"}}}}\0{{\"result\":\"{large}\",\"id\":1}}\0{{\"id\":3,\"result\":\"ok\"}}\0").unwrap()
         });
         let exchange = || {
             replies
@@ -949,6 +978,10 @@ fn oversized_chromium_reply_fails_only_its_call() {
                 )
                 .unwrap()
         };
+        assert_eq!(
+            exchange(),
+            obj!("id"=>7usize,"error"=>obj!("message"=>"Invalid CDP JSON frame"))
+        );
         assert_eq!(
             exchange(),
             obj!("id"=>7usize,"error"=>obj!("message"=>"CDP pipe message too large"))
@@ -965,6 +998,36 @@ fn pipe() -> (File, File) {
         (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1]))
     }
 }
+#[test]
+fn late_attach_is_detached_after_timeout() {
+    let (commands, writer) = pipe();
+    let (reader, mut responses) = pipe();
+    let replies = broker::Replies::default();
+    thread::scope(|scope| {
+        scope.spawn(|| replies.drain(reader, 1024, &writer));
+        let attach = obj!("id"=>7usize,"method"=>"Target.attachToTarget");
+        assert!(
+            replies
+                .exchange(&writer, &attach, Instant::now() + Duration::from_millis(40))
+                .is_err()
+        );
+        responses
+            .write_all(b"{\"id\":1,\"result\":{\"sessionId\":\"late\"}}\0")
+            .unwrap();
+        drop(responses);
+        let mut commands = BufReader::new(commands);
+        let mut bytes = vec![];
+        commands.read_until(0, &mut bytes).unwrap();
+        bytes.clear();
+        commands.read_until(0, &mut bytes).unwrap();
+        bytes.pop();
+        assert_eq!(
+            json::parse(&bytes).unwrap(),
+            obj!("id"=>0usize,"method"=>"Target.detachFromTarget","params"=>obj!("sessionId"=>"late"))
+        );
+    });
+}
+
 #[test]
 fn stalled_pipe_write_respects_deadline_and_poisoned_frame() {
     let (_r, w) = pipe();
@@ -1121,6 +1184,16 @@ fn broker_fixture_process() {
     let fds = || fs::read_dir("/proc/self/fd").unwrap().count();
     let before = fds();
     let mut out = output::Output::captured();
+    let args = if mode == "broker" {
+        vec![
+            args[0].clone(),
+            args[1].clone(),
+            args[4].clone(),
+            args[5].clone(),
+        ]
+    } else {
+        args.to_vec()
+    };
     let n = browser::run_mindectl_browser(&args, &mut out);
     if mode == "setup-failure" {
         assert_eq!(n, 1);
@@ -1132,55 +1205,60 @@ fn broker_fixture_process() {
             Some(libc::ECHILD)
         )
     } else {
-        assert_eq!(n, 143, "{}", String::from_utf8_lossy(&out.stdout))
+        let signal: i32 = std::env::var("MINDE_TEST_SIGNAL").unwrap().parse().unwrap();
+        assert_eq!(n, 128 + signal, "{}", String::from_utf8_lossy(&out.stdout))
     }
 }
 #[test]
 fn pipe_broker() {
-    let f = Fixture::new();
-    fake_chromium(&f.temp.0);
-    let mut broker = broker::Chromium(
-        fixture_process("broker", &f.temp.0)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let dir = f.temp.0.join("minde");
-    let mut path = None;
-    until(|| {
-        path = fs::read_dir(&dir).ok().and_then(|mut iter| {
-            iter.find_map(|f| {
-                let p = f.ok()?.path();
-                (p.extension() == Some(OsStr::new("sock"))).then_some(p)
-            })
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let f = Fixture::new();
+        fake_chromium(&f.temp.0);
+        let mut broker = broker::Chromium(
+            fixture_process("broker", &f.temp.0)
+                .env("MINDE_TEST_SIGNAL", signal.to_string())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let dir = f.temp.0.join("minde");
+        let mut path = None;
+        until(|| {
+            path = fs::read_dir(&dir).ok().and_then(|mut iter| {
+                iter.find_map(|f| {
+                    let p = f.ok()?.path();
+                    (p.extension() == Some(OsStr::new("sock"))).then_some(p)
+                })
+            });
+            path.is_some()
         });
-        path.is_some()
-    });
-    let path = path.unwrap();
-    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
-    let pid = path
-        .file_stem()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .strip_prefix("chromium-")
-        .unwrap()
-        .parse()
-        .unwrap();
-    f.state.lock().unwrap().pid = pid;
-    let result = fixture_process("client", &f.temp.0).output().unwrap();
-    assert!(
-        result.status.success(),
-        "{} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    unsafe { libc::kill(broker.0.id() as i32, libc::SIGTERM) };
-    until(|| broker.0.try_wait().unwrap().is_some());
-    assert!(broker.0.wait().unwrap().success());
-    assert!(!path.exists());
-    assert!(!Path::new(&format!("/proc/{pid}")).exists())
+        let path = path.unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let pid = path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("chromium-")
+            .unwrap()
+            .parse()
+            .unwrap();
+        f.state.lock().unwrap().pid = pid;
+        let result = fixture_process("client", &f.temp.0).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        unsafe { libc::kill(broker.0.id() as i32, signal) };
+        until(|| broker.0.try_wait().unwrap().is_some());
+        assert!(broker.0.wait().unwrap().success());
+        assert!(!path.exists());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    }
 }
 #[test]
 fn setup_failure_terminates_child_and_closes_parent_fds() {
@@ -1281,7 +1359,14 @@ fn screenshot_and_interpolation() {
             &true.into()
         );
         let calls = f.page_calls();
-        let script = string(&calls[0], if gecko { "script" } else { "expression" });
+        let script = string(
+            &calls[0],
+            if gecko {
+                "script"
+            } else {
+                "functionDeclaration"
+            },
+        );
         assert!(script.contains(&Json::from(selector).compact()));
         assert!(script.contains(&Json::from(value).compact()));
         assert!(script.contains("dispatchEvent(new Event(\"change\""))
