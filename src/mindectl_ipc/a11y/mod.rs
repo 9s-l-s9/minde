@@ -10,7 +10,7 @@ mod selector;
 mod snapshot;
 mod wire;
 
-use crate::{fallback, output::Output, paths};
+use crate::{output::Output, paths};
 use json::{Parser, quote};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -282,12 +282,14 @@ impl Args {
 }
 
 pub fn run(args: &[OsString], out: &mut Output) -> i32 {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "-h" || arg == "--help")
+    {
+        out.stdout.extend_from_slice(include_bytes!("help.txt"));
+        return 0;
+    }
     let usage = |out: &mut Output| {
-        if fallback::available() {
-            let mut argv = vec![OsString::from("a11y")];
-            argv.extend_from_slice(args);
-            return fallback::delegate(&argv, out);
-        }
         out.stderr.extend_from_slice(USAGE.as_bytes());
         2
     };

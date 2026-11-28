@@ -49,6 +49,15 @@ control of the compositor session. Do not proxy or expose it across users or
 machines. Its `0600` permissions protect this IPC endpoint; the Wayland
 socket has the separate trust implications described above.
 
+The native client checks the server UID with Linux `SO_PEERCRED` before
+sending a control expression. `mindectl batch` negotiates a persistent
+connection with `MINDE-IPC-STREAM-V1`. The compositor accepts up to 16
+streams, expires idle streams after 60 seconds and allows 250 ms of I/O
+per exchange, excluding Scheme evaluation. It processes one request at a
+time. Decimal byte lengths bound requests to 64 KiB, and the native client
+limits replies to 1 MiB. A lost reply after delivery leaves the outcome
+unknown.
+
 ## Input, clipboard, and diagnostics
 
 The compositor necessarily observes keyboard, pointer, window metadata and
@@ -125,7 +134,7 @@ Smithay-derived files retain MIT identifiers and provenance in `NOTICE`; project
 code is GPL-3.0-or-later. Guix definitions and Cargo.lock pin the build inputs.
 Release archives are offline-reproducible by construction (see doc/releasing.md).
 
-## Accessibility helper socket
+## Accessibility over D-Bus
 
 `minde-a11y OP --window ID --ipc-socket PATH` asks the compositor for the
 session lock state and the window's PID and title in one evaluation. It then
@@ -136,13 +145,11 @@ before each mutation. Earlier successful operations remain applied if a later
 operation fails. The lock check and the toolkit action run in separate
 processes, so a lock transition can race an action already in progress.
 
-The on-demand helper listens on `$XDG_RUNTIME_DIR/minde/a11y.sock` with mode
-`0600`. Both the runtime directory and its `minde` subdirectory must be
-private and owned by the session UID. The daemon exits after 60 idle seconds.
-It checks the supplied AT-SPI bus address before dispatch. The client handles
-a different bus in a one-shot process. Set `MINDE_A11Y_DAEMON=0` for one-shot
-operation or `MINDE_A11Y_SNAPSHOT=0` for live tree traversal. The legacy
-`--pid PID --title TITLE` form supports individual operations on a standalone
+Both entrypoints speak AT-SPI2 directly over D-Bus in Rust. The client
+checks the peer UID with `SO_PEERCRED` before D-Bus authentication. Each
+invocation closes its connections on exit. There is no background
+`a11y.sock` daemon. Set `MINDE_A11Y_SNAPSHOT=0` to use live tree traversal.
+The `--pid PID --title TITLE` form supports operations on a standalone
 AT-SPI bus. PID-based batches require a reachable compositor control socket
 for the lock check. Supply `--ipc-socket PATH` to require the same check for
 a single PID-based operation.
@@ -159,6 +166,14 @@ browser-assigned port, its profile's port file. It checks the advertised
 loopback listener's inode against the process's open file descriptors.
 Discovery never probes unrelated ports or enables debugging in a running
 browser.
+
+For Chromium DevTools Protocol (CDP) targets, `find`, `click`, `fill` and
+`text` evaluate in the `minde-browser` isolated JavaScript world of the
+selected page's main frame. This world shares the DOM and has its own
+JavaScript globals and DOM prototypes. Page changes to methods such as
+`querySelectorAll` and `getBoundingClientRect` cannot replace the methods
+used by these helpers. Explicit `eval` expressions run in the page's main
+world and can access its globals.
 
 A TCP debugger can read pages, run scripts, send input and access data from
 authenticated sessions. Other local UIDs can connect to the same unauthenticated

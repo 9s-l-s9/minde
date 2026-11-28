@@ -196,16 +196,27 @@ impl Client {
         let params = if self.gecko() {
             obj!("sandbox"=>"minde-target","newSandbox"=>true)
         } else {
-            let tree = self.call("Page.getFrameTree", obj!(), true)?;
-            let frame = tree.field("frameTree")?.field("frame")?.field("id")?;
-            let world = self.call(
-                "Page.createIsolatedWorld",
-                obj!("frameId"=>frame.clone(),"worldName"=>"minde-target"),
-                true,
-            )?;
-            obj!("contextId"=>world.field("executionContextId")?.clone())
+            self.world_params("minde-target")?
         };
         Ok(self.evaluate(ACTIVE, params)? == Json::Bool(true))
+    }
+    fn world_params(&mut self, name: &str) -> Result<Json> {
+        let tree = self.call("Page.getFrameTree", obj!(), true)?;
+        let frame = tree.field("frameTree")?.field("frame")?.field("id")?;
+        let world = self.call(
+            "Page.createIsolatedWorld",
+            obj!("frameId"=>frame.clone(),"worldName"=>name),
+            true,
+        )?;
+        Ok(obj!("contextId"=>world.field("executionContextId")?.clone()))
+    }
+    pub fn evaluate_helper(&mut self, expression: impl Into<Json>) -> Result<Json> {
+        let params = if self.gecko() {
+            obj!()
+        } else {
+            self.world_params("minde-browser")?
+        };
+        self.evaluate(expression, params)
     }
     pub fn evaluate(&mut self, expression: impl Into<Json>, mut params: Json) -> Result<Json> {
         if self.gecko() {

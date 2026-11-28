@@ -524,6 +524,18 @@ impl Client<'_> {
         };
         match first.to_str() {
             Some("a11y") => return super::a11y::run(&arguments[1..], self.out),
+            Some("browser") => {
+                if self.out.is_captured() && arguments.get(1).is_some_and(|v| v == "broker") {
+                    self.error_text(
+                        "mindectl batch: browser broker is not available in batch mode\n",
+                    );
+                    return 2;
+                }
+                return super::browser::run_mindectl_browser(&arguments[1..], self.out);
+            }
+            Some("surfaces") => {
+                return super::browser::run_mindectl_surfaces(&arguments[1..], self.out);
+            }
             Some("batch") => {
                 return if self.out.is_captured() {
                     self.error_text("mindectl batch: batch cannot be nested\n");
@@ -563,13 +575,6 @@ impl Client<'_> {
                 }
             }
             "-h" | "--help" => self.usage(true),
-            // The script routes `browser`; without it the helper runs directly.
-            "browser" if !fallback::available() => {
-                match super::a11y::run_browser(&arguments[1..], self.out) {
-                    Some(code) => code,
-                    None => self.usage(false),
-                }
-            }
             _ => self.usage(false),
         }
     }

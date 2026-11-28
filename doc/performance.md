@@ -1,6 +1,21 @@
 # Performance measurements
 
-## Integrated control and accessibility latency (2026-11-28)
+## Native control measurements (Waves P1–P3)
+
+| Workload | Measured result |
+| --- | ---: |
+| Cold AT-SPI2 lookup, small / large tree | 9.94 ms / 27.59 ms |
+| Native browser control vs. previous helper | 55.8× faster |
+| Native `surfaces` vs. previous helper | 35.9× faster |
+| Cached Scheme `capabilities` | 0.161 ms |
+| Cached Scheme `desktop-snapshot` | 0.164 ms |
+| Persistent IPC `batch` | 0.144–0.215 ms |
+
+Each cold AT-SPI2 invocation connects directly to the accessibility bus.
+The browser and surface measurements use the native client. The persistent
+batch reuses its compositor connection and measured 0.00% idle CPU.
+
+## Earlier integrated control and accessibility latency (2026-11-28)
 
 The public `scripts/mindectl` launcher drove a nested winit compositor on Xvfb
 and a native Wayland GTK3 fixture. The host was a Core i5-6300U running Linux
@@ -16,12 +31,12 @@ Speedups are ratios of medians.
 ### Accessibility
 
 The pre-wave launcher and helper at `d445789` used Guile to resolve the window
-and started Python for each operation. The current forced path used
+and started Python for each operation. The forced path in that comparison used
 `MINDE_NO_NATIVE_CTL=1 MINDE_A11Y_DAEMON=0 MINDE_A11Y_SNAPSHOT=0`. Its
 one-shot Python helper resolved the window directly. The native path used
 `mindectl-ipc` and the warm `minde-a11y --serve` process over `a11y.sock`.
 
-| Workload | Pre-wave Guile + one-shot | Current forced one-shot | Native + daemon | Speedup vs pre-wave | Speedup vs forced |
+| Workload | Pre-wave Guile + one-shot | Forced one-shot | Native + daemon | Speedup vs pre-wave | Speedup vs forced |
 |---|---:|---:|---:|---:|---:|
 | Find, 23 nodes | 208.182 / 213.204 | 181.558 / 184.468 | 20.553 / 24.125 | 10.13× | 8.83× |
 | Find, 976 nodes | 551.500 / 584.848 | 510.741 / 600.986 | 111.065 / 115.821 | 4.97× | 4.60× |

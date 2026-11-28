@@ -127,7 +127,7 @@ impl From<&OsStr> for Json {
         let mut units = Vec::new();
         for chunk in v.as_bytes().utf8_chunks() {
             units.extend(chunk.valid().encode_utf16());
-            // Match Python's Unix filesystem decoder (surrogateescape).
+            // Preserve invalid Unix argument bytes with surrogateescape.
             units.extend(chunk.invalid().iter().map(|&b| 0xdc00 + u16::from(b)));
         }
         Self::String(Text::Units(units))
@@ -264,7 +264,7 @@ pub fn parse(input: &[u8]) -> Result<Json> {
     }
 }
 
-// Batch stdin is a file interface. Python's json.loads(bytes) recognizes
+// Batch stdin is a file interface. Determine
 // UTF-16/32 byte order from a BOM or the initial ASCII syntax character.
 // Wire messages continue to require UTF-8.
 pub fn parse_batch(input: &[u8]) -> Result<Json> {
@@ -462,9 +462,8 @@ impl Parser<'_> {
         if !s.contains(['.', 'e', 'E']) {
             return Ok(Json::Number(if s == "-0" { "0" } else { s }.into()));
         }
-        // Python decodes fractional and exponent forms as IEEE binary64.
-        // Both reprs use shortest round-trip digits. Python additionally
-        // requires a sign and at least two exponent digits.
+        // The wire format uses binary64, shortest round-trip digits, and a
+        // sign and at least two digits for exponents.
         let value: f64 = s.parse().map_err(|_| invalid())?;
         if !value.is_finite() {
             return Err(Failure::browser(
@@ -474,7 +473,7 @@ impl Parser<'_> {
         let mut rendered = format!("{value:?}");
         let (mantissa, exponent) = rendered.split_once('e').unwrap_or((&rendered, ""));
         // Rust's shortest formatter can choose the upper decimal at an
-        // exact midpoint. Python rounds the last significant digit to even.
+        // exact midpoint. Our wire format rounds the last significant digit to even.
         // Fixed precision uses ties-to-even while preserving the chosen
         // number of shortest digits.
         if mantissa

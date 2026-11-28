@@ -12,7 +12,7 @@ esac
 
 native_command() {
     case ${1:-} in
-        eval|capabilities|help|search|request|call|wait|events-since|watch|batch|a11y)
+        eval|capabilities|help|search|request|call|wait|events-since|watch|batch|a11y|browser|surfaces)
             return 0 ;;
         query)
             case ${2:-} in

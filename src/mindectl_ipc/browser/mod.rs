@@ -175,7 +175,7 @@ fn operation(c: &mut Client, item: &Json, op: &str) -> Result<Json> {
         "screenshot" => return Ok(obj!("format"=>"png","data"=>c.screenshot()?)),
         "eval" => return c.evaluate(item.field("expression")?.clone(), obj!()),
         "text" if item.get("selector").is_none() => {
-            return c.evaluate("document.body?.innerText ?? ''", obj!());
+            return c.evaluate_helper("document.body?.innerText ?? ''");
         }
         _ => {}
     }
@@ -207,7 +207,7 @@ fn operation(c: &mut Client, item: &Json, op: &str) -> Result<Json> {
         item.field("selector")?.output(),
         rest.replace("BODY", &body)
     );
-    let result = c.evaluate(expression, obj!())?;
+    let result = c.evaluate_helper(expression)?;
     if let Some(err) = result.get("error") {
         return Err(Failure::new(
             err.string()?,

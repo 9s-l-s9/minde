@@ -24,7 +24,6 @@ Entered with `guix shell -m manifest.scm`:
 - `pkg-config`
 - `guile`
 - `guile-json`
-- `python`
 - `curl`
 - `coreutils`
 - `tar`
@@ -76,7 +75,6 @@ Entered with `guix shell -m manifest.scm`:
 - `git-minimal`
 - `guile-3.0`
 - `pkg-config`
-- `python`
 - `rust`
 - `rust:cargo`
 - `rust:tools`
@@ -90,7 +88,7 @@ Entered with `guix shell -m manifest.scm`:
 - `guile-3.0`
 - `guile-json-4`
 - `libglvnd`
-- `libinput-minimal`
+- `libinput-runtime`
 - `libseat`
 - `libxkbcommon`
 - `mesa`
