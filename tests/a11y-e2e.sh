@@ -69,7 +69,26 @@ for backend in wayland x11; do
     done
     if [ -z "$ready" ]; then cat "$out/find.err" "$out/find.json" >&2; exit 1; fi
     jq -e '.ok and .result.role == "push-button" and .result.name == "Finish"' "$out/find.json"
-    a11y tree --depth 4 | jq -e . >/dev/null
+    helper() {
+        operation=$1
+        shift
+        LC_ALL=C timeout 18 scripts/minde-a11y "$operation" --window "$id" \
+            --ipc-socket "$XDG_RUNTIME_DIR/minde-ipc.sock" "$@"
+    }
+    # Compare the direct window-ID path against the original live traversal on
+    # each backend, including scoped uniqueness and a non-ASCII name.
+    MINDE_A11Y_DAEMON=0 MINDE_A11Y_SNAPSHOT=0 helper tree --depth 4 >"$out/$backend-live.json"
+    helper tree --depth 4 >"$out/$backend-auto.json"
+    for _ in $(seq 1 100); do
+        [ -S "$XDG_RUNTIME_DIR/minde/a11y.sock" ] && break
+        sleep 0.05
+    done
+    [ -S "$XDG_RUNTIME_DIR/minde/a11y.sock" ]
+    helper tree --depth 4 >"$out/$backend-warm.json"
+    cmp "$out/$backend-live.json" "$out/$backend-auto.json"
+    cmp "$out/$backend-live.json" "$out/$backend-warm.json"
+    helper find --within-name Geräteeinstellungen --role push-button --name Duplicate \
+        | jq -e '.ok and .result.name == "Duplicate"' >/dev/null
     if a11y click --role push-button --name Missing >"$out/missing.json" 2>"$out/missing.err"; then
         echo "Missing button unexpectedly accepted" >&2; exit 1
     fi
@@ -78,8 +97,12 @@ for backend in wayland x11; do
         echo "Ambiguous button unexpectedly accepted" >&2; exit 1
     fi
     jq -e '.error == "ambiguous"' "$out/duplicate.json"
-    a11y select --role combo-box --name 'Model time units' --value hours
-    a11y set-text --role text --name Capacity --value 3
+    helper batch >"$out/$backend-batch.json" <<'OPS'
+[{"op":"select","role":"combo-box","name":"Model time units","value":"hours"},
+ {"op":"set-text","role":"text","name":"Capacity","value":"3"},
+ {"op":"inspect","role":"text","name":"Capacity"}]
+OPS
+    jq -e '.ok and .results[0] and .results[1] and .results[2].text == "3"' "$out/$backend-batch.json"
     a11y focus --role push-button --name Finish
     a11y focus --role text --name Capacity
     a11y inspect --role text --name Capacity >"$out/field.json"
