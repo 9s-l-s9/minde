@@ -624,6 +624,8 @@ fn cli_rejects_duplicate_targets_before_ipc() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("only once"));
         assert_eq!(status(output, 2), "");
     }
+    let negative = f.call(&["tree", "--window", "-1"], "");
+    assert!(status(negative, 2).contains("invalid-target"));
     assert!(f.state.lock().unwrap().queries.is_empty());
 }
 #[test]
@@ -747,7 +749,9 @@ fn batch_rechecks_lock_and_identity_both_before_and_after_selection() {
         ("retarget", click, click, 0, "unknown-window"),
     ] {
         let f = Fixture::new(case);
-        let body = status(f.call(&["batch", "42"], &format!("[{first},{next}]")), 1);
+        let reply = f.call(&["batch", "42"], &format!("[{first},{next}]"));
+        assert!(reply.stderr.is_empty());
+        let body = status(reply, 1);
         assert!(
             body.contains(&format!(r#""error": "{code}""#))
                 && body.contains(&format!(r#""failed_index": {idx}"#)),

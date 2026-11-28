@@ -249,10 +249,18 @@ impl Args {
             };
             match key {
                 "window" => {
-                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                         return Err(Failure::usage("expected a numeric window ID"));
                     }
-                    parsed.window = Some(value.into());
+                    parsed.window = Some(
+                        if digits.bytes().all(|b| b == b'0') {
+                            "0"
+                        } else {
+                            value.trim_start_matches('+')
+                        }
+                        .into(),
+                    );
                 }
                 "ipc-socket" => parsed.socket = Some(value.into()),
                 "pid" => parsed.pid = Some(integer()?),
@@ -380,7 +388,13 @@ fn batch_input(out: &Output) -> Res<String> {
     String::from_utf8(bytes).map_err(|_| invalid_batch())
 }
 
-fn execute(args: Args, out: &mut Output, completed: &mut String, index: &mut usize) -> Res<String> {
+#[derive(Default)]
+struct BatchProgress {
+    completed: String,
+    count: usize,
+    started: bool,
+}
+fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<String> {
     let o = &args.options;
     let batch = o.op == "batch";
     let input = if batch {
@@ -390,8 +404,17 @@ fn execute(args: Args, out: &mut Output, completed: &mut String, index: &mut usi
     };
     let guarded =
         args.window.is_some() || batch || args.socket.is_some() || paths::ipc_socket().exists();
-    let socket = args.socket.unwrap_or_else(paths::ipc_socket);
+    let socket = args
+        .socket
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(paths::ipc_socket);
     let target = if let Some(id) = &args.window {
+        if id.starts_with('-') {
+            return Err(Failure {
+                status: 2,
+                ..Failure::new("invalid-target", "expected a numeric window ID")
+            });
+        }
         ipc::identity(&socket, id)?
     } else {
         if guarded {
@@ -449,6 +472,12 @@ fn execute(args: Args, out: &mut Output, completed: &mut String, index: &mut usi
     // Reserve the longest size-error envelope (including its newline) before
     // admitting results. A mutation always returns four bytes on success.
     let reserve = partial(&Failure::too_large().json(), count, "").len() + 1;
+    progress.started = true;
+    let BatchProgress {
+        completed,
+        count: index,
+        ..
+    } = progress;
     while !items.eat(']') {
         let op = o.item(items.value(0).ok_or_else(invalid_batch)?)?;
         op.validate(&target)?;
@@ -485,11 +514,17 @@ pub fn run_standalone(args: &[OsString], out: &mut Output) -> i32 {
         }
     };
     let batch = args.options.op == "batch";
-    let (mut completed, mut index) = (String::new(), 0);
-    let (status, result) = match execute(args, out, &mut completed, &mut index) {
+    let mut progress = BatchProgress::default();
+    let (status, result) = match execute(args, out, &mut progress) {
         Ok(value) => (0, value),
         Err(e) => {
+            let BatchProgress {
+                completed,
+                count: index,
+                started,
+            } = progress;
             let header = e.json();
+            let mut status = e.status;
             let mut error = if batch {
                 partial(&header, index, &completed)
             } else if e.code == "response-too-large" {
@@ -497,18 +532,24 @@ pub fn run_standalone(args: &[OsString], out: &mut Output) -> i32 {
             } else {
                 format!("{{{header}}}")
             };
-            if error.len() + 1 > MAX_BODY {
+            let diagnostic =
+                if !started && matches!(e.code, "locked" | "unknown-window" | "transport") {
+                    format!("mindectl: {}\n", e.message)
+                } else {
+                    String::new()
+                };
+            if error.len() + diagnostic.len() + 1 > MAX_BODY {
+                status = 1;
                 let header = Failure::too_large().json();
                 error = if batch {
                     partial(&header, index, &completed)
                 } else {
                     format!(r#"{{{header}, "completed": []}}"#)
                 };
+            } else {
+                out.stderr.extend_from_slice(diagnostic.as_bytes());
             }
-            if matches!(e.code, "locked" | "unknown-window" | "transport") {
-                let _ = writeln!(out.stderr, "mindectl: {}", e.message);
-            }
-            (e.status, error)
+            (status, error)
         }
     };
     let _ = writeln!(out.stdout, "{result}");
