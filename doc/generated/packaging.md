@@ -107,7 +107,7 @@ Entered with `guix shell -m manifest.scm`:
 
 | Path (relative to the package output) | Contents |
 |---|---|
-| `bin` | minde binary, minde-session wrapper, control helpers (minde-cmd, minde-msg, mindectl, mindectl-ipc, minde-a11y, minde-browser), optional classifier client (minde-agent) |
+| `bin` | minde binary, minde-session wrapper, control helpers (minde-cmd, minde-msg, mindectl, mindectl-ipc, mindectl-guile, minde-a11y, minde-browser), optional classifier client (minde-agent) |
 | `share/minde` | runtime Scheme tree and default-config.scm |
 | `share/guile/site/3.0` | installed minde Guile modules (GUILE_LOAD_PATH root) |
 | `share/doc/minde` | README, changelog, policies, provenance, licenses, doc/, release/ |

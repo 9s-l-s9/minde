@@ -571,6 +571,54 @@ class WebSocketTest(unittest.TestCase):
 
 
 class BrokerTest(unittest.TestCase):
+    def test_discard_buffered_and_multichunk_frames_through_their_delimiter(self):
+        for length in (1000, 70000):
+            payload = b'a' * length + b'b' * 1000
+            frames = engine["NullFrames"](io.BytesIO(b'{}\0' + payload + b'\0[]\0'))
+            with self.subTest(length=length), patch.dict(frames.receive.__globals__, MAX_FRAME=2):
+                self.assertEqual(frames.receive(), {})
+                with self.assertRaises(engine["Failure"]) as caught:
+                    frames.receive()
+                self.assertEqual(caught.exception.code, "frame-limit")
+                self.assertEqual(caught.exception.head, payload[:512])
+                self.assertEqual(caught.exception.tail, payload[-512:])
+                self.assertEqual(frames.receive(), [])
+
+    def test_oversized_chromium_reply_fails_only_its_call(self):
+        with ExitStack() as stack:
+            broker, chromium = socket.socketpair()
+            stack.enter_context(broker)
+            stack.enter_context(chromium)
+            reader = stack.enter_context(broker.makefile("rb"))
+            replies = engine["PipeReplies"](reader)
+            stack.enter_context(patch.dict(replies.reader.receive.__globals__, MAX_FRAME=100))
+            drain = threading.Thread(target=replies.drain)
+            drain.start()
+            stack.callback(drain.join, 2)
+            stack.callback(chromium.shutdown, socket.SHUT_RDWR)
+
+            def exchange(wire):
+                # Queue the response only after Chromium receives the command.
+                def respond():
+                    chromium.recv(1024)
+                    chromium.sendall(wire)
+
+                peer = threading.Thread(target=respond)
+                peer.start()
+                try:
+                    return replies.exchange(broker.fileno(), {"id": 7, "method": "Runtime.evaluate"})
+                finally:
+                    peer.join(2)
+
+            large = b"x" * 70000
+            self.assertEqual(exchange(b'{"result":{"value":"' + large + b'"},"id":1}\0'),
+                             {"id": 7, "error": {"message": "CDP pipe message too large"}})
+            # Ignore both the large event and the late first reply. The second
+            # reply shares the same read buffer as the discarded frame's NUL.
+            self.assertEqual(exchange(b'{"method":"Log.entryAdded","params":{"id":2,"text":"' +
+                                      large + b'"}}\0{"result":"' + large + b'","id":1}\0' +
+                                      b'{"id":2,"result":"ok"}\0'), {"id": 7, "result": "ok"})
+
     def test_stalled_pipe_write_respects_deadline_and_poisoned_frame(self):
         reader, writer = os.pipe()
         with ExitStack() as stack:

@@ -315,6 +315,27 @@ class WebSocket:
             started = True
 
 
+class OversizedPipeFrame(Failure):
+    def __init__(self, head, tail):
+        super().__init__("frame-limit", "CDP pipe message too large")
+        self.head = head
+        self.tail = tail
+
+    def matches_reply(self, seq):
+        # Chromium puts the envelope fields around the potentially large
+        # result/error or event params. A flattened session can carry sessionId.
+        prefix = rb'^\s*\{\s*(?:"sessionId"\s*:\s*"[^"]*"\s*,\s*)?'
+        if re.match(prefix + rb'"(?:method|params)"\s*:', self.head):
+            return False
+        id_field = rb'"id"\s*:\s*(\d+)'
+        match = (re.match(prefix + id_field + rb'\s*[,}]', self.head) or
+                 re.search(rb',\s*' + id_field +
+                           rb'\s*(?:,\s*"sessionId"\s*:\s*"[^"]*"\s*)?\}\s*$', self.tail))
+        # With one command outstanding, an unidentifiable non-event reply
+        # must wake its caller too.
+        return match is None or match[1] == str(seq).encode()
+
+
 class NullFrames:
     """Chromium CDP pipe format, including on the private broker socket."""
     def __init__(self, reader):
@@ -322,18 +343,38 @@ class NullFrames:
         self.pending = bytearray()
 
     def receive(self):
+        start = 0
         while True:
-            pos = self.pending.find(0)
+            pos = self.pending.find(0, start)
+            if (pos if pos >= 0 else len(self.pending)) > MAX_FRAME:
+                self.discard_oversized(pos)
             if pos >= 0:
                 message = self.pending[:pos]
                 del self.pending[:pos + 1]
                 return json.loads(message)
+            start = len(self.pending)
             chunk = self.read(65536)
             if not chunk:
                 raise EOFError("CDP pipe closed")
             self.pending.extend(chunk)
-            if len(self.pending) > MAX_FRAME and b"\0" not in self.pending[:MAX_FRAME + 1]:
-                raise Failure("frame-limit", "CDP pipe message too large")
+
+    def discard_oversized(self, pos):
+        preview = 512
+        end = len(self.pending) if pos < 0 else pos
+        head = bytes(self.pending[:min(end, preview)])
+        tail = bytes(self.pending[max(0, end - preview):end])
+        del self.pending[:end + 1]
+        while pos < 0:
+            chunk = self.read(65536)
+            if not chunk:
+                raise EOFError("CDP pipe closed")
+            pos = chunk.find(b"\0")
+            end = len(chunk) if pos < 0 else pos
+            head += chunk[:min(end, preview - len(head))]
+            tail = (tail + chunk[max(0, end - preview):end])[-preview:]
+            if pos >= 0:
+                self.pending.extend(chunk[pos + 1:])
+        raise OversizedPipeFrame(head, tail)
 
 
 class CDP:
@@ -769,7 +810,14 @@ class PipeReplies:
     def drain(self):
         try:
             while True:
-                msg = self.reader.receive()
+                try:
+                    msg = self.reader.receive()
+                except OversizedPipeFrame as exc:
+                    with self.condition:
+                        if self.seq and self.reply is None and exc.matches_reply(self.seq):
+                            self.reply = {"id": self.seq, "error": {"message": str(exc)}}
+                            self.condition.notify()
+                    continue
                 with self.condition:
                     if msg.get("id") == self.seq:
                         self.reply = msg

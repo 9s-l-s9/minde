@@ -88,7 +88,9 @@
                                       'desktop #:mode 'json)))
                  (display "projection unexpectedly succeeded"))))))))
 
-(define* (run-waited-call options exchanges #:key (quiet-event? #f) (timeout-ms "700"))
+(define* (run-waited-call options exchanges #:key (quiet-event? #f) (timeout-ms "700")
+                          (command '("call" "focus-window!" "((window . 42))"
+                                     "--wait" "--request-id" "test:17")))
   (let* ((directory (mkdtemp (string-copy "/tmp/minde-client-XXXXXX")))
          (path (string-append directory "/minde-ipc.sock"))
          (event-path (string-append directory "/minde-events.sock"))
@@ -130,9 +132,7 @@
                     (with-error-to-port stderr
                       (lambda ()
                         (control-client-main
-                         (append (list path "call" "focus-window!" "((window . 42))"
-                                       "--wait" "--request-id" "test:17" "--timeout-ms" timeout-ms)
-                                 options)))))))
+                         (append (list path) command (list "--timeout-ms" timeout-ms) options)))))))
                (server-status (cdr (waitpid server))))
           (set! server #f)
           (check "expected call exchanges arrived" (equal? 0 (status:exit-val server-status)))
@@ -156,7 +156,19 @@
     (check "call wait returns only the terminal receipt" (equal? (cadr result) (string-append applied "\n"))))
   (let ((result (run-waited-call '("--scheme") exchanges #:quiet-event? #t #:timeout-ms "200")))
     (check "quiet event socket still polls within the 200 ms budget" (equal? (car result) 0))
-    (check "quiet event socket returns the completed receipt" (equal? (cadr result) (string-append applied "\n")))))
+    (check "quiet event socket returns the completed receipt" (equal? (cadr result) (string-append applied "\n"))))
+  ;; Ordinary backoff between these eight replies would take over three seconds.
+  (let ((original (getenv "MINDE_REPLAY_EXCHANGES"))
+        (history (append (make-list 7 (cons status-query pending)) (list (cons status-query applied)))))
+    (dynamic-wind
+      (lambda () (setenv "MINDE_REPLAY_EXCHANGES" (number->string (length history))))
+      (lambda ()
+        (let ((result (run-waited-call '("--scheme") history #:timeout-ms "400"
+                                       #:command '("wait" "test:17" "--session" "test"))))
+          (check "recorded wait polls finish within the remaining budget"
+                 (and (equal? (car result) 0) (equal? (cadr result) (string-append applied "\n"))))))
+      (lambda () (if original (setenv "MINDE_REPLAY_EXCHANGES" original)
+                     (unsetenv "MINDE_REPLAY_EXCHANGES"))))))
 
 (let ((original (getenv "MINDE_WAIT_DEADLINE_MS")))
   (dynamic-wind

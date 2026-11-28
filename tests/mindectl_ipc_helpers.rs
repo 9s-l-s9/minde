@@ -605,6 +605,7 @@ for a in os.environ["REQUESTS"].splitlines():
         print(s.makefile("rb").read().decode())
 print("events:" + os.readlink(d + "/minde-events.sock"))
 print("env:" + os.environ["MINDE_NO_NATIVE_CTL"] + os.environ["MINDE_CTL_DELEGATED"])
+print("replayed:" + os.environ["MINDE_REPLAY_EXCHANGES"])
 print("mode:" + oct(os.stat(d).st_mode & 0o777))
 "#;
     let client = dir.path("replay-client");
@@ -630,7 +631,7 @@ fn replay_serves_recorded_exchanges_then_relays() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!(
-            "(ok 1/2)\n(ok 1/2)\nevents:{}\nenv:11\nmode:0o700\n",
+            "(ok 1/2)\n(ok 1/2)\nevents:{}\nenv:11\nreplayed:1\nmode:0o700\n",
             dir.path("minde-events.sock").display()
         )
     );

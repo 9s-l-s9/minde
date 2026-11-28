@@ -49,6 +49,26 @@ was checked for its PNG signature.
 | `query desktop --json` | 25.862 / 27.046 | 7.029 / 7.471 | 1.473 / 1.586 | 3.68× | 17.55× |
 | `call screenshot … --wait --json` | 46.648 / 47.175 | 28.860 / 30.143 | 23.654 / 24.670 | 1.62× | 1.97× |
 
+### Phase 2 launcher and hot-path measurements
+
+The Guix package installs the native ELF as `bin/mindectl`, so native commands
+incur zero shell-wrapper overhead. To measure that launch path in the same dev
+profile as the checkout wrapper, each invocation ran `eval "(+ 1 2)"` against
+an idle nested compositor and checked the result. After two warmup rounds,
+21 samples per arm rotated through all six launch orders.
+
+| One-shot launch path | Median (ms) | P95 (ms) |
+|---|---:|---:|
+| Direct ELF (`target/debug/mindectl-ipc`) | 2.046 | 2.155 |
+| Checkout wrapper (`scripts/mindectl` → same ELF) | 6.114 | 7.110 |
+| Forced Guile (`MINDE_NO_NATIVE_CTL=1 scripts/mindectl`) | 23.222 | 23.832 |
+
+| Workload | Phase 2 result |
+|---|---|
+| Unicode keymap generation | Median lookup fell from 2,289 µs uncached to 0.6 µs on a hit. The 16-entry LRU is scoped to the seat keymap generation and retains no borrowed XKB handle. |
+| PNG screenshot encoding | The default pure-Rust encoder produced 49–155× smaller files and encoded faster than the stored-block path on the UI and solid frames at 1080p and 4K, with zero new crates. |
+| Event journal replay | Caching parsed journal entries made a 500-event `events-since` query 3.97× faster. |
+
 ## End-to-end Rust and Scheme performance pass — 2026-11-27
 
 A multi-wave optimization pass on `perf/hillclimb` (from base `8de4887`)
