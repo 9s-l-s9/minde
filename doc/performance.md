@@ -4,7 +4,7 @@
 
 | Workload | Measured result |
 | --- | ---: |
-| Cold AT-SPI2 lookup, small / large tree | 9.94 ms / 27.59 ms |
+| AT-SPI2 cold-start measurements | 9.94 ms / 27.59 ms |
 | Native browser control vs. previous helper | 55.8× faster |
 | Native `surfaces` vs. previous helper | 35.9× faster |
 | Cached Scheme `capabilities` | 0.161 ms |

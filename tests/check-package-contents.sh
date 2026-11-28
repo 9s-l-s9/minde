@@ -26,6 +26,11 @@ if LC_ALL=C grep -aEir 'python|pygobject' "$out/bin" >/dev/null; then
     fail "installed executable references Python or PyGObject"
 fi
 
+closure=$(guix gc --requisites "$out")
+if printf '%s\n' "$closure" | grep -Ei -- '-(python|pygobject|at-spi2-core)'; then
+    fail "unexpected accessibility or interpreter dependency in the runtime closure"
+fi
+
 for file in \
     share/wayland-sessions/minde.desktop \
     share/minde/default-config.scm \

@@ -8,8 +8,8 @@ if [ "${1:-}" != --isolated ]; then
     trap 'rm -rf "$bus_runtime"' EXIT
     unset DISPLAY WAYLAND_DISPLAY AT_SPI_BUS_ADDRESS
     export XDG_RUNTIME_DIR="$bus_runtime"
-    # The development manifest has no interpreter. Add it only to the demo
-    # app's environment when the caller provided GTK bindings without one.
+    # The development manifest has no interpreter. Add it to the GTK3 fixture's test shell
+    # when the caller provided GTK bindings without one.
     if command -v guix >/dev/null && ! python3 -c 'import gi' 2>/dev/null; then
         dbus-run-session -- guix shell -m manifest.scm python python-pygobject \
             gtk+@3 at-spi2-core dbus gobject-introspection -- sh tests/a11y-e2e.sh --isolated

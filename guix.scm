@@ -45,25 +45,8 @@
              (gnu packages linux)
              (gnu packages bash))
 
-;; The compositor uses the libinput ABI, udev rules and device quirks.
-;; Guix also ships diagnostic commands in libinput-minimal's sole output.
-(define libinput-runtime
-  (package
-    (inherit libinput-minimal)
-    (name "libinput-runtime")
-    (arguments
-     (substitute-keyword-arguments (package-arguments libinput-minimal)
-       ((#:phases phases)
-        `(modify-phases ,phases
-           (add-after 'install 'remove-diagnostic-tools
-             (lambda* (#:key outputs #:allow-other-keys)
-               (let ((out (assoc-ref outputs "out")))
-                 (for-each (lambda (dir)
-                             (let ((path (string-append out dir)))
-                               (when (file-exists? path) (delete-file-recursively path))))
-                           '("/bin" "/libexec/libinput" "/share/man" "/share/zsh")))))))))))
-
 (define %source-dir (dirname (current-filename)))
+(primitive-load (string-append %source-dir "/guix/runtime-libraries.scm"))
 (define %project-version "1.0.0-rc1")
 (define %source-archive (getenv "MINDE_SOURCE_ARCHIVE"))
 (define %build-revision
@@ -98,7 +81,8 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
               '("target" ".git" ".local" ".cache" ".claude"
                 ".agents" ".codex" "build")))))
 
-(package
+(with-runtime-libraries
+ (package
   (name "minde")
   (version (or (getenv "MINDE_VERSION") %project-version))
   (source
@@ -398,4 +382,4 @@ Type=Application
    "minde is a Wayland compositor built on Smithay whose entire policy
 layer (frames, groups, keybindings) lives in embedded Guile Scheme, with a
 live REPL for runtime reconfiguration.")
-  (license license:gpl3+))
+  (license license:gpl3+)))
