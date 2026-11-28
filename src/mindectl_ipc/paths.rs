@@ -41,7 +41,7 @@ pub fn private_a11y_socket() -> Option<PathBuf> {
     let directory = root.join("minde");
     let socket = directory.join("a11y.sock");
     let private = |path: &Path, kind: fn(&std::fs::FileType) -> bool| {
-        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+        entry_metadata(path).is_ok_and(|metadata| {
             kind(&metadata.file_type())
                 && metadata.uid() == effective_uid()
                 && metadata.mode() & 0o077 == 0
@@ -56,9 +56,15 @@ pub fn private_a11y_socket() -> Option<PathBuf> {
 
 /// A private directory owned by the effective user.
 pub fn is_private_directory(directory: &Path) -> bool {
-    std::fs::symlink_metadata(directory).is_ok_and(|metadata| {
+    entry_metadata(directory).is_ok_and(|metadata| {
         metadata.is_dir() && metadata.uid() == effective_uid() && metadata.mode() & 0o077 == 0
     })
+}
+
+/// Strip trailing slashes and dots before lstat: either suffix otherwise
+/// causes the kernel to follow a final symlink even with AT_SYMLINK_NOFOLLOW.
+pub fn entry_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path.components().as_path())
 }
 
 /// Authenticate the connected endpoint before exchanging any application bytes.

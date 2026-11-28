@@ -109,6 +109,14 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
         ;; cargo's .cargo-checksum.json for those crates.
         (delete 'patch-source-shebangs)
         (delete 'patch-generated-file-shebangs)
+        (add-after 'unpack 'pin-ipc-test-shell
+          (lambda _
+            ;; The IPC tests exec the source launcher and generate executable
+            ;; fixtures, before the standard installed shebang patching phase.
+            (substitute* '("scripts/mindectl" "tests/mindectl_ipc_helpers.rs"
+                           "tests/mindectl_ipc_parity.rs")
+              (("#!/bin/sh")
+               (string-append "#!" #$(this-package-input "bash-minimal") "/bin/sh")))))
         (add-after 'unpack 'pin-python-helpers
           (lambda _
             ;; The launcher execs the helpers during check as well as after install.
