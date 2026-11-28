@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Inspect and control a compositor window through its AT-SPI tree."""
+import argparse
 import os
 import socket
 import stat
@@ -32,13 +33,22 @@ def runtime_dir():
         os.environ.get("TMPDIR") or "/tmp", f"minde-{os.geteuid()}")
 
 
+def peer_pid(sock):
+    pid, uid, _ = struct.unpack("=iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.geteuid() or pid <= 0:
+        raise PermissionError("IPC peer must belong to the calling user")
+    return pid
+
+
 def ipc_reply(path, expression):
     try:
-        private_directory(os.path.dirname(os.path.abspath(path)))
+        path = os.path.realpath(path, strict=True)
+        private_directory(os.path.dirname(path))
         deadline = time.monotonic() + 2
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(2)
-            sock.connect(os.fspath(path))
+            sock.connect(path)
+            peer_pid(sock)
             sock.sendall(expression.encode("ascii"))
             sock.shutdown(socket.SHUT_WR)
             reply = bytearray()
@@ -64,7 +74,7 @@ def check_lock(path):
         raise Failure("transport", "invalid lock reply from compositor", 3)
 
 
-def resolve_identity(window, ipc_socket, *, app_id=False):
+def resolve_identity(window, ipc_socket, *, app_id=False, require_focus=False):
     import re
     if not re.fullmatch(r"[0-9]+", str(window)):
         raise Failure("invalid-target", "expected a numeric window ID", 2)
@@ -72,11 +82,16 @@ def resolve_identity(window, ipc_socket, *, app_id=False):
     fields = "(map char->integer (string->list (car title)))"
     if app_id:
         fields += " (map char->integer (string->list (cdr title)))"
+    identity = f"(and title pid (list pid {fields}))"
+    if require_focus:
+        identity = f"(if (eqv? (focused-window-id) {wid}) {identity} 'unfocused)"
     expr = (f"(if (wm-session-locked?) 'locked (let ((title (wm-window-title {wid})) "
-            f"(pid (wm-window-pid {wid}))) (and title pid (list pid {fields}))))")
+            f"(pid (wm-window-pid {wid}))) (and title pid {identity})))")
     reply = ipc_reply(ipc_socket, expr)
     if reply == b"(ok locked)":
         raise Failure("locked", "session is locked")
+    if reply == b"(ok unfocused)":
+        raise Failure("unverified-target", "The requested compositor window must have focus")
     unknown = "cannot resolve window identity (unknown window, PID unavailable, or incompatible compositor)"
     if reply == b"(ok #f)" or reply.startswith(b"(error "):
         raise Failure("unknown-window", unknown)
@@ -199,21 +214,30 @@ def request(atspi, args, snapshot=None):
     desktop = atspi.get_desktop(0)
     if desktop is None:
         raise Failure("bus-unavailable", "AT-SPI desktop is unavailable")
+    # Keep libatspi from serving old child counts, roles or names during a
+    # live lookup. GetItems remains available independently for read hits.
+    desktop.set_cache_mask(atspi.Cache.NONE)
 
     def windows():
         for _, app in children(desktop):
             if app.get_process_id() == args.pid:
+                app.set_cache_mask(atspi.Cache.NONE)
                 for _, window in children(app):
                     if window.get_name() == args.title:
                         yield window
 
     window = unique(windows(), "accessible window (check PID, title and toolkit accessibility)")
     depth = getattr(args, "depth", None)
+    if args.operation not in READ_ONLY:
+        snapshot = None
     try:
         return window_request(atspi, args, window, depth, snapshot)
+    except Failure as exc:
+        if snapshot is None or exc.code not in ("not-found", "ambiguous"):
+            raise
     except StaleSnapshot:
-        # Materializing a cached selector failed before an action was issued.
-        return window_request(atspi, args, window, depth, None)
+        pass
+    return window_request(atspi, args, window, depth, None)
 
 
 def window_request(atspi, args, window, depth, snapshot):
@@ -438,16 +462,22 @@ VERSION_MISMATCH = b"MINDE-A11Y-VERSION-MISMATCH\n"
 MAX_BODY = 16 * 1024 * 1024
 
 
+class StoreOnce(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"provide {option_string} only once")
+        setattr(namespace, self.dest, value)
+
+
 def parse_args(argv):
-    import argparse
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      epilog='batch reads a JSON array from stdin, e.g. [{"op":"find","name":"OK"}]. '
                                      "Run --serve alone to listen for requests.")
     parser.add_argument("operation", choices=(*OPERATIONS, "batch"))
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--window", type=int)
+    target.add_argument("--window", type=int, action=StoreOnce)
     target.add_argument("--pid", type=int)
-    parser.add_argument("--ipc-socket")
+    parser.add_argument("--ipc-socket", action=StoreOnce)
     parser.add_argument("--title")
     parser.add_argument("--depth", type=int, help="limit lookup below each search root (root depth is zero)")
     for key in OPTIONS[1:]:
@@ -487,7 +517,6 @@ def load_atspi():
 
 
 def batch_args(base, item):
-    import argparse
     if not isinstance(item, dict) or item.get("op") not in OPERATIONS:
         raise Failure("invalid-operation", "Expected an object with an AT-SPI operation in op")
     args = argparse.Namespace(**vars(base))
@@ -512,6 +541,54 @@ def error_result(exc):
     return {"ok": False, "error": getattr(exc, "code", "atspi-error"), "message": str(exc)}
 
 
+def response_too_large():
+    return {"ok": False, "error": {"code": "response-too-large", "message": "Response exceeds size limit"}}
+
+
+def run_batch(args, batch, recheck):
+    import json
+    import signal
+
+    def partial_header(error, index):
+        return json.dumps(dict(error, failed_index=index))[:-1] + ', "completed": ['
+
+    def emit(header):
+        print(header + ",".join(results) + "]}")
+
+    success = '{"ok":true,"results":['
+    # Keep room for a structured size error and every completed result.
+    reserve = max(len(success), len(partial_header(response_too_large(), len(batch)))) + len("]}\n")
+    results = []
+    size = 0
+    use_snapshot = True
+    for index, item in enumerate(batch):
+        try:
+            signal.alarm(15)
+            op = batch_args(args, item)
+            recheck()
+            if op.operation not in READ_ONLY:
+                op.pre_mutation = recheck
+                # A toolkit may keep returning stale GetItems rows after its
+                # action. All later reads in this batch traverse live.
+                use_snapshot = False
+            atspi = load_atspi()
+            result = json.dumps(request(atspi, op, make_snapshot(atspi) if use_snapshot else None))
+        except Exception as exc:
+            header = partial_header(error_result(exc), index)
+            if len(header) + size + len("]}\n") > MAX_BODY:
+                emit(partial_header(response_too_large(), index))
+                return 1
+            emit(header)
+            return getattr(exc, "status", 1)
+        size += len(result) + bool(results)
+        if size + reserve > MAX_BODY:
+            emit(partial_header(response_too_large(), index))
+            return 1
+        results.append(result)
+    emit(success)
+    return 0
+
+
 def run_request(argv, stdin_bytes, *, daemon=False):
     import json
     import signal
@@ -528,7 +605,7 @@ def run_request(argv, stdin_bytes, *, daemon=False):
             check_lock(path)
         validate(args)
 
-        def pre_mutation():
+        def recheck():
             if args.window is not None:
                 if resolve_identity(args.window, path) != (args.pid, args.title):
                     raise Failure("unknown-window", "window identity changed during request")
@@ -536,10 +613,11 @@ def run_request(argv, stdin_bytes, *, daemon=False):
                 check_lock(path)
 
         if args.operation != "batch":
-            if guarded and args.operation not in READ_ONLY:
-                args.pre_mutation = pre_mutation
+            read_only = args.operation in READ_ONLY
+            if guarded and not read_only:
+                args.pre_mutation = recheck
             atspi = load_atspi()
-            result = request(atspi, args, make_snapshot(atspi))
+            result = request(atspi, args, make_snapshot(atspi) if read_only else None)
             print(json.dumps({"ok": True, "result": result}))
             return 0
         try:
@@ -548,20 +626,7 @@ def run_request(argv, stdin_bytes, *, daemon=False):
             raise Failure("invalid-batch", "Expected a JSON array of operations on stdin") from exc
         if not isinstance(batch, list):
             raise Failure("invalid-batch", "Expected a JSON array of operations on stdin")
-        results = []
-        for index, item in enumerate(batch):
-            try:
-                signal.alarm(15)
-                op = batch_args(args, item)
-                if op.operation not in READ_ONLY:
-                    op.pre_mutation = pre_mutation
-                atspi = load_atspi()
-                results.append(request(atspi, op, make_snapshot(atspi)))
-            except Exception as exc:
-                print(json.dumps(dict(error_result(exc), failed_index=index, completed=results)))
-                return getattr(exc, "status", 1)
-        print(json.dumps({"ok": True, "results": results}))
-        return 0
+        return run_batch(args, batch, recheck)
     except Exception as exc:
         error = error_result(exc)
         if args.operation == "batch":
@@ -591,18 +656,18 @@ def exact(stream, size):
     return data
 
 
-def sizes(line):
+def sizes(line, *, response=False):
     import re
     fields = re.fullmatch(rb"MINDE-A11Y-V1 ([0-9]{1,9}) ([0-9]{1,9}) ([0-9]{1,9})\n", line)
     if not fields:
         raise ValueError("invalid a11y protocol header")
     parts = tuple(map(int, fields.groups()))
-    if sum(parts) > MAX_BODY:
+    if sum(parts[1:] if response else parts) > MAX_BODY:
         raise ValueError("a11y message exceeds size limit")
     return parts
 
 
-def same_bus(conn, bus):
+def same_bus(pid, bus):
     if bus != os.environb.get(b"AT_SPI_BUS_ADDRESS", b""):
         return False
     if bus:
@@ -610,9 +675,6 @@ def same_bus(conn, bus):
     # With no explicit AT-SPI address libatspi asks org.a11y.Bus on the
     # session bus. The same runtime directory can host multiple private buses
     # (e.g. dbus-run-session); empty wire addresses alone cannot identify one.
-    pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    if uid != os.geteuid() or pid <= 0:
-        return False
     try:
         with open(f"/proc/{pid}/environ", "rb") as environ:
             fields = environ.read(2 * 1024 * 1024 + 1)
@@ -628,6 +690,8 @@ def same_bus(conn, bus):
 def handle_connection(conn):
     from contextlib import redirect_stderr, redirect_stdout
     from io import StringIO
+    import json
+    pid = peer_pid(conn)
     with conn.makefile("rb") as stream:
         header = stream.readline(128)
         if header.startswith(b"MINDE-A11Y-V") and not header.startswith(PROTOCOL + b" "):
@@ -639,7 +703,7 @@ def handle_connection(conn):
         # batch can finish their write before checking for a bus mismatch.
         argv_bytes = exact(stream, argv_len)
         stdin_bytes = exact(stream, stdin_len)
-        if not same_bus(conn, bus):
+        if not same_bus(pid, bus):
             conn.sendall(BUS_MISMATCH)
             return
         argv = [os.fsdecode(arg) for arg in argv_bytes.split(b"\0")]
@@ -651,6 +715,10 @@ def handle_connection(conn):
                 status = exc.code  # argparse usage or help
         out = stdout.getvalue().encode("utf-8", "backslashreplace")
         err = stderr.getvalue().encode("utf-8", "backslashreplace")
+        if len(out) + len(err) > MAX_BODY:
+            out = (json.dumps(dict(response_too_large(), completed=[])) + "\n").encode("ascii")
+            err = b""
+            status = 1
         header = b"%s %d %d %d\n" % (PROTOCOL, status, len(out), len(err))
         conn.sendall(header + out + err)
 
@@ -763,7 +831,7 @@ def client(argv, stdin_bytes):
                 header = stream.readline(128)
                 if header in (BUS_MISMATCH, VERSION_MISMATCH):
                     return None
-                status, stdout_len, stderr_len = sizes(header)
+                status, stdout_len, stderr_len = sizes(header, response=True)
                 out = exact(stream, stdout_len)
                 err = exact(stream, stderr_len)
         except (OSError, ValueError) as exc:
@@ -791,12 +859,17 @@ def main(argv=None):
                 option, equals, value = arg.partition("=")
                 if option in ("--window", "--ipc-socket"):
                     explicit_target = True
-                # Detached servers run in /. Normalize relative socket paths.
+                # Detached servers run in /. Preserve symlinks and .. for the
+                # same realpath check used by one-shot requests.
                 if option == "--ipc-socket":
-                    if equals:
-                        forwarded[i] = option + "=" + os.path.abspath(value)
-                    elif i + 1 < len(argv):
-                        forwarded[i + 1] = os.path.abspath(argv[i + 1])
+                    if equals and value:
+                        forwarded[i] = option + "=" + os.path.join(os.getcwd(), value)
+                    elif not equals and i + 1 < len(argv):
+                        # Leave option tokens visible to argparse, including a
+                        # repeated --ipc-socket that is missing its first value.
+                        value = argv[i + 1]
+                        if value and not value.startswith("-"):
+                            forwarded[i + 1] = os.path.join(os.getcwd(), value)
             # A legacy PID/title caller can use a standalone AT-SPI bus.
             if explicit_target or os.path.exists(os.path.join(runtime_dir(), "minde-ipc.sock")):
                 status = client(forwarded, data)

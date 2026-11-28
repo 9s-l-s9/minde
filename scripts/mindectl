@@ -25,15 +25,48 @@ native_command() {
     esac
 }
 
-if [ -z "${MINDE_NO_NATIVE_CTL+x}${MINDE_GUILE+x}" ] && native_command "$@"; then
-    for native in "$script_dir/mindectl-ipc" \
-                  "$script_dir/../target/release/mindectl-ipc" \
-                  "$script_dir/../target/debug/mindectl-ipc"; do
-        if [ -f "$native" ] && [ -x "$native" ]; then
-            exec "$native" "$@"
-        fi
+reject_target_options() {
+    target_command=$1
+    if [ "$target_command" = surfaces ]; then shift; else shift 3; fi
+    seen_window=false
+    for arg do
+        case $arg in
+            --ipc-socket|--ipc-socket=*) option=--ipc-socket ;;
+            --window|--window=*)
+                if [ "$target_command" = surfaces ] && [ "$seen_window" = false ]; then
+                    seen_window=true
+                    continue
+                fi
+                option=--window ;;
+            *) continue ;;
+        esac
+        echo "mindectl: provide $option only once" >&2
+        exit 2
     done
-fi
+}
+
+case ${1:-} in
+    a11y|browser)
+        case ${2:-} in
+            -h|--help|broker) ;;
+            *) if [ "$#" -ge 3 ]; then reject_target_options "$@"; fi ;;
+        esac ;;
+    surfaces) reject_target_options "$@" ;;
+esac
+
+case ${0##*/} in
+    mindectl-guile) ;;
+    *)
+        if [ -z "${MINDE_NO_NATIVE_CTL+x}${MINDE_GUILE+x}" ] && native_command "$@"; then
+            for native in "$script_dir/mindectl-ipc" \
+                          "$script_dir/../target/release/mindectl-ipc" \
+                          "$script_dir/../target/debug/mindectl-ipc"; do
+                if [ -f "$native" ] && [ -x "$native" ]; then
+                    exec "$native" "$@"
+                fi
+            done
+        fi ;;
+esac
 
 # The Guix package pins this to its guile store path (guix.scm rewrites the
 # line); developers can point it elsewhere with MINDE_GUILE.

@@ -4,7 +4,6 @@
 (define-module (minde control)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
-  #:use-module (srfi srfi-14)
   #:use-module (ice-9 match)
   #:use-module (ice-9 format)
   #:use-module ((rnrs base) #:select (vector-map))
@@ -705,7 +704,6 @@ This procedure never waits or silently retries."
 (define %event-cache (make-vector %event-cache-slots #f))
 (define %event-read-options (read-options))
 (define %event-read-hash-procedures (copy-datum (read-hash-procedures)))
-(define %event-reader-syntax (char-set #\# #\|))
 
 (define-inlinable (event-cache-index line)
   (and (<= (string-length line) %event-cache-max-chars)
@@ -738,20 +736,9 @@ This procedure never waits or silently retries."
 (define-inlinable (cache-event! index line datum)
   (vector-set! %event-cache index (cons (string-copy line) datum)))
 
-(define (remember-hook-event! line datum)
-  ;; The publisher already normalized the payload. Alternate Guile printers
-  ;; can emit |symbols| or #u8"bytes" that need a matching reader. Let replay
-  ;; parse those lines. Other # forms include unreadable uninterned symbols,
-  ;; so check their original shape. User hooks still own the original args.
-  (let ((index (event-cache-index line)))
-    (when (and index (symbol? (car datum))
-               (not (event-cache-ref index line))
-               (let ((syntax (string-index line %event-reader-syntax)))
-                 (or (not syntax)
-                     (and (not (string-index line #\| syntax))
-                          (not (string-contains line "#u8\"" syntax))
-                          (cacheable-event-datum? datum 128)))))
-      (cache-event! index line (copy-datum datum)))))
+(define (event-cache-reader?)
+  (and (equal? (read-options) %event-read-options)
+       (equal? (read-hash-procedures) %event-read-hash-procedures)))
 
 (define (read-event-datum line)
   (catch #t
@@ -765,6 +752,16 @@ This procedure never waits or silently retries."
                (or (eof-object? (peek-char port)) (eof-object? (read port)))
                datum))))
     (lambda _ #f)))
+
+(define (remember-hook-event! line datum)
+  ;; The publisher's writer can use a different escape syntax from the
+  ;; journal reader. Seed only with a verified round trip under its settings.
+  (let ((index (event-cache-index line)))
+    (when (and index (not (event-cache-ref index line)) (event-cache-reader?))
+      (let ((parsed (read-event-datum line)))
+        (when (and parsed (list? (cdr parsed))
+                   (cacheable-event-datum? parsed 128) (equal? parsed datum))
+          (cache-event! index line parsed))))))
 
 (define-inlinable (replay-event-fields sequence name payload retain?)
   (and payload (or retain? (list? payload))
@@ -796,8 +793,7 @@ This procedure never waits or silently retries."
   (if (or (not events) (null? events))
       #()
       ;; A local reader setting can change the meaning of an identical line.
-      (let ((cache? (and (equal? (read-options) %event-read-options)
-                         (equal? (read-hash-procedures) %event-read-hash-procedures))))
+      (let ((cache? (event-cache-reader?)))
         (list->vector
          (filter-map (lambda (entry) (replay-event entry redact? cache?)) events)))))
 
