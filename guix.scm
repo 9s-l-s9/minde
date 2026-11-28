@@ -179,6 +179,8 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                    (sessions (string-append out "/share/wayland-sessions"))
                    (mesa #$(this-package-input "mesa")))
               (install-file "target/release/minde" bin)
+              ;; Native control client; `cargo build --release` builds every [[bin]].
+              (install-file "target/release/mindectl-ipc" bin)
               (copy-recursively "scheme" (string-append share "/scheme"))
               (copy-recursively "scheme/minde"
                                 (string-append guile-site "/minde"))

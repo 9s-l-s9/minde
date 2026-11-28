@@ -114,7 +114,7 @@ impl Destination {
     }
 
     pub(crate) fn write_bgra(&self, width: u32, height: u32, pixels: &[u8]) -> io::Result<()> {
-        self.publish(|out| crate::png::write_bgra(out, width, height, pixels))
+        self.publish(|out| crate::png::write_bgra_compressed(out, width, height, pixels))
     }
 
     fn publish(
