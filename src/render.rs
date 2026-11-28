@@ -6,12 +6,14 @@
 //! (adapted from Smithay's `anvil` example; see NOTICE for the exact
 //! upstream revision).
 
+mod cursor_image;
+
 use smithay::{
     backend::renderer::{
         ImportAll, ImportMem, Renderer,
         element::{
             Kind,
-            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            memory::{MemoryBuffer, MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             solid::{SolidColorBuffer, SolidColorRenderElement},
             surface::WaylandSurfaceRenderElement,
         },
@@ -102,7 +104,7 @@ where
         let location = (position - geometry.loc.to_f64() - cursor.hotspot().to_f64())
             .to_physical(scale)
             .to_i32_round();
-        elements.extend(cursor.render_elements(renderer, location, scale));
+        cursor.append_elements(&mut elements, renderer, location, scale);
     }
     elements.extend(
         smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
@@ -167,20 +169,20 @@ impl BorderBuffers {
     /// coordinates, at the given output `scale`), in `color` (changes with
     /// prefix-key state, StumpWM style). `scale` is the output's fractional
     /// scale so the border tracks the same density as window content.
-    pub fn elements<R>(
+    pub fn append_elements<R>(
         &mut self,
+        out: &mut Vec<MindeRenderElements<R>>,
         geo: Rectangle<i32, Logical>,
         scale: Scale<f64>,
         color: [f32; 4],
         width: i32,
-    ) -> Vec<MindeRenderElements<R>>
-    where
+    ) where
         R: Renderer + ImportAll + ImportMem,
     {
         let (x, y, w, h) = (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
         let t = width.min((w - 1).max(0) / 2).min((h - 1).max(0) / 2);
         if t == 0 {
-            return Vec::new();
+            return;
         }
         // Drawn *inside* the rectangle: a frame filling the whole output
         // would otherwise have its border entirely off-screen.
@@ -190,7 +192,7 @@ impl BorderBuffers {
             ((x, y + t), (t, h - 2 * t)),         // left
             ((x + w - t, y + t), (t, h - 2 * t)), // right
         ];
-        let mut out = Vec::with_capacity(4);
+        out.reserve(4);
         for (buf, (loc, sz)) in self.buffers.iter_mut().zip(rects) {
             buf.update(sz, color);
             out.push(
@@ -204,7 +206,6 @@ impl BorderBuffers {
                 .into(),
             );
         }
-        out
     }
 }
 
@@ -329,6 +330,33 @@ fn put_px(data: &mut [u8], stride: usize, x: i32, y: i32, rgba: [u8; 4]) {
     data[off + 3] = rgba[3];
 }
 
+/// Borrow the visible UTF-8 rows. Stop decoding as soon as the last row fills,
+/// even when the remainder is one unterminated line.
+fn message_lines(mut text: &str, max_cols: usize, max_lines: usize) -> (Vec<&str>, usize) {
+    let mut rows = Vec::new();
+    let mut widest = 1;
+    while rows.len() < max_lines {
+        let mut end = 0;
+        let mut cols = 0;
+        for ch in text.chars().take(max_cols) {
+            if ch == '\n' {
+                break;
+            }
+            end += ch.len_utf8();
+            cols += 1;
+        }
+        rows.push(&text[..end]);
+        widest = widest.max(cols);
+        text = &text[end..];
+        if let Some(next) = text.strip_prefix('\n') {
+            text = next;
+        } else if text.is_empty() {
+            break;
+        }
+    }
+    (rows, widest)
+}
+
 /// Layout in logical pixels, rasterize at integer-ceil output density.
 fn rasterize_message(text: &str, key: MessageKey) -> MessageBuffer {
     let font = message_font();
@@ -343,29 +371,8 @@ fn rasterize_message(text: &str, key: MessageKey) -> MessageBuffer {
     let inset = style.padding + style.border_width;
     let max_cols = (((max_w * 8 / 10) - 2 * inset) / advance.max(1)).max(1) as usize;
     let max_lines = ((((max_h * 8 / 10) - 2 * inset) / line_h.max(1)).max(1)) as usize;
-    let mut lines: Vec<String> = Vec::new();
-    'outer: for raw in text.split('\n') {
-        let chars: Vec<char> = raw.chars().collect();
-        if chars.is_empty() {
-            lines.push(String::new());
-        }
-        for chunk in chars.chunks(max_cols) {
-            lines.push(chunk.iter().collect());
-            if lines.len() >= max_lines {
-                break 'outer;
-            }
-        }
-        if lines.len() >= max_lines {
-            break;
-        }
-    }
-
-    let cols = lines
-        .iter()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(1) as i32;
+    let (lines, cols) = message_lines(text, max_cols, max_lines);
+    let cols = cols as i32;
     let size = (
         (cols * advance + 2 * inset).clamp(1, max_w),
         (lines.len() as i32 * line_h + 2 * inset).clamp(1, max_h),
@@ -374,25 +381,25 @@ fn rasterize_message(text: &str, key: MessageKey) -> MessageBuffer {
     let border_width = style.border_width * scale;
 
     let stride = w as usize * 4;
-    let mut data = vec![0u8; stride * h as usize];
-
-    for y in 0..h {
-        for x in 0..w {
-            let border = x < border_width
-                || y < border_width
-                || x >= w - border_width
-                || y >= h - border_width;
-            put_px(
-                &mut data,
-                stride,
-                x,
-                y,
-                if border {
-                    style.border_color
-                } else {
-                    style.background
-                },
-            );
+    let mut memory = MemoryBuffer::new(smithay::backend::allocator::Fourcc::Argb8888, (w, h));
+    let data: &mut [u8] = &mut memory;
+    let bgra = |[r, g, b, a]: [u8; 4]| [b, g, r, a];
+    let border = bgra(style.border_color);
+    let background = bgra(style.background);
+    let edge = border_width.clamp(0, w) as usize;
+    let interior_end = (w as usize - edge).max(edge);
+    for (y, row) in data
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_exact_mut(w as usize)
+        .enumerate()
+    {
+        if (y as i32) < border_width || y as i32 >= h - border_width {
+            row.fill(border);
+        } else {
+            row[..edge].fill(border);
+            row[edge..interior_end].fill(background);
+            row[interior_end..].fill(border);
         }
     }
 
@@ -424,25 +431,20 @@ fn rasterize_message(text: &str, key: MessageKey) -> MessageBuffer {
                         blend(style.foreground[2], style.background[2]),
                         0xff,
                     ];
-                    put_px(&mut data, stride, px, py, rgba);
+                    put_px(data, stride, px, py, rgba);
                 }
             }
         }
     }
 
-    let buffer = MemoryRenderBuffer::from_slice(
-        &data,
-        smithay::backend::allocator::Fourcc::Argb8888,
-        (w, h),
-        scale,
-        smithay::utils::Transform::Normal,
-        None,
-    );
+    let bytes = memory.len();
+    let buffer =
+        MemoryRenderBuffer::from_memory(memory, scale, smithay::utils::Transform::Normal, None);
 
     MessageBuffer {
         buffer,
         size,
-        bytes: data.len(),
+        bytes,
     }
 }
 
@@ -489,9 +491,8 @@ const DEFAULT_CURSOR_SIZE: u32 = 24;
 const DEFAULT_CURSOR_THEME: &str = "default";
 
 /// A decoded, ready-to-render themed cursor image. Animated cursors are
-/// loaded as their first frame only (documented limitation); the crate
-/// returns frames in file order and we keep the first of the chosen size.
-#[derive(Clone)]
+/// loaded as their first frame only (documented limitation); the file
+/// stores frames in file order and we keep the first of the chosen size.
 struct ThemedCursor {
     buffer: MemoryRenderBuffer,
     /// Logical hotspot; preserve fractions until rounding for the output.
@@ -528,36 +529,31 @@ impl XCursorLoader {
 
     /// Returns the themed image for `icon` at the given integer output
     /// scale, or `None` when the theme (or the icon within it) is absent.
-    fn get(&mut self, icon: CursorIcon, int_scale: i32) -> Option<ThemedCursor> {
-        let key = (icon.name(), int_scale);
-        if let Some(cached) = self.cache.get(&key) {
-            return cached.clone();
-        }
-        let loaded = self.load(icon, int_scale);
-        self.cache.insert(key, loaded.clone());
-        loaded
+    fn get(&mut self, icon: CursorIcon, int_scale: i32) -> Option<&ThemedCursor> {
+        self.cache
+            .entry((icon.name(), int_scale))
+            .or_insert_with(|| Self::load(&self.theme, self.base_size, icon, int_scale))
+            .as_ref()
     }
 
-    fn load(&self, icon: CursorIcon, int_scale: i32) -> Option<ThemedCursor> {
-        let target = self.base_size.saturating_mul(int_scale.max(1) as u32);
+    fn load(
+        theme: &xcursor::CursorTheme,
+        base_size: u32,
+        icon: CursorIcon,
+        int_scale: i32,
+    ) -> Option<ThemedCursor> {
+        let target = base_size.saturating_mul(int_scale.max(1) as u32);
         // Try the canonical CSS/cursor-shape name first, then the legacy
         // Xcursor aliases (e.g. "left_ptr" for Default).
         let path = std::iter::once(icon.name())
             .chain(icon.alt_names().iter().copied())
-            .find_map(|name| self.theme.load_icon(name))?;
+            .find_map(|name| theme.load_icon(name))?;
         let bytes = std::fs::read(path).ok()?;
-        let images = xcursor::parser::parse_xcursor(&bytes)?;
-        // Pick the nominal size closest to the target; among equal-size
-        // frames `min_by_key` keeps the first (frame 0 of an animation).
-        let image = images
-            .iter()
-            .min_by_key(|img| (img.size as i64 - target as i64).abs())?;
-        // Xcursor stores each pixel as a little-endian 0xAARRGGBB u32, so the
-        // raw file bytes (`pixels_rgba`) are B,G,R,A in memory -- exactly the
-        // DRM Argb8888 layout the rest of the renderer expects.
+        let image = cursor_image::select(&bytes, target)?;
+        // Native little-endian Xcursor pixels are DRM Argb8888.
         let buffer_scale = int_scale.max(1);
         let buffer = MemoryRenderBuffer::from_slice(
-            &image.pixels_rgba,
+            image.pixels,
             smithay::backend::allocator::Fourcc::Argb8888,
             (image.width as i32, image.height as i32),
             buffer_scale,
@@ -621,18 +617,18 @@ impl CursorState {
     /// `CursorImageStatus`: hidden while a client requested no cursor,
     /// the client's own surface while `Surface(..)`, and the themed
     /// Xcursor image (or built-in fallback) while `Named(..)`.
-    pub fn render_elements<R>(
+    pub fn append_elements<R>(
         &mut self,
+        out: &mut Vec<MindeRenderElements<R>>,
         renderer: &mut R,
         location: Point<i32, Physical>,
         scale: Scale<f64>,
-    ) -> Vec<MindeRenderElements<R>>
-    where
+    ) where
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
         match &self.status {
-            CursorImageStatus::Hidden => vec![],
+            CursorImageStatus::Hidden => {}
             CursorImageStatus::Named(icon) => {
                 let icon = *icon;
                 let int_scale = cursor_scale(scale);
@@ -649,7 +645,10 @@ impl CursorState {
                         None,
                         Kind::Cursor,
                     ) {
-                        Ok(elem) => return vec![elem.into()],
+                        Ok(elem) => {
+                            out.push(elem.into());
+                            return;
+                        }
                         Err(err) => {
                             tracing::warn!(?err, "failed to render themed cursor");
                         }
@@ -665,26 +664,27 @@ impl CursorState {
                     None,
                     Kind::Cursor,
                 ) {
-                    Ok(elem) => vec![elem.into()],
+                    Ok(elem) => out.push(elem.into()),
                     Err(err) => {
                         tracing::warn!(?err, "failed to render fallback cursor");
-                        vec![]
                     }
                 }
             }
             CursorImageStatus::Surface(surface) => {
                 if !surface.alive() {
                     self.status = CursorImageStatus::default_named();
-                    return vec![];
+                    return;
                 }
-                smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
-                    renderer,
-                    surface,
-                    location,
-                    scale,
-                    1.0,
-                    Kind::Cursor,
-                )
+                out.extend(
+                    smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
+                        renderer,
+                        surface,
+                        location,
+                        scale,
+                        1.0,
+                        Kind::Cursor,
+                    ),
+                );
             }
         }
     }
@@ -722,6 +722,238 @@ mod tests {
             })
             .unwrap();
         bytes
+    }
+
+    fn reference_raster(text: &str, key: MessageKey) -> (MessageBuffer, usize) {
+        let font = message_font();
+        let (style, scale) = (key.style, key.scale);
+        let (max_w, max_h) = key.bounds;
+        let font_px = style.font_size as f32;
+        let advance = font.metrics('M', font_px).advance_width.ceil() as i32;
+        let line_h = (font_px * 1.35).ceil() as i32;
+        let baseline = (font_px * 1.05).ceil() as i32;
+
+        // Hard-wrap to the width budget, clamp to the height budget.
+        let inset = style.padding + style.border_width;
+        let max_cols = (((max_w * 8 / 10) - 2 * inset) / advance.max(1)).max(1) as usize;
+        let max_lines = ((((max_h * 8 / 10) - 2 * inset) / line_h.max(1)).max(1)) as usize;
+        let mut chars_staged = 0;
+        let mut lines: Vec<String> = Vec::new();
+        'outer: for raw in text.split('\n') {
+            let chars: Vec<char> = raw.chars().collect();
+            chars_staged += chars.len();
+            if chars.is_empty() {
+                lines.push(String::new());
+            }
+            for chunk in chars.chunks(max_cols) {
+                lines.push(chunk.iter().collect());
+                if lines.len() >= max_lines {
+                    break 'outer;
+                }
+            }
+            if lines.len() >= max_lines {
+                break;
+            }
+        }
+
+        let cols = lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(1)
+            .max(1) as i32;
+        let size = (
+            (cols * advance + 2 * inset).clamp(1, max_w),
+            (lines.len() as i32 * line_h + 2 * inset).clamp(1, max_h),
+        );
+        let (w, h) = (size.0 * scale, size.1 * scale);
+        let border_width = style.border_width * scale;
+
+        let stride = w as usize * 4;
+        let mut data = vec![0u8; stride * h as usize];
+
+        for y in 0..h {
+            for x in 0..w {
+                let border = x < border_width
+                    || y < border_width
+                    || x >= w - border_width
+                    || y >= h - border_width;
+                put_px(
+                    &mut data,
+                    stride,
+                    x,
+                    y,
+                    if border {
+                        style.border_color
+                    } else {
+                        style.background
+                    },
+                );
+            }
+        }
+
+        for (row, line) in lines.iter().enumerate() {
+            let y0 = inset + row as i32 * line_h;
+            for (col, ch) in line.chars().enumerate() {
+                let (metrics, bitmap) = rasterize_cached(font, ch, style.font_size * scale);
+                let gx = (inset + col as i32 * advance) * scale + metrics.xmin;
+                let gy = (y0 + baseline) * scale - metrics.height as i32 - metrics.ymin;
+                for by in 0..metrics.height as i32 {
+                    for bx in 0..metrics.width as i32 {
+                        let cov = bitmap[(by * metrics.width as i32 + bx) as usize] as u32;
+                        if cov == 0 {
+                            continue;
+                        }
+                        let (px, py) = (gx + bx, gy + by);
+                        if px < border_width
+                            || py < border_width
+                            || px >= w - border_width
+                            || py >= h - border_width
+                        {
+                            continue;
+                        }
+                        let blend =
+                            |f: u8, b: u8| ((f as u32 * cov + b as u32 * (255 - cov)) / 255) as u8;
+                        let rgba = [
+                            blend(style.foreground[0], style.background[0]),
+                            blend(style.foreground[1], style.background[1]),
+                            blend(style.foreground[2], style.background[2]),
+                            0xff,
+                        ];
+                        put_px(&mut data, stride, px, py, rgba);
+                    }
+                }
+            }
+        }
+
+        let buffer = MemoryRenderBuffer::from_slice(
+            &data,
+            smithay::backend::allocator::Fourcc::Argb8888,
+            (w, h),
+            scale,
+            smithay::utils::Transform::Normal,
+            None,
+        );
+
+        (
+            MessageBuffer {
+                buffer,
+                size,
+                bytes: data.len(),
+            },
+            chars_staged,
+        )
+    }
+
+    #[test]
+    fn message_rows_handle_wrap_boundaries_and_empty_lines() {
+        assert_eq!(message_lines("", 2, 3), (vec![""], 1));
+        assert_eq!(message_lines("🙂ß\n\nΩ", 2, 3), (vec!["🙂ß", "", "Ω"], 2));
+        assert_eq!(message_lines("🙂ßΩ\n", 2, 3), (vec!["🙂ß", "Ω", ""], 2));
+        assert_eq!(message_lines("1234\n567", 2, 2), (vec!["12", "34"], 2));
+    }
+
+    #[test]
+    fn message_raster_matches_reference_pixels() {
+        let long_line = "λ".repeat(524_288);
+        for (text, bounds, border_width) in [
+            ("", (1, 1), 4),
+            ("\n\n", (42, 64), 0),
+            ("abc\n\nxyz\n", (95, 300), 2),
+            ("déjà vu\n↵ 👨‍🦰\n\n", (95, 175), 3),
+            ("negative glyph bearings: j", (9, 14), 7),
+            (long_line.as_str(), (320, 120), 1),
+        ] {
+            for scale in [1, 2] {
+                let key = MessageKey {
+                    scale,
+                    bounds,
+                    style: MessageStyle {
+                        border_width,
+                        foreground: [0x32, 0x91, 0xe7, 0x12],
+                        background: [0xca, 0x08, 0x61, 0x83],
+                        border_color: [0x5d, 0x24, 0x7b, 0xe9],
+                        ..MessageStyle::default()
+                    },
+                };
+                let (mut expected, _) = reference_raster(text, key);
+                let mut actual = rasterize_message(text, key);
+                assert_eq!(expected.size, actual.size);
+                assert_eq!(expected.bytes, actual.bytes);
+                assert_eq!(pixels(&mut expected), pixels(&mut actual));
+            }
+        }
+    }
+
+    #[test]
+    fn appending_border_preserves_order_and_element_ids() {
+        use smithay::backend::renderer::element::Element;
+        use smithay::backend::renderer::gles::GlesRenderer;
+        let geo = Rectangle::new((2, 3).into(), (20, 30).into());
+        let mut borders = BorderBuffers::default();
+        let mut elements: Vec<MindeRenderElements<GlesRenderer>> = Vec::with_capacity(8);
+        let scale = Scale::from(1.0);
+        borders.append_elements(&mut elements, geo, scale, BORDER_COLOR, 3);
+        borders.append_elements(&mut elements, geo, scale, BORDER_COLOR, 0);
+        borders.append_elements(&mut elements, geo, scale, BORDER_COLOR, 3);
+        assert_eq!(elements.len(), 8);
+        for (i, (loc, size)) in [
+            ((2, 3), (20, 3)),
+            ((2, 30), (20, 3)),
+            ((2, 6), (3, 24)),
+            ((19, 6), (3, 24)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                elements[i].geometry(scale),
+                Rectangle::new(loc.into(), size.into())
+            );
+            assert_eq!(elements[i].id(), elements[i + 4].id());
+        }
+    }
+
+    #[test]
+    #[ignore = "GPU-free interleaved message raster benchmark"]
+    fn bench_message_raster() {
+        use std::{hint::black_box, time::Instant};
+        let long_line = "x".repeat(1_048_576);
+        for (label, text, bounds, scale, iterations) in [
+            ("short", "workspace 2", (1280, 800), 1, 100),
+            ("1MiB", long_line.as_str(), (320, 120), 2, 4),
+        ] {
+            let key = MessageKey {
+                style: MessageStyle::default(),
+                bounds,
+                scale,
+            };
+            let (mut old, old_chars) = reference_raster(text, key);
+            let mut new = rasterize_message(text, key);
+            assert_eq!(pixels(&mut old), pixels(&mut new));
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..9 {
+                for variant in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        let result = if variant == 0 {
+                            reference_raster(black_box(text), key).0
+                        } else {
+                            rasterize_message(black_box(text), key)
+                        };
+                        black_box(result);
+                    }
+                    samples[variant].push(start.elapsed().as_nanos() / iterations);
+                }
+            }
+            for series in &mut samples {
+                series.sort_unstable();
+            }
+            eprintln!(
+                "raster {label} {scale}x ns/raster median (9 alternating rounds): {} -> {}; staged chars: {old_chars} -> 0; copied canvas bytes: {} -> 0",
+                samples[0][4], samples[1][4], old.bytes
+            );
+        }
     }
 
     #[test]

@@ -24,7 +24,6 @@ Entered with `guix shell -m manifest.scm`:
 - `pkg-config`
 - `guile`
 - `guile-json`
-- `python`
 - `curl`
 - `coreutils`
 - `tar`
@@ -76,7 +75,6 @@ Entered with `guix shell -m manifest.scm`:
 - `git-minimal`
 - `guile-3.0`
 - `pkg-config`
-- `python`
 - `rust`
 - `rust:cargo`
 - `rust:tools`
@@ -90,7 +88,7 @@ Entered with `guix shell -m manifest.scm`:
 - `guile-3.0`
 - `guile-json-4`
 - `libglvnd`
-- `libinput-minimal`
+- `libinput-runtime`
 - `libseat`
 - `libxkbcommon`
 - `mesa`
@@ -107,7 +105,7 @@ Entered with `guix shell -m manifest.scm`:
 
 | Path (relative to the package output) | Contents |
 |---|---|
-| `bin` | minde binary, minde-session wrapper, control helpers (minde-cmd, minde-msg, mindectl, minde-a11y), optional classifier client (minde-agent) |
+| `bin` | minde binary, minde-session wrapper, control helpers (minde-cmd, minde-msg, mindectl, mindectl-ipc, mindectl-guile, minde-a11y, minde-browser), optional classifier client (minde-agent) |
 | `share/minde` | runtime Scheme tree and default-config.scm |
 | `share/guile/site/3.0` | installed minde Guile modules (GUILE_LOAD_PATH root) |
 | `share/doc/minde` | README, changelog, policies, provenance, licenses, doc/, release/ |

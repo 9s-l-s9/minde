@@ -49,6 +49,15 @@ control of the compositor session. Do not proxy or expose it across users or
 machines. Its `0600` permissions protect this IPC endpoint; the Wayland
 socket has the separate trust implications described above.
 
+The native client checks the server UID with Linux `SO_PEERCRED` before
+sending a control expression. `mindectl batch` negotiates a persistent
+connection with `MINDE-IPC-STREAM-V1`. The compositor accepts up to 16
+streams, expires idle streams after 60 seconds and allows 250 ms of I/O
+per exchange, excluding Scheme evaluation. It processes one request at a
+time. Decimal byte lengths bound requests to 64 KiB, and the native client
+limits replies to 1 MiB. A lost reply after delivery leaves the outcome
+unknown.
+
 ## Input, clipboard, and diagnostics
 
 The compositor necessarily observes keyboard, pointer, window metadata and
@@ -124,3 +133,60 @@ existing entries at the socket path. Failure disables only the REPL.
 Smithay-derived files retain MIT identifiers and provenance in `NOTICE`; project
 code is GPL-3.0-or-later. Guix definitions and Cargo.lock pin the build inputs.
 Release archives are offline-reproducible by construction (see doc/releasing.md).
+
+## Accessibility over D-Bus
+
+`minde-a11y OP --window ID --ipc-socket PATH` asks the compositor for the
+session lock state and the window's PID and title in one evaluation. It then
+resolves the matching accessibility window on the session's AT-SPI bus.
+Ambiguous selectors fail before a widget action. Each request gets a fresh
+window lookup and accessibility cache snapshot. A batch checks the lock again
+before each mutation. Earlier successful operations remain applied if a later
+operation fails. The lock check and the toolkit action run in separate
+processes, so a lock transition can race an action already in progress.
+
+Both entrypoints speak AT-SPI2 directly over D-Bus in Rust. The client
+checks the peer UID with `SO_PEERCRED` before D-Bus authentication. Each
+invocation closes its connections on exit. There is no background
+`a11y.sock` daemon. Set `MINDE_A11Y_SNAPSHOT=0` to use live tree traversal.
+The `--pid PID --title TITLE` form supports operations on a standalone
+AT-SPI bus. PID-based batches require a reachable compositor control socket
+for the lock check. Supply `--ipc-socket PATH` to require the same check for
+a single PID-based operation.
+Treat a lost reply to a mutation as an unknown outcome and inspect the
+application before retrying.
+
+## Browser debugging
+
+`minde-browser` accepts a compositor window ID and control socket. It resolves
+the lock state, PID, title and application ID before discovering a debugger.
+The helper refuses password-manager application IDs, including Bitwarden and
+KeePassXC. Discovery reads the window process's command line and, for a
+browser-assigned port, its profile's port file. It checks the advertised
+loopback listener's inode against the process's open file descriptors.
+Discovery never probes unrelated ports or enables debugging in a running
+browser.
+
+For Chromium DevTools Protocol (CDP) targets, `find`, `click`, `fill` and
+`text` evaluate in the `minde-browser` isolated JavaScript world of the
+selected page's main frame. This world shares the DOM and has its own
+JavaScript globals and DOM prototypes. Page changes to methods such as
+`querySelectorAll` and `getBoundingClientRect` cannot replace the methods
+used by these helpers. Explicit `eval` expressions run in the page's main
+world and can access its globals.
+
+A TCP debugger can read pages, run scripts, send input and access data from
+authenticated sessions. Other local UIDs can connect to the same unauthenticated
+loopback listener. PID verification helps the helper reach the intended browser.
+Access controls in the helper, including its lock gate, apply only to requests
+made through the helper. A private browser profile limits which accounts and
+data that browser can reach. Launching Firefox or Zen with Marionette enabled
+can also expose its automation status to websites.
+
+For a UID-private Chromium endpoint, run `minde-browser broker --chromium`.
+It launches a separate browser with `--remote-debugging-pipe` and a temporary
+profile. To keep that profile across launches, pass `--user-data-dir DIR`
+with a dedicated profile directory. The broker owns the Chromium pipes and
+exposes CDP on `$XDG_RUNTIME_DIR/minde/chromium-PID.sock` with mode `0600`.
+Processes with access to that socket have debugger authority. Keep it within
+the session and close the broker when finished.

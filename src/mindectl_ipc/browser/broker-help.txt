@@ -1,0 +1,11 @@
+usage: minde-browser [-h] --chromium [--user-data-dir USER_DATA_DIR] ...
+
+Launch Chromium with a private debugging pipe
+
+positional arguments:
+  args
+
+options:
+  -h, --help            show this help message and exit
+  --chromium
+  --user-data-dir USER_DATA_DIR

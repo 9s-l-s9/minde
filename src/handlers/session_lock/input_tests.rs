@@ -477,6 +477,54 @@ fn lock_pointer_and_touch() {
     ) {
         return;
     }
+    with_headless_compositor(exercise);
+}
+
+#[test]
+fn exclusive_layer_relinquishes_keyboard_to_desktop() {
+    if !crate::isolated_test::in_child(
+        "handlers::session_lock::input_tests::exclusive_layer_relinquishes_keyboard_to_desktop",
+    ) {
+        return;
+    }
+    with_headless_compositor(|sender| {
+        let mut client = Client::new("layer focus");
+        client.toplevel(true);
+        act(&sender, |state| {
+            let id = *state.windows.keys().next().unwrap();
+            state.apply_wm_command(crate::guile::WmCommand::Focus { id });
+        });
+        let shell = client.bind("zwlr_layer_shell_v1", 1);
+        let panel = client.new_surface();
+        let role = client.alloc();
+        let mut args = words(&[role, panel, 0, 2]); // top layer on default output
+        args.extend(wire::string("panel"));
+        client.send(shell, 0, &args);
+        client.send(role, 0, &words(&[80, 40]));
+        client.send(role, 4, &words(&[1])); // exclusive keyboard
+        client.send(panel, 6, &[]);
+        let configure = client.event(role, 0);
+        client.send(role, 6, &words(&[configure.word(0)]));
+        client.paint(panel, 80, 40, 0);
+        client.roundtrip();
+        assert_eq!(
+            client.keyboard_events(0, &[1]).last().unwrap().word(1),
+            panel
+        );
+
+        let start = client.events.len();
+        client.send(role, 4, &words(&[0])); // KeyboardInteractivity::None
+        client.send(panel, 6, &[]);
+        client.roundtrip();
+        assert_eq!(client.keyboard_events(start, &[2])[0].word(1), panel);
+        assert_eq!(
+            client.keyboard_events(start, &[1])[0].word(1),
+            client.surface
+        );
+    });
+}
+
+fn with_headless_compositor(exercise: fn(channel::Sender<Action>)) {
     crate::guile::boot();
     let mut event_loop = EventLoop::try_new().unwrap();
     let display = Display::new().unwrap();
@@ -520,7 +568,7 @@ fn lock_pointer_and_touch() {
     while !client.is_finished() {
         assert!(
             Instant::now() < deadline,
-            "headless lock input fixture timed out"
+            "headless input fixture timed out"
         );
         event_loop
             .dispatch(Some(Duration::from_millis(5)), &mut state)

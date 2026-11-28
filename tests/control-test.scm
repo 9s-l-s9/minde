@@ -1,7 +1,8 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;; Exercise the public control loop against real Scheme policy and Rust fakes.
 
-(use-modules (srfi srfi-1))
+(use-modules (srfi srfi-1) (rnrs bytevectors)
+             ((rnrs base) #:select (vector-map)))
 (define %placements (make-hash-table))
 (define %focused #f)
 (define %closed '())
@@ -29,7 +30,15 @@
 (define (wm-log text) #t)
 (define (wm-output-geometry) '(0 0 1280 720))
 (define %outputs '((0 0 0 1280 720 "headless")))
-(define (wm-outputs) %outputs)
+(define %output-reads 0)
+(define (wm-outputs)
+  (set! %output-reads (+ %output-reads 1))
+  %outputs)
+(define %metadata (make-hash-table))
+(define %metadata-reads 0)
+(define (wm-window-title id)
+  (set! %metadata-reads (+ %metadata-reads 1))
+  (hashv-ref %metadata id))
 (define %geometry-reads 0)
 (define (wm-window-geometry id)
   (set! %geometry-reads (+ %geometry-reads 1))
@@ -151,6 +160,8 @@
          (assq-ref (desktop-snapshot) 'revision) (assq-ref before 'revision)))
 (check "focus across group boundary applies"
        (status (act 'focus-window! '((window . 1)))) 'applied)
+(check "desktop snapshot observes focus after the cache was populated"
+       (assq-ref (desktop-snapshot) 'focused-window) 1)
 (check "cross-group action actually changes policy focus" (focused-window-id) 1)
 (check "cross-group action actually changes Rust focus" %focused 1)
 (check "cross-group focus activates owner's group" (current-group-name) " I ")
@@ -459,6 +470,33 @@
     (check "annotating queried receipt cannot mutate stored value"
            (assq-ref (action-status id) 'value) expected)))
 
+(let* ((request (new-action-request))
+       (id (assq-ref request 'request-id))
+       (ready (action-status id)))
+  (string-set! (assq-ref request 'session) 0 #\X)
+  (string-set! (assq-ref ready 'request-id) 0 #\X)
+  (string-set! (assq-ref ready 'session) 0 #\X)
+  (check "receipt allocation and ready replies own their strings"
+         (status (action-status id)) 'ready))
+
+;; A sealed receipt owns strings and bytevectors from both the command and callers.
+(define mutable-result (vector (string-copy "title") (u8-list->bytevector '(1 2))))
+(register-command! 'mutable-result! (lambda () mutable-result)
+ #:parameters '() #:category 'test #:summary "Return mutable wire data")
+(let* ((reply (act 'mutable-result! '()))
+       (id (assq-ref reply 'request-id))
+       (value (assq-ref reply 'value)))
+  (string-set! (vector-ref mutable-result 0) 0 #\M)
+  (bytevector-u8-set! (vector-ref mutable-result 1) 0 9)
+  (string-set! (assq-ref reply 'session) 0 #\X)
+  (string-set! (vector-ref value 0) 0 #\X)
+  (bytevector-u8-set! (vector-ref value 1) 0 8)
+  (let ((polled (assq-ref (action-status id) 'value)))
+    (check "stored receipt owns mutable command and reply data" polled '#("title" #vu8(1 2)))
+    (bytevector-u8-set! (vector-ref polled 1) 1 7)
+    (check "settled polls detach bytevectors" (assq-ref (action-status id) 'value)
+           '#("title" #vu8(1 2)))))
+
 ;; Hooks can alter context during focus; do not split the replacement group.
 (switch-to-group! " I ")
 (split-frame-horizontal!)
@@ -543,10 +581,61 @@
 (check "session mismatch supplies no potentially misapplied events"
        (assq-ref (events-since 0 #:session "other") 'events) '#())
 (define %reader-effect? #f)
-(set! %journal '((1 "#.(begin (set! %reader-effect? #t) '(focus-window 1))")))
-(set! %cursor 1)
-(with-fluids ((read-eval? #t)) (events-since 0))
-(check "replaying event data never invokes read-time evaluation" %reader-effect? #f)
+(set! %journal '((1 "#.(begin (set! %reader-effect? #t) '(focus-window 1))")
+                  (2 "(focus-window 2) (focus-window 3)")
+                  (3 "(focus-window 4) ; trailing comment")
+                  (4 "(focus-window 5)")))
+(set! %cursor 4)
+(let ((page (with-fluids ((read-eval? #t)) (events-since 0))))
+  (check "replaying event data never invokes read-time evaluation" %reader-effect? #f)
+  (check "a malformed entry does not hide later valid events"
+         (vector-map (lambda (e) (assq-ref e 'sequence)) (assq-ref page 'events))
+         '#(3 4)))
+
+(let* ((line "(automation-result 507 screenshot done (\"raw result\")) ; Rust row")
+       (index ((@@ (minde control) event-cache-index) line))
+       (cached (lambda () ((@@ (minde control) event-cache-ref) index line))))
+  (set! %journal (list (list 11 line) (list 12 (string-copy line))))
+  (set! %cursor 12)
+  (check "raw journal event starts outside the cache" (cached) #f)
+  (let ((events (assq-ref (events-since 10) 'events)))
+    (check "journal owns sequence even for two identical lines"
+           (vector-map (lambda (event) (assq-ref event 'sequence)) events) '#(11 12))
+    (let ((first-args (assq-ref (vector-ref events 0) 'arguments))
+          (second-args (assq-ref (vector-ref events 1) 'arguments)))
+      (string-set! (car (vector-ref first-args 3)) 0 #\x)
+      (check "identical lines produce independent replay results"
+             second-args '#(507 screenshot done ("raw result")))))
+  (check "valid fallback data is memoized under the raw line including its comment"
+         (cached) '(automation-result 507 screenshot done ("raw result"))))
+
+(set! %journal '((14 "(message \"filtered\")") (15 "malformed-event") (16) (17 #f)))
+(set! %cursor 17)
+(let ((page (events-since 12 #:redact? #t)))
+  (check "replay can filter every journal row" (assq-ref page 'events) '#())
+  (check "a fully filtered replay keeps the Rust watermark" (assq-ref page 'sequence) 17))
+
+(let* ((line "(extension #e1e200)")
+       (index ((@@ (minde control) event-cache-index) line)))
+  (set! %journal (list (list 18 line)))
+  (set! %cursor 18)
+  (check "short raw lines can carry large exact numbers"
+         (assq-ref (vector-ref (assq-ref (events-since 17) 'events) 0) 'arguments)
+         (vector (expt 10 200)))
+  (check "a large number does not amplify cache memory"
+         ((@@ (minde control) event-cache-ref) index line) #f))
+
+(let ((line "(extension #z)"))
+  (set! %journal (list (list 19 line)))
+  (set! %cursor 19)
+  (for-each
+   (lambda (value)
+     (parameterize ((read-hash-procedures
+                     (acons #\z (lambda (char port) value) (read-hash-procedures))))
+       (check "replay with custom reader bindings respects the current parser"
+              (assq-ref (vector-ref (assq-ref (events-since 18) 'events) 0) 'arguments)
+              (vector value))))
+   '(first second)))
 
 ;; Aliases must not execute a mutation, reserve its receipt, or retain bulk
 ;; caller text. A later canonical submission and replay still execute once.
@@ -639,11 +728,103 @@
   (check-true "snapshot mutation cannot corrupt cached window facts"
               (not (equal? (vector-ref (assq-ref snapshot 'windows) 0)
                            (vector-ref (assq-ref (desktop-snapshot) 'windows) 0)))))
+(let ((app-id (string-copy "live.app")))
+  (hashv-set! %metadata 20 (cons "" app-id))
+  (note-desktop-change!)
+  (let* ((metadata-before %metadata-reads)
+         (geometry-before %geometry-reads)
+         (outputs-before %output-reads)
+         (snapshot (desktop-snapshot))
+         (windows (assq-ref snapshot 'windows)))
+    (check "cold snapshots sample outputs once" (- %output-reads outputs-before) 1)
+    (check "cold snapshots read metadata once per window"
+           (- %metadata-reads metadata-before) (vector-length windows))
+    (check "cold snapshots only read geometry for visible window records"
+           (- %geometry-reads geometry-before)
+           (count (lambda (w) (assq-ref w 'visible)) (vector->list windows)))
+    (check "empty live title falls back to live app ID" (assq-ref (window 20) 'title) "live.app")
+    (string-set! app-id 0 #\X)
+    (let ((current (desktop-snapshot)))
+      (check "uncommitted native metadata updates without a journal event"
+             (assq-ref current 'event-sequence) (assq-ref snapshot 'event-sequence))
+      (check "uncommitted native metadata keeps the policy revision"
+             (assq-ref current 'revision) (assq-ref snapshot 'revision))
+      (check "the snapshot reads current metadata before the title hook runs"
+             (assq-ref (window 20) 'app-id) "Xive.app")
+      (check "the earlier snapshot owns its metadata strings"
+             (assq-ref (find (lambda (w) (= (assq-ref w 'id) 20))
+                             (vector->list windows)) 'app-id) "live.app")))
+  (rename-window! "local rename")
+  (let ((w (window 20)))
+    (check "title override wins over live metadata" (assq-ref w 'title) "local rename")
+    (check "title override does not hide live app ID" (assq-ref w 'app-id) "Xive.app")))
+(let* ((procedure (command-procedure (command-ref 'windows)))
+       (projected (assq-ref (procedure) 'windows))
+       (expected (assq-ref (desktop-snapshot) 'windows)))
+  (check "narrow windows projection matches desktop" projected expected)
+  (vector-set! projected 0 'changed)
+  (check "narrow windows projection detaches caller mutations"
+         (assq-ref (procedure) 'windows) expected)
+  (set! %locked? #t)
+  (check "narrow windows projection also redacts under lock"
+         (assq-ref (procedure) 'windows) (assq-ref (desktop-snapshot) 'windows))
+  (set! %locked? #f))
+(let ((install (@@ (minde commands) install-capabilities-reader!))
+      (saved (@@ (minde commands) %read-capabilities)))
+  (install (lambda () 'compiled-reader))
+  (check "compiled capabilities dispatches through installed reader" (capabilities) 'compiled-reader)
+  (install saved))
+(let ((saved minde-ipc-eval))
+  (set! minde-ipc-eval (lambda (_) "custom"))
+  (check "a previously replaced evaluator disables a new stream reader"
+         (((@@ (minde control) make-ipc-cached-reader)) #t) #f)
+  (set! minde-ipc-eval saved))
+(let* ((cached (@@ (minde control) cached-desktop-snapshot))
+       (snapshot (cached #f))
+       (redacted (cached #t)))
+  (check-true "unchanged desktop requests reuse the full snapshot"
+              (eq? snapshot (cached #f)))
+  (check-true "explicit redaction reuses a separate snapshot"
+              (and (assq-ref redacted 'redacted) (eq? redacted (cached #t))))
+  (check-true "redaction omits window titles"
+              (every (lambda (w) (not (assq 'title w)))
+                     (vector->list (assq-ref redacted 'windows))))
+  (set! %cursor (+ %cursor 1))
+  (let ((current (cached #f)))
+    (check "the full snapshot observes a cursor-only change"
+           (assq-ref current 'event-sequence) %cursor)
+    (check "a cursor-only change preserves the desktop revision"
+           (assq-ref current 'revision) (assq-ref snapshot 'revision)))
+  (set! %locked? #t)
+  (let ((locked (cached #f)))
+    (check "locking without an event forces snapshot redaction"
+           (list (assq-ref locked 'locked) (assq-ref locked 'redacted)) '(#t #t))
+    (check-true "forced and explicit redaction share the locked snapshot"
+                (eq? locked (cached #t))))
+  (set! %locked? #f)
+  (check "unlocking restores the unredacted snapshot"
+         (assq-ref (cached #f) 'redacted) #f))
 (let ((before (desktop-snapshot)))
   (create-group-in-background! "cache-background")
   (check "background group creation invalidates cached facts"
          (vector-length (assq-ref (desktop-snapshot) 'groups))
          (+ 1 (vector-length (assq-ref before 'groups)))))
+(let* ((g (create-group-in-background! "cache-hidden-tree"))
+       (name (group-name g))
+       (request (new-action-request))
+       (snapshot (desktop-snapshot))
+       (policy-before ((@@ (minde compositor revision) policy-revision))))
+  (check "the hidden group initially has one frame" (frame-count name) 1)
+  (restore-group-frames! g '((hsplit 1/2 leaf leaf) (() ()) (#f #f) 0))
+  (check "a hidden frame rebuild rejects an outstanding request"
+         (code (act 'switch-group! '((group . "cache-hidden-tree")) request)) 'stale-state)
+  (check "the hidden frame change does not sync the policy"
+         ((@@ (minde compositor revision) policy-revision)) policy-before)
+  (check "the cached desktop sees a hidden frame rebuild without a sync"
+         (frame-count name) 2)
+  (check "the hidden frame rebuild does not change the journal cursor"
+         (assq-ref (desktop-snapshot) 'event-sequence)
+         (assq-ref snapshot 'event-sequence)))
 (desktop-snapshot)
 (rename-current-group! "cache-renamed")
 (check "group rename invalidates cached facts"
@@ -652,15 +833,39 @@
 (define-layout! "cache-layout" '(hsplit 1/2 leaf leaf))
 (check-true "layout registration invalidates cached facts"
             (member "cache-layout" (vector->list (assq-ref (desktop-snapshot) 'layouts))))
+(let* ((spec (list 'hsplit 1/2 'leaf 'leaf))
+       (definition
+         (lambda ()
+           (find (lambda (entry) (equal? (assq-ref entry 'name) "cache-mutable-layout"))
+                 (vector->list (assq-ref (desktop-snapshot) 'layout-definitions))))))
+  (define-layout! "cache-mutable-layout" spec)
+  (let ((before (definition)))
+    (set-car! (cdr spec) 3/4)
+    (check "editing a layout in place refreshes its cached rendering"
+           (assq-ref (definition) 'scheme) "(hsplit 3/4 leaf leaf)")
+    (check "the earlier layout rendering stays detached"
+           (assq-ref before 'scheme) "(hsplit 1/2 leaf leaf)")))
 (float-window! 20 '(10 20 200 150))
 (desktop-snapshot)
 (update-floating-window-geometry! 20 30 40 210 160)
 (check "settled floating policy invalidates cached facts"
        (assq-ref (window 20) 'float-geometry) '#(30 40 210 160))
+(let ((epoch %geometry-revision)
+      (geometry (hash-ref %placements 20)))
+  (set! %geometry-revision #f)
+  (desktop-snapshot)
+  (hash-set! %placements 20 '(40 50 220 180))
+  (check "native geometry stays fresh when an older bridge lacks an epoch"
+         (assq-ref (window 20) 'geometry) '#(40 50 220 180))
+  (hash-set! %placements 20 geometry)
+  (set! %geometry-revision epoch))
 (let* ((before (desktop-snapshot)) (revision (assq-ref before 'revision)))
-  (set! %outputs '((0 0 0 1280 720 "renamed-output") (1 1280 0 800 600 "right")))
+  (set! %outputs '((0 0 0 1200 720 "renamed-output") (1 1280 0 800 600 "right")))
   (check "native output metadata invalidates cached facts"
          (assq-ref (vector-ref (assq-ref (desktop-snapshot) 'outputs) 0) 'name) "renamed-output")
+  (check "native output geometry invalidates cached facts"
+         (assq-ref (vector-ref (assq-ref (desktop-snapshot) 'outputs) 0) 'geometry)
+         '#(0 0 1200 720))
   (check-true "native output metadata invalidates receipt preconditions"
               (> (assq-ref (new-action-request) 'revision) revision)))
 
@@ -677,6 +882,64 @@
           (code (act 'screenshot `((path . ,path)))) 'invalid-path))
  '("/tmp/outside.png" "/tmp/minde-control-screenshots-other/x.png"
    "/tmp/minde-control-screenshots/../outside.png"))
+
+(let ((install (@@ (minde commands) install-capabilities-reader!))
+      (saved (@@ (minde commands) %read-capabilities)))
+  (install (lambda () 'compiled-reader))
+  (check "compiled capabilities dispatches through installed reader" (capabilities) 'compiled-reader)
+  (install saved))
+(let ((saved minde-ipc-eval))
+  (set! minde-ipc-eval (lambda (_) "custom"))
+  (check "a previously replaced evaluator disables a new stream reader"
+         (((@@ (minde control) make-ipc-cached-reader)) #t) #f)
+  (set! minde-ipc-eval saved))
+(let* ((cached (@@ (minde control) cached-capabilities))
+       (build (@@ (minde commands) build-capabilities))
+       (read-cached ((@@ (minde control) make-ipc-cached-reader)))
+       (summary (lambda (name)
+                  (find (lambda (entry) (eq? (assq-ref entry 'name) name))
+                        (assq-ref (capabilities) 'actions))))
+       (before (cached)))
+  (check "cached capabilities match the uncached catalog" (capabilities) (build))
+  (check-true "unchanged registry reuses the capability cache" (eq? before (cached)))
+  (check "cached capability wire reply matches ordinary IPC"
+         (read-cached #t) (minde-ipc-eval "(capabilities)"))
+  (check "cached desktop wire reply matches ordinary IPC"
+         (read-cached #f) (minde-ipc-eval "(desktop-snapshot)"))
+  (check "unchanged desktop replies can reuse the transport's bytes"
+         (read-cached #f #t) #t)
+  (check "unchanged capability replies can reuse the transport's bytes"
+         (read-cached #t #t) #t)
+  (set! %locked? #t)
+  (check "cached desktop wire reply redacts when locked"
+         (read-cached #f #t) (minde-ipc-eval "(desktop-snapshot)"))
+  (set! %locked? #f)
+  (let ((label (string-copy "First summary")) (effects (list 'read)) (scope (vector 'window)))
+    (register-command! 'cache-test (lambda () #t)
+                       #:category 'test #:summary label #:effects effects #:scope scope)
+    (cached)
+    (string-set! label 0 #\X)
+    (set-car! effects 'other)
+    (vector-set! scope 0 'other)
+    (check "registration owns summary, effects and scope" (build) (capabilities)))
+  (let ((returned (summary 'cache-test)))
+    (check "registration immediately invalidates capabilities"
+           (assq-ref returned 'summary) "First summary")
+    (string-set! (assq-ref returned 'summary) 0 #\X)
+    (set-car! (assq-ref returned 'effects) 'changed)
+    (check "capabilities detach mutable metadata from callers"
+           (capabilities) (build)))
+  (clear-command-registry!)
+  (check "clearing the registry invalidates capabilities"
+         (assq-ref (capabilities) 'actions) '())
+  (register-command! 'cache-test (lambda () #f)
+                     #:category 'test #:summary "Replacement summary")
+  (check "re-registering a command replaces its cached summary"
+         (assq-ref (summary 'cache-test) 'summary) "Replacement summary")
+  (check "updated cached capabilities match the uncached catalog"
+         (capabilities) (build))
+  (check "updated capability wire reply matches ordinary IPC"
+         (read-cached #t #t) (minde-ipc-eval "(capabilities)")))
 
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))

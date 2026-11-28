@@ -135,12 +135,16 @@ impl Capture {
         (e.word(0), e.word(1))
     }
     fn prepare(&mut self, ext: bool, size: Option<(u32, u32)>) -> Frame {
+        self.prepare_with_cursor(ext, size, false)
+    }
+
+    fn prepare_with_cursor(&mut self, ext: bool, size: Option<(u32, u32)>, cursor: bool) -> Frame {
         let id = self.alloc();
         let size = if ext {
             self.send(self.session, 0, &words(&[id]));
             size.unwrap_or_else(|| self.size())
         } else {
-            self.send(self.wlr, 0, &words(&[id, 0, self.output]));
+            self.send(self.wlr, 0, &words(&[id, u32::from(cursor), self.output]));
             let e = self.wait(0, |e| e.object == id && [3, 6].contains(&e.opcode));
             if e.opcode == 3 {
                 return Frame {
@@ -305,6 +309,40 @@ impl Capture {
         captures
     }
 }
+/// Batch requests in one socket write so the backend sees both cursor choices
+/// on the same redraw. An unsolicited host redraw also assembles exactly once.
+pub fn scene_sharing() {
+    let mut capture = Capture::new();
+    let counts = || {
+        super::input::numbers(&ipc(
+            "(map (lambda (p) (cadr (assq p (wm-timing-stats)))) '(render scene-assembly))",
+        ))
+    };
+    for cursors in [&[false][..], &[false, false], &[false, true]] {
+        let frames: Vec<_> = cursors
+            .iter()
+            .map(|&cursor| capture.prepare_with_cursor(false, None, cursor))
+            .collect();
+        let requests: Vec<_> = frames.iter().map(|f| f.request.clone().unwrap()).collect();
+        let before = counts();
+        capture.send_batch(&requests);
+        for frame in frames {
+            capture.result(frame, true, None);
+        }
+        let after = counts();
+        let renders = after[0] - before[0];
+        let assemblies = after[1] - before[1];
+        assert!(renders > 0);
+        assert_eq!(
+            assemblies, renders,
+            "repeated desktop assembly for {cursors:?}"
+        );
+        println!(
+            "ok - recording with cursor choices {cursors:?}: {assemblies} assemblies for {renders} redraws"
+        );
+    }
+}
+
 pub(super) struct Image {
     pub width: u32,
     pub height: u32,
@@ -475,7 +513,7 @@ fn resize(c: &mut Capture) {
         .unwrap()
         .to_owned();
     let original = c.size();
-    for size in [(960, 720), original] {
+    for size in [(3840, 2160), original] {
         let start = c.events.len();
         host(&[
             "windowsize",
@@ -488,7 +526,11 @@ fn resize(c: &mut Capture) {
             e.is(session, 0) && (e.word(0), e.word(1)) == size
         });
         c.wait(start, |e| e.is(session, 4));
-        c.capture(true, true, None);
+        if size == (3840, 2160) {
+            damage::pressure(c);
+        } else {
+            c.capture(true, true, None);
+        }
     }
     println!("ok - host mode changes refresh an existing capture session");
 }

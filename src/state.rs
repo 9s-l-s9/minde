@@ -9,7 +9,7 @@ use std::{
 };
 
 use smithay::{
-    desktop::{PopupManager, Space, WeakWindow, Window, WindowSurfaceType},
+    desktop::{LayerSurface, PopupManager, Space, WeakWindow, Window, WindowSurfaceType},
     input::{
         Seat, SeatState,
         keyboard::{XkbConfig, xkb},
@@ -30,7 +30,6 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState},
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
-        idle_notify::IdleNotifierState,
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
         session_lock::{LockSurface, SessionLockManagerState},
@@ -43,6 +42,33 @@ use smithay::{
 
 use crate::guile::{self, WmCommand};
 use crate::input::{PointerButtonSource, PointerButtons};
+use crate::synthetic_keymap::{Lookup, SyntheticKeymaps, SyntheticLayout};
+
+struct KeyboardLayoutSnapshot {
+    keymap: usize,
+    active: usize,
+    names: Arc<[String]>,
+}
+
+impl KeyboardLayoutSnapshot {
+    fn update(
+        previous: Option<&Self>,
+        keymap: usize,
+        active: usize,
+        read_names: impl FnOnce() -> Arc<[String]>,
+    ) -> Option<Self> {
+        let names = match previous.filter(|previous| previous.keymap == keymap) {
+            Some(previous) if previous.active == active => return None,
+            Some(previous) => Arc::clone(&previous.names),
+            None => read_names(),
+        };
+        Some(Self {
+            keymap,
+            active,
+            names,
+        })
+    }
+}
 
 #[derive(Debug)]
 enum SyntheticAction {
@@ -182,6 +208,28 @@ pub(crate) fn output_has_fullscreen(
                 .element_geometry(window)
                 .is_some_and(|g| g.overlaps(output))
     })
+}
+
+type SurfaceTarget = (WlSurface, Point<f64, Logical>);
+
+pub(crate) enum SurfaceOwner<W = Window, L = LayerSurface> {
+    Lock,
+    Window(W),
+    Layer(L),
+}
+
+pub(crate) struct SurfaceHit {
+    pub(crate) target: SurfaceTarget,
+    pub(crate) owner: SurfaceOwner,
+}
+
+fn upper_layer_hit<T>(
+    mut hit: impl FnMut(smithay::wayland::shell::wlr_layer::Layer) -> Option<T>,
+    fullscreen: impl FnOnce() -> bool,
+) -> Option<T> {
+    use smithay::wayland::shell::wlr_layer::Layer;
+
+    hit(Layer::Overlay).or_else(|| hit(Layer::Top).filter(|_| !fullscreen()))
 }
 
 /// Clamp a point to the nearest mapped output.  Treating outputs as a summed
@@ -331,6 +379,10 @@ pub struct MindeState {
     /// a stable enumeration order. The reverse direction (window -> id) is
     /// O(1) via `WindowId` stashed in `Window::user_data()` (5.5).
     pub windows: std::collections::BTreeMap<u64, Window>,
+    pub(crate) x11_windows: std::collections::HashMap<(smithay::xwayland::xwm::XwmId, u32), Window>,
+    pub(crate) x11_pids: crate::handlers::xwayland::PidCache,
+    /// The override-redirect window most recently activated by Space.
+    pub(crate) activated_override_redirect: Option<Window>,
     pub(crate) parked_frames: crate::frame_callbacks::ParkedFrames,
     pub(crate) geometry_events: crate::geometry_events::GeometryEvents,
     pub next_window_id: u64,
@@ -350,6 +402,7 @@ pub struct MindeState {
     /// clearing a newer message.
     pub message: Option<crate::render::MessageState>,
     pub message_generation: u64,
+    message_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     /// Positioned text overlays (fselect/expose frame-number labels):
     /// global logical position -> rasterized label. Accumulated via
     /// `wm-add-overlay`, dropped via `wm-clear-overlays`.
@@ -357,12 +410,18 @@ pub struct MindeState {
     /// Last observed usable-head list. Record empty lists too, even though
     /// Scheme retains its last nonempty layout while every output is disabled.
     pub observed_heads: Vec<guile::HeadInfo>,
+    observed_output_geometry: Vec<(smithay::output::WeakOutput, Rectangle<i32, Logical>)>,
     /// Set while `apply_output_configuration` runs its per-head loop
     /// (and revert), so `enable_head`/`disable_head` defer their
     /// notifications: a half-applied layout must not reach Scheme or
     /// wlr-output-management clients (the post-apply
     /// `output_configuration_applied` reports the final state once).
     pub(crate) applying_output_config: bool,
+    /// Effective output state captured before the last apply; consumed by
+    /// `output_configuration_applied` to skip work for unchanged state.
+    pub(crate) output_apply_before: Option<Vec<crate::handlers::output_management::OutputSig>>,
+    /// Post-apply steps executed (work counter for tests/benchmarks).
+    pub(crate) post_apply_steps: u64,
     /// IDs outlive individual Output objects so reconnecting a connector
     /// restores its Scheme head instead of creating an empty workspace.
     output_ids: OutputIds,
@@ -395,6 +454,7 @@ pub struct MindeState {
     /// is suppressed so a non-idempotent hook cannot recurse without
     /// bound. The snapshot update itself still happens.
     in_layout_changed_hook: bool,
+    keyboard_layout_snapshot: Option<KeyboardLayoutSnapshot>,
 
     /// FIFO for compositor-generated input. A single timer advances it so
     /// separate Scheme requests retain ordering and never interleave.
@@ -402,6 +462,9 @@ pub struct MindeState {
     synthetic_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     next_synthetic_sequence: u64,
     synthetic_keys: Vec<(u64, u32)>,
+    synthetic_keymaps: SyntheticKeymaps,
+    keymap_generation: u64,
+    unicode_keymaps: crate::unicode_input::UnicodeKeymapCache,
     pub(crate) unicode_stroke: Option<crate::unicode_input::UnicodeStroke>,
     /// Client-only modifier projection for one synthetic chord event. The
     /// physical XKB state and press ownership remain authoritative.
@@ -442,7 +505,7 @@ pub struct MindeState {
         smithay::wayland::image_capture_source::OutputCaptureSourceState,
     pub image_copy_capture_state: smithay::wayland::image_copy_capture::ImageCopyCaptureState,
     pub capture_sessions: Vec<smithay::wayland::image_copy_capture::Session>,
-    pub pending_captures: Vec<crate::handlers::screencopy::PendingCapture>,
+    pub pending_captures: crate::handlers::screencopy::PendingCaptures,
     pub capture_cache: crate::handlers::screencopy::CaptureCache,
 
     /// Active `wlr-gamma-control-unstable-v1` controls, one per output
@@ -476,7 +539,10 @@ pub struct MindeState {
     /// render surface instead).
     pub winit_powered_off: bool,
     /// Coalesced wake-up for the nested backend; absent on DRM.
-    pub winit_redraw_ping: Option<smithay::reexports::calloop::ping::Ping>,
+    pub winit_redraw_ping: Option<(
+        smithay::output::Output,
+        smithay::reexports::calloop::ping::Ping,
+    )>,
 
     /// `zwp_pointer_constraints_v1` global state (pointer lock/confinement)
     /// and `zwp_relative_pointer_manager_v1` global state (raw relative
@@ -511,7 +577,7 @@ pub struct MindeState {
     /// `idled`/`resumed` to clients (swayidle &c.). Reset on every input
     /// event from `process_input_event`; suppressed while an idle inhibitor
     /// is active. See `handlers::idle`.
-    pub idle_notifier_state: IdleNotifierState<Self>,
+    pub idle_notifier_state: crate::idle_notify::IdleNotifyState<Self>,
     /// `zwp_idle_inhibit_manager_v1` global state. Clients (fullscreen
     /// video/calls) create per-surface inhibitors; we track the counts of
     /// surfaces with a live inhibitor and, while non-empty, mark the idle
@@ -660,7 +726,8 @@ impl MindeState {
         // on both backends. The notifier owns per-seat idle timers on the
         // event loop; the inhibit manager lets clients suppress them. See
         // handlers::idle for the input/inhibit wiring.
-        let idle_notifier_state = IdleNotifierState::<Self>::new(&dh, event_loop.handle());
+        let idle_notifier_state =
+            crate::idle_notify::IdleNotifyState::<Self>::new(&dh, event_loop.handle());
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
 
         // wp_cursor_shape_manager_v1: clients request a named cursor shape
@@ -817,6 +884,9 @@ impl MindeState {
             seat,
 
             windows: std::collections::BTreeMap::new(),
+            x11_windows: Default::default(),
+            x11_pids: Default::default(),
+            activated_override_redirect: None,
             parked_frames: Default::default(),
             geometry_events: Default::default(),
             next_window_id: 0,
@@ -825,9 +895,13 @@ impl MindeState {
             focus_rect: None,
             message: None,
             message_generation: 0,
+            message_timer: None,
             overlays: Vec::new(),
             observed_heads: Vec::new(),
+            observed_output_geometry: Vec::new(),
             applying_output_config: false,
+            output_apply_before: None,
+            post_apply_steps: 0,
             output_ids: OutputIds::default(),
             border_color: crate::render::BORDER_COLOR,
             appearance: crate::render::Appearance::default(),
@@ -838,10 +912,15 @@ impl MindeState {
             keyboard_presses: Default::default(),
             touch_contacts: Default::default(),
             in_layout_changed_hook: false,
+            keyboard_layout_snapshot: None,
             synthetic_actions: VecDeque::new(),
             synthetic_timer: None,
             next_synthetic_sequence: 0,
             synthetic_keys: Vec::new(),
+            synthetic_keymaps: SyntheticKeymaps::default(),
+            // Both startup keyboard installation paths above produce one seat map.
+            keymap_generation: 1,
+            unicode_keymaps: Default::default(),
             unicode_stroke: None,
             synthetic_key_modifiers: None,
             pending_unicode: None,
@@ -858,7 +937,7 @@ impl MindeState {
             output_capture_source_state,
             image_copy_capture_state,
             capture_sessions: Vec::new(),
-            pending_captures: Vec::new(),
+            pending_captures: Default::default(),
             capture_cache: Default::default(),
             gamma_controls: Default::default(),
             foreign_toplevel,
@@ -916,7 +995,7 @@ impl MindeState {
                     let name = cmd.name();
                     state.apply_wm_command(cmd);
                     crate::timing::record_with(crate::timing::Probe::ApplyCommand, started, || {
-                        name
+                        name.to_owned()
                     });
                 }
             })
@@ -1100,6 +1179,7 @@ impl MindeState {
     fn apply_message_or_spawn_command(&mut self, cmd: WmCommand) {
         match cmd {
             WmCommand::ClearMessage => {
+                self.cancel_message_timer();
                 self.message = None;
                 self.schedule_redraw();
             }
@@ -1276,11 +1356,19 @@ impl MindeState {
             let serial = SERIAL_COUNTER.next_serial();
             self.set_keyboard_focus(Some(surface), serial);
         }
-        self.space.raise_element(&window, true);
+        self.space.raise_element(&window, false);
+        if let Some(override_redirect) = self.activated_override_redirect.take() {
+            override_redirect.set_activated(false);
+        }
         self.activate_only(Some(&window));
         self.focused_window = Some(window);
         self.foreign_toplevel_focus(Some(id));
         self.schedule_redraw();
+    }
+
+    pub(crate) fn raise_window_for_drag(&mut self, window: &Window) {
+        self.space.raise_element(window, true);
+        self.activated_override_redirect = None;
     }
 
     /// `wm-clear-focus`: no window holds the keyboard or is activated.
@@ -1301,9 +1389,16 @@ impl MindeState {
         self.schedule_redraw();
     }
 
+    fn cancel_message_timer(&mut self) {
+        if let Some(token) = self.message_timer.take() {
+            self.handle.remove(token);
+        }
+    }
+
     /// `wm-message`: show the echo-window text, auto-hidden after
     /// `timeout_ms` unless a newer message replaced it first.
     fn show_message(&mut self, text: &str, timeout_ms: u64) {
+        self.cancel_message_timer();
         self.message_generation += 1;
         let generation = self.message_generation;
         self.message = Some(crate::render::MessageState::new(
@@ -1316,13 +1411,17 @@ impl MindeState {
             let timer = smithay::reexports::calloop::timer::Timer::from_duration(
                 std::time::Duration::from_millis(timeout_ms),
             );
-            let _ = self.handle.insert_source(timer, move |_, _, state| {
-                if state.message.as_ref().map(|m| m.generation) == Some(generation) {
-                    state.message = None;
-                    state.schedule_redraw();
-                }
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            });
+            self.message_timer = self
+                .handle
+                .insert_source(timer, move |_, _, state| {
+                    if state.message.as_ref().map(|m| m.generation) == Some(generation) {
+                        state.message_timer = None;
+                        state.message = None;
+                        state.schedule_redraw();
+                    }
+                    smithay::reexports::calloop::timer::TimeoutAction::Drop
+                })
+                .ok();
         }
     }
 
@@ -1551,16 +1650,13 @@ impl MindeState {
         if size.w <= 0 || size.h <= 0 {
             return fail(token);
         }
-        self.pending_captures
-            .push(crate::handlers::screencopy::PendingCapture::new(
-                output,
-                crate::handlers::screencopy::CaptureFrame::File { destination, token },
-                false,
-                origin,
-                size,
-            ));
-        // Captures are satisfied by the next composite; make sure one runs.
-        self.schedule_redraw();
+        self.enqueue_capture(crate::handlers::screencopy::PendingCapture::new(
+            output,
+            crate::handlers::screencopy::CaptureFrame::File { destination, token },
+            false,
+            origin,
+            size,
+        ));
     }
 
     /// Warps the pointer to a global logical position (clamped to the
@@ -1778,25 +1874,41 @@ impl MindeState {
         self.refresh_keyboard_layouts();
     }
 
-    /// Republishes the `(wm-keyboard-layouts)` snapshot from the live xkb
-    /// state and fires `handle-keyboard-layout-changed!` when the active
-    /// group differs from the last snapshot. Cheap enough to run after
-    /// every key press, which is how XKB-side toggles (`grp:*` options)
-    /// are noticed.
+    /// Refresh on seat keymap installation and on an effective group change.
     pub(crate) fn refresh_keyboard_layouts(&mut self) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let (names, active) = keyboard.with_xkb_state(self, |ctx| {
+        let previous = self.keyboard_layout_snapshot.take();
+        let update = keyboard.with_xkb_state(self, |ctx| {
             let xkb = ctx.xkb().lock().unwrap();
-            let names: Vec<String> = xkb
-                .layouts()
-                .map(|l| xkb.layout_name(l).to_string())
-                .collect();
-            (names, xkb.active_layout().0 as usize)
+            // Used only as an identity. Smithay constructs the new keymap
+            // before replacing the old one.
+            let keymap = unsafe { xkb.keymap() }.get_raw_ptr() as usize;
+            let active = xkb.active_layout().0 as usize;
+            KeyboardLayoutSnapshot::update(previous.as_ref(), keymap, active, || {
+                xkb.layouts()
+                    .map(|layout| xkb.layout_name(layout).to_owned())
+                    .collect()
+            })
         });
-        let name = names.get(active).cloned().unwrap_or_default();
-        if guile::set_keyboard_layouts(names, active) {
+        let Some(update) = update else {
+            self.keyboard_layout_snapshot = previous;
+            return;
+        };
+        // Layout-group switches and virtual keyboards leave the physical
+        // seat keymap intact. A replacement starts a fresh generation.
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.keymap != update.keymap)
+        {
+            self.keymap_generation += 1;
+        }
+        let active = update.active;
+        let names = Arc::clone(&update.names);
+        self.keyboard_layout_snapshot = Some(update);
+        if guile::set_keyboard_layouts(Arc::clone(&names), active) {
+            let name = names.get(active).map(String::as_str).unwrap_or_default();
             // Re-entrancy guard: a hook that itself switches layouts runs
             // this function again on the direct command path. The snapshot
             // above is still updated, but the nested hook fire is
@@ -1811,9 +1923,15 @@ impl MindeState {
                 return;
             }
             self.in_layout_changed_hook = true;
-            guile::on_keyboard_layout_changed(&name);
+            guile::on_keyboard_layout_changed(name);
             self.in_layout_changed_hook = false;
         }
+    }
+
+    pub(crate) fn keyboard_layout_group_changed(&self, active: u32) -> bool {
+        self.keyboard_layout_snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.active != active as usize)
     }
 
     pub fn cancel_key_repeat(&mut self) {
@@ -1999,7 +2117,8 @@ impl MindeState {
         let time = self.start_time.elapsed().as_millis() as u32;
         let projected_mask = mods.map(|wanted| {
             keyboard.with_xkb_state(self, |ctx| {
-                let (keymap, _) = Self::keymap_and_layout(&ctx);
+                let xkb = ctx.xkb().lock().unwrap();
+                let keymap = unsafe { xkb.keymap() };
                 [
                     (1, xkb::MOD_NAME_SHIFT),
                     (4, xkb::MOD_NAME_CTRL),
@@ -2068,6 +2187,9 @@ impl MindeState {
         let deferred = client
             .get_data::<smithay::xwayland::XWaylandClientData>()
             .is_some();
+        // The closure receives `self` as its data argument, so lend it the cache.
+        let generation = self.keymap_generation;
+        let mut cache = std::mem::take(&mut self.unicode_keymaps);
         self.unicode_stroke = keyboard.with_xkb_state(self, |ctx| {
             let guard = ctx.xkb().lock().unwrap();
             // The keymap stays inside its owning guard throughout preparation.
@@ -2076,15 +2198,17 @@ impl MindeState {
                 let code = xkb::Keycode::new(*code);
                 !pressed.contains(&code) && original.key_get_name(code).is_some()
             })?;
-            crate::unicode_input::UnicodeStroke::new(
-                ch,
-                keycode,
-                original,
+            let (temporary, restore) = cache.lookup(generation, original, keycode, ch)?;
+            crate::unicode_input::UnicodeStroke::prepare(
+                temporary,
+                restore,
                 modifiers,
                 keyboards.clone(),
+                keycode,
                 deferred,
             )
         });
+        self.unicode_keymaps = cache;
         if self.unicode_stroke.is_none() {
             tracing::warn!(?ch, "cannot prepare Unicode keymap");
             return;
@@ -2126,22 +2250,19 @@ impl MindeState {
         self.release_pointer_buttons(|source| matches!(source, PointerButtonSource::Synthetic(_)));
     }
 
-    /// Shared preamble of `send_key`'s and `send_string`'s keymap scans:
-    /// lock the xkb context and clone out the active keymap plus its layout
-    /// index. What each caller does with the keymap differs completely
-    /// (`send_key` searches for one keysym's keycode and its modifier
-    /// keycodes; `send_string` builds a full char -> (keycode, modifiers)
-    /// table across every level, including AltGr), so only this common
-    /// setup -- not the scans themselves -- is worth sharing (5.4).
-    fn keymap_and_layout(
-        ctx: &smithay::input::keyboard::XkbContext<'_>,
-    ) -> (smithay::input::keyboard::xkb::Keymap, u32) {
-        let guard = ctx.xkb().lock().unwrap();
-        // Safety: the keymap doesn't outlive the lock guard -- it's cloned
-        // (an Rc-like handle) before the guard is dropped.
-        let keymap = unsafe { guard.keymap() }.clone();
-        let layout = guard.active_layout().0;
-        (keymap, layout)
+    fn synthetic_keymap(&mut self, lookup: Lookup) -> Option<&SyntheticLayout> {
+        let keyboard = self.seat.get_keyboard()?;
+        let mut cache = std::mem::take(&mut self.synthetic_keymaps);
+        let layout = keyboard.with_xkb_state(self, |ctx| {
+            let guard = ctx.xkb().lock().unwrap();
+            // The borrowed keymap is only used inside this guard.
+            let keymap = unsafe { guard.keymap() };
+            let layout = guard.active_layout().0;
+            cache.prepare(keymap, layout, &lookup);
+            layout
+        });
+        self.synthetic_keymaps = cache;
+        Some(self.synthetic_keymaps.layout(layout))
     }
 
     /// Synthesizes one key press/release pair, wrapped in the requested
@@ -2160,51 +2281,29 @@ impl MindeState {
             tracing::warn!(keysym_name, "wm-send-key: unknown keysym name");
             return;
         }
-        let Some(keyboard) = self.seat.get_keyboard() else {
+        let Some(keymap) = self.synthetic_keymap(Lookup::Shortcuts) else {
             return;
         };
-
-        // One keymap scan: the target keysym's keycode (preferring the
-        // unshifted level) plus the keycodes of the wrapping modifiers.
-        let (found, shift, ctrl, alt, superk) = keyboard.with_xkb_state(self, |ctx| {
-            let (keymap, layout) = Self::keymap_and_layout(&ctx);
-            let mut found: Option<(xkb::Keycode, bool)> = None;
-            let (mut shift, mut ctrl, mut alt, mut superk) = (None, None, None, None);
-            for raw in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
-                let kc = xkb::Keycode::new(raw);
-                for level in 0..2u32 {
-                    for sym in keymap.key_get_syms_by_level(kc, layout, level) {
-                        if level == 0 {
-                            match sym.raw() {
-                                xkb::keysyms::KEY_Shift_L => shift = shift.or(Some(kc)),
-                                xkb::keysyms::KEY_Control_L => ctrl = ctrl.or(Some(kc)),
-                                xkb::keysyms::KEY_Alt_L => alt = alt.or(Some(kc)),
-                                xkb::keysyms::KEY_Super_L => superk = superk.or(Some(kc)),
-                                _ => {}
-                            }
-                        }
-                        if *sym == target && found.is_none_or(|(_, shifted)| shifted && level == 0)
-                        {
-                            found = Some((kc, level == 1));
-                        }
-                    }
-                }
-            }
-            (found, shift, ctrl, alt, superk)
-        });
+        let found = keymap.shortcut(target);
+        let shift = keymap.modifier(xkb::keysyms::KEY_Shift_L);
+        let ctrl = keymap.modifier(xkb::keysyms::KEY_Control_L);
+        let alt = keymap.modifier(xkb::keysyms::KEY_Alt_L);
+        let superk = keymap.modifier(xkb::keysyms::KEY_Super_L);
 
         let Some((kc, shifted)) = found else {
             tracing::warn!(keysym_name, "wm-send-key: keysym not in the active layout");
             return;
         };
-        let mut mod_keys: Vec<xkb::Keycode> = Vec::new();
+        let mut mod_keys = [xkb::Keycode::new(0); 4];
+        let mut mod_count = 0;
         for (bit, key) in [(1u32, shift), (4, ctrl), (8, alt), (64, superk)] {
             if mods & bit != 0 {
                 let Some(kc) = key else {
                     tracing::warn!(mods, "wm-send-key: modifier key not found in layout");
                     return;
                 };
-                mod_keys.push(kc);
+                mod_keys[mod_count] = kc;
+                mod_count += 1;
             }
         }
         // A shift-level keysym ("A", "colon" on some layouts) needs Shift
@@ -2214,11 +2313,13 @@ impl MindeState {
                 tracing::warn!(keysym_name, "wm-send-key: no Shift key found");
                 return;
             };
-            mod_keys.push(s);
+            mod_keys[mod_count] = s;
+            mod_count += 1;
         }
 
-        let mut actions = Vec::new();
-        for &m in &mod_keys {
+        let mod_keys = &mod_keys[..mod_count];
+        let mut actions = Vec::with_capacity(2 * (mod_count + 1));
+        for &m in mod_keys {
             actions.push((
                 SyntheticAction::Key {
                     code: m.raw(),
@@ -2259,79 +2360,13 @@ impl MindeState {
     /// synthesizing key press/release pairs. XKB supplies the modifier mask
     /// for every level, so Shift and AltGr characters work across layouts.
     fn send_string(&mut self, text: &str, delay_ms: u64) {
-        use smithay::input::keyboard::xkb;
-
-        let Some(keyboard) = self.seat.get_keyboard() else {
+        let Some(keymap) = self.synthetic_keymap(Lookup::Text) else {
             return;
         };
-
-        // One keymap scan builds char -> (keycode, modifier keycodes). Prefer
-        // the candidate requiring the fewest modifiers when duplicated.
-        let table = keyboard.with_xkb_state(self, |ctx| {
-            let (keymap, layout) = Self::keymap_and_layout(&ctx);
-            let mut table: std::collections::HashMap<char, (xkb::Keycode, Vec<xkb::Keycode>)> =
-                std::collections::HashMap::new();
-            let mut modifier_keys = std::collections::HashMap::new();
-
-            for raw in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
-                let kc = xkb::Keycode::new(raw);
-                for sym in keymap.key_get_syms_by_level(kc, layout, 0) {
-                    let modifier = match sym.raw() {
-                        xkb::keysyms::KEY_Shift_L => Some(xkb::MOD_NAME_SHIFT),
-                        xkb::keysyms::KEY_Control_L => Some(xkb::MOD_NAME_CTRL),
-                        xkb::keysyms::KEY_Alt_L => Some(xkb::MOD_NAME_ALT),
-                        xkb::keysyms::KEY_Super_L => Some(xkb::MOD_NAME_LOGO),
-                        xkb::keysyms::KEY_ISO_Level3_Shift => Some(xkb::MOD_NAME_ISO_LEVEL3_SHIFT),
-                        _ => None,
-                    };
-                    if let Some(name) = modifier {
-                        modifier_keys
-                            .entry(keymap.mod_get_index(name))
-                            .or_insert(kc);
-                    }
-                }
-            }
-
-            for raw in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
-                let kc = xkb::Keycode::new(raw);
-                for level in 0..keymap.num_levels_for_key(kc, layout) {
-                    let mut masks = [xkb::ModMask::default(); 16];
-                    let count = keymap.key_get_mods_for_level(kc, layout, level, &mut masks);
-                    let modifiers = masks[..count]
-                        .iter()
-                        .filter_map(|mask| {
-                            let mut keys = Vec::new();
-                            for index in 0..keymap.num_mods() {
-                                if mask & (1 << index) != 0 {
-                                    keys.push(*modifier_keys.get(&index)?);
-                                }
-                            }
-                            Some(keys)
-                        })
-                        .min_by_key(Vec::len);
-                    let Some(modifiers) = modifiers else {
-                        continue;
-                    };
-                    for sym in keymap.key_get_syms_by_level(kc, layout, level) {
-                        let cp = xkb::keysym_to_utf32(*sym);
-                        if cp != 0
-                            && let Some(ch) = char::from_u32(cp)
-                            && table
-                                .get(&ch)
-                                .is_none_or(|(_, old)| modifiers.len() < old.len())
-                        {
-                            table.insert(ch, (kc, modifiers.clone()));
-                        }
-                    }
-                }
-            }
-            table
-        });
-
         let mut actions = Vec::new();
-        let chars: Vec<char> = text.chars().collect();
-        for (index, ch) in chars.iter().copied().enumerate() {
-            let Some((kc, modifiers)) = table.get(&ch) else {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let Some((kc, modifiers)) = keymap.character(ch) else {
                 // Keep a timer boundary even at zero pacing: long runs of
                 // unmapped text must not recurse through the whole queue.
                 // The final character also keeps the requested delay when
@@ -2339,7 +2374,7 @@ impl MindeState {
                 actions.push((SyntheticAction::Unicode { ch }, delay_ms.max(1)));
                 continue;
             };
-            let trailing = if index + 1 < chars.len() { delay_ms } else { 0 };
+            let trailing = if chars.peek().is_some() { delay_ms } else { 0 };
             for modifier in modifiers {
                 actions.push((
                     SyntheticAction::Key {
@@ -2583,7 +2618,7 @@ impl MindeState {
         use smithay::reexports::wayland_server::Resource;
         let window = self.window_by_id(id)?;
         if let Some(x11) = window.x11_surface() {
-            return x11.get_client_pid().ok().filter(|pid| *pid > 0);
+            return self.x11_client_pid(x11);
         }
         let client = window.toplevel()?.wl_surface().client()?;
         let pid = client.get_credentials(&self.display_handle).ok()?.pid;
@@ -2606,8 +2641,8 @@ impl MindeState {
         let Some(id) = self.id_for_window(window) else {
             return;
         };
-        // Compare in place; clone only when something actually changed
-        // on the xdg path, which runs on every toplevel commit.
+        // Compare in place when the xdg metadata is dirty, coalescing
+        // multiple title/app-id requests before the next commit.
         let reported = self.reported_titles.get(&id);
         let changed = if let Some(toplevel) = window.toplevel() {
             with_states(toplevel.wl_surface(), |states| {
@@ -2777,15 +2812,40 @@ impl MindeState {
     /// fractional-scale clients, keep lock surfaces covering each output,
     /// then tell Scheme.
     pub(crate) fn output_configuration_applied(&mut self) {
-        self.invalidate_lock_presentation();
-        self.update_usable_area();
-        self.update_fractional_scales();
-        self.reconfigure_lock_surfaces();
-        // A smaller mode or a moved head can leave the pointer outside
-        // every output.
-        self.absolute_pointer_motion.reset();
-        self.pointer_location = self.clamp_to_outputs(self.pointer_location);
-        self.schedule_redraw();
+        use crate::handlers::output_management::classify_apply;
+        let before = self.output_apply_before.take();
+        let after = self.output_apply_signature();
+        let mut work = classify_apply(before.as_deref(), &after);
+        // A head that is dark after the apply may have been woken or
+        // re-driven by the backend; keep the redraw when in doubt.
+        if after.iter().any(|head| head.enabled && !head.powered) {
+            work.redraw = true;
+        }
+        self.post_apply_steps += work.count();
+        if work.lock_presentation {
+            self.invalidate_lock_presentation();
+        }
+        if work.usable_area || self.output_management_needs_refresh() {
+            self.update_usable_area();
+        }
+        if work.fractional_scales {
+            self.update_fractional_scales();
+        }
+        if work.lock_surfaces {
+            self.reconfigure_lock_surfaces();
+        }
+        if work.pointer {
+            // A smaller mode or a moved head can leave the pointer outside
+            // every output.
+            self.absolute_pointer_motion.reset();
+            self.pointer_location = self.clamp_to_outputs(self.pointer_location);
+        }
+        if work.parked_gate {
+            self.sync_parked_frames();
+        }
+        if work.redraw {
+            self.schedule_redraw();
+        }
         self.start_udev_if_ready();
         guile::on_output_configured();
     }
@@ -2972,6 +3032,7 @@ impl MindeState {
                 );
             }
             self.invalidate_lock_presentation();
+            self.sync_parked_frames();
             return Ok(());
         }
         if !self.output_enabled(output) {
@@ -2988,6 +3049,7 @@ impl MindeState {
                 smithay::wayland::image_copy_capture::CaptureFailureReason::Unknown,
             );
         }
+        self.sync_parked_frames();
         self.schedule_redraw();
         Ok(())
     }
@@ -2995,8 +3057,8 @@ impl MindeState {
     /// Whether `output` is powered on (DPMS). Disabled outputs count as
     /// "on" (their power state is irrelevant until they are enabled).
     pub(crate) fn output_power_is_on(&self, output: &smithay::output::Output) -> bool {
-        if self.udev_data.is_some() {
-            return self.udev_output_power(output).unwrap_or(true);
+        if let Some(udev) = &self.udev_data {
+            return !udev.powered_off.contains(output);
         }
         !self.winit_powered_off || !self.output_enabled(output)
     }
@@ -3009,131 +3071,173 @@ impl MindeState {
 
     /// Every enabled output that is currently powered off.
     pub(crate) fn powered_off_outputs(&self) -> Vec<smithay::output::Output> {
+        if self
+            .udev_data
+            .as_ref()
+            .map_or(!self.winit_powered_off, |udev| udev.powered_off.is_empty())
+        {
+            return Vec::new();
+        }
         self.space
             .outputs()
-            .filter(|o| !self.output_power_is_on(o))
+            .filter(|output| !self.output_power_is_on(output))
             .cloned()
             .collect()
     }
 
-    /// Powers every output back on (best-effort; failures are logged).
-    /// Does not notify power controls -- see `output_power_wake` for the
-    /// input-driven path that does.
-    pub(crate) fn power_all_outputs_on(&mut self) {
-        for output in self.powered_off_outputs() {
-            if let Err(err) = self.set_output_power(&output, true) {
-                tracing::warn!(output = %output.name(), %err, "failed to power output on");
-            }
-        }
-    }
-
-    /// Recomputes every output's usable area (geometry minus layer-shell
-    /// exclusive zones) and tells Scheme when anything changed, so the
-    /// frame trees shrink around docked panels (eww bars etc.). Call
-    /// after any layer surface maps, unmaps, or changes layout, and on output
-    /// init/resize/hotplug.
+    /// Reflow output topology and arrange every affected layer map.
     pub fn update_usable_area(&mut self) {
         let _measurement = crate::timing::Measurement::start(crate::timing::Probe::ArrangeLayers);
         self.repack_auto_outputs();
         let outputs: Vec<_> = self.space.outputs().cloned().collect();
-        let mut heads = Vec::new();
+        let mut heads = Vec::with_capacity(outputs.len());
+        let mut output_geometry = Vec::with_capacity(outputs.len());
         for output in outputs {
             let Some(geo) = self.space.output_geometry(&output) else {
                 continue;
             };
-            // The non-exclusive zone is in output-local coordinates;
-            // heads are reported in global ones.
             let zone = {
                 let mut map = smithay::desktop::layer_map_for_output(&output);
                 map.arrange();
                 map.non_exclusive_zone()
             };
-            heads.push(guile::HeadInfo {
-                id: self.output_id(&output),
-                x: geo.loc.x + zone.loc.x,
-                y: geo.loc.y + zone.loc.y,
-                w: zone.size.w.max(0) as u32,
-                h: zone.size.h.max(0) as u32,
-                name: output.name(),
-            });
+            heads.push(self.usable_head(&output, geo, zone));
+            output_geometry.push((output.downgrade(), geo));
         }
-        // With every head disabled (test-only, see
-        // output_management::ALLOW_NO_HEADS_ENV) or none yet, Scheme keeps
-        // its last head list.
-        if heads != self.observed_heads {
-            self.observed_heads = heads.clone();
-            if !heads.is_empty() {
-                guile::on_heads_changed(heads);
-            }
-            // Window/output association may have shifted with the geometry.
+        let topology_changed = self.observed_output_geometry != output_geometry;
+        self.observed_output_geometry = output_geometry;
+        self.publish_usable_heads(heads);
+        if topology_changed {
             self.refresh_foreign_toplevel_outputs();
         }
-        // Re-advertise the layout to wlr-output-management clients (kanshi,
-        // wlr-randr) so an external resize/hotplug reconciles back to them
-        // -- but only when Output-level protocol state actually changed. A
-        // usable-rect change alone (an eww bar mapping or unmapping) is
-        // invisible to the protocol, and resending `done` with a bumped
-        // serial for it makes daemons re-evaluate their profiles and
-        // cancels their in-flight configurations.
         if self.output_management_needs_refresh() {
             self.output_management_refresh();
         }
     }
 
-    pub fn surface_under(
+    /// Layer maps arrange on map/unmap. Reuse the resulting local zone
+    /// without touching other heads or the output-management serial.
+    pub(crate) fn update_output_usable_area(
+        &mut self,
+        output: &smithay::output::Output,
+        zone: Rectangle<i32, Logical>,
+    ) {
+        let Some(geo) = self.space.output_geometry(output) else {
+            return;
+        };
+        let head = self.usable_head(output, geo, zone);
+        if let Some(index) = self.observed_heads.iter().position(|h| h.id == head.id)
+            && self.observed_heads[index] != head
+        {
+            let mut heads = self.observed_heads.clone();
+            heads[index] = head;
+            self.publish_usable_heads(heads);
+        }
+    }
+
+    fn usable_head(
+        &mut self,
+        output: &smithay::output::Output,
+        geo: Rectangle<i32, Logical>,
+        zone: Rectangle<i32, Logical>,
+    ) -> guile::HeadInfo {
+        guile::HeadInfo {
+            id: self.output_id(output),
+            x: geo.loc.x + zone.loc.x,
+            y: geo.loc.y + zone.loc.y,
+            w: zone.size.w.max(0) as u32,
+            h: zone.size.h.max(0) as u32,
+            name: output.name(),
+        }
+    }
+
+    fn publish_usable_heads(&mut self, heads: Vec<guile::HeadInfo>) {
+        if heads == self.observed_heads {
+            return;
+        }
+        self.observed_heads = heads.clone();
+        // With every head disabled or none yet, Scheme keeps its last list.
+        if !heads.is_empty() {
+            guile::on_heads_changed(heads);
+        }
+    }
+
+    pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<SurfaceTarget> {
+        self.hit_test(pos, |target, _| target)
+    }
+
+    pub(crate) fn surface_hit(&self, pos: Point<f64, Logical>) -> Option<SurfaceHit> {
+        self.hit_test(pos, |target, owner| SurfaceHit {
+            target,
+            owner: match owner {
+                SurfaceOwner::Lock => SurfaceOwner::Lock,
+                SurfaceOwner::Window(window) => SurfaceOwner::Window(window.clone()),
+                SurfaceOwner::Layer(layer) => SurfaceOwner::Layer(layer.clone()),
+            },
+        })
+    }
+
+    fn hit_test<T>(
         &self,
         pos: Point<f64, Logical>,
-    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        make_hit: impl Fn(SurfaceTarget, SurfaceOwner<&Window, &LayerSurface>) -> T,
+    ) -> Option<T> {
         use smithay::wayland::shell::wlr_layer::Layer;
 
         if self.locked {
-            return self.lock_surface_under(pos);
+            return self
+                .lock_surface_under(pos)
+                .map(|target| make_hit(target, SurfaceOwner::Lock));
         }
 
         // The output under the pointer owns the layer surfaces there;
-        // fall back to the first output (e.g. pointer parked on a dead
-        // zone between differently-sized heads).
-        let output = self
+        // fall back to the first output when between heads.
+        let mut outputs = self
             .space
             .outputs()
-            .find(|o| {
-                self.space
-                    .output_geometry(o)
-                    .map(|g| g.to_f64().contains(pos))
-                    .unwrap_or(false)
-            })
-            .or_else(|| self.space.outputs().next())?;
-        let output_geo = self.space.output_geometry(output)?;
+            .map(|output| (output, self.space.output_geometry(output)));
+        let first = outputs.next()?;
+        let contains = |geo: Option<Rectangle<i32, Logical>>| {
+            geo.is_some_and(|geo| geo.to_f64().contains(pos))
+        };
+        let (output, output_geo) = if contains(first.1) {
+            first
+        } else {
+            outputs.find(|(_, geo)| contains(*geo)).unwrap_or(first)
+        };
+        let output_geo = output_geo?;
         let layers = smithay::desktop::layer_map_for_output(output);
         let local = pos - output_geo.loc.to_f64();
 
-        let layer_surface_under = |layer_types: &[Layer]| {
-            layer_types.iter().find_map(|lt| {
-                layers.layer_under(*lt, local).and_then(|layer| {
-                    let layer_loc = layers.layer_geometry(layer)?.loc;
-                    layer
-                        .surface_under(local - layer_loc.to_f64(), WindowSurfaceType::ALL)
-                        .map(|(s, p)| (s, (p + layer_loc + output_geo.loc).to_f64()))
-                })
-            })
+        let layer_surface_under = |kind| {
+            let layer = layers.layer_under(kind, local)?;
+            let layer_loc = layers.layer_geometry(layer)?.loc;
+            let (surface, offset) =
+                layer.surface_under(local - layer_loc.to_f64(), WindowSurfaceType::ALL)?;
+            Some((
+                (surface, (offset + layer_loc + output_geo.loc).to_f64()),
+                layer,
+            ))
         };
 
-        let upper_layers: &[Layer] = if output_has_fullscreen(&self.space, output_geo) {
-            &[Layer::Overlay]
-        } else {
-            &[Layer::Overlay, Layer::Top]
-        };
-        layer_surface_under(upper_layers)
-            .or_else(|| {
-                self.space
-                    .element_under(pos)
-                    .and_then(|(window, location)| {
-                        window
-                            .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                            .map(|(s, p)| (s, (p + location).to_f64()))
-                    })
-            })
-            .or_else(|| layer_surface_under(&[Layer::Bottom, Layer::Background]))
+        upper_layer_hit(layer_surface_under, || {
+            output_has_fullscreen(&self.space, output_geo)
+        })
+        .map(|(target, layer)| make_hit(target, SurfaceOwner::Layer(layer)))
+        .or_else(|| {
+            let (window, location) = self.space.element_under(pos)?;
+            let (surface, offset) =
+                window.surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)?;
+            Some(make_hit(
+                (surface, (offset + location).to_f64()),
+                SurfaceOwner::Window(window),
+            ))
+        })
+        .or_else(|| {
+            layer_surface_under(Layer::Bottom)
+                .or_else(|| layer_surface_under(Layer::Background))
+                .map(|(target, layer)| make_hit(target, SurfaceOwner::Layer(layer)))
+        })
     }
 }
 
@@ -3230,6 +3334,186 @@ impl ClientData for ClientState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use smithay::wayland::shell::wlr_layer::Layer;
+
+    #[test]
+    fn keyboard_snapshot_reuses_names_until_the_keymap_changes() {
+        let first = KeyboardLayoutSnapshot::update(None, 1, 0, || {
+            Arc::from(["English (US)".into(), "German".into()])
+        })
+        .unwrap();
+        assert!(KeyboardLayoutSnapshot::update(Some(&first), 1, 0, || unreachable!()).is_none());
+        let switched =
+            KeyboardLayoutSnapshot::update(Some(&first), 1, 1, || unreachable!()).unwrap();
+        assert!(Arc::ptr_eq(&first.names, &switched.names));
+        let replaced =
+            KeyboardLayoutSnapshot::update(Some(&switched), 2, 1, || Arc::from(["French".into()]))
+                .unwrap();
+        assert_eq!(replaced.names.as_ref(), ["French"]);
+    }
+
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_keyboard_layout_snapshot() {
+        use std::hint::black_box;
+
+        const PRESSES: usize = 4096;
+        const GROUP_INTERVAL: usize = 256;
+        let keymap = xkb::Keymap::new_from_names(
+            &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+            "",
+            "",
+            "us,de",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        let read_names = |keymap: &xkb::Keymap| {
+            (0..keymap.num_layouts())
+                .map(|layout| keymap.layout_get_name(layout).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let baseline = Mutex::new((read_names(&keymap), 1));
+        let initial = Arc::<[_]>::from(read_names(&keymap));
+        let keymap = Mutex::new(keymap);
+        let publication = Mutex::new((Arc::clone(&initial), 1));
+        let [old_ns, new_ns] = crate::space_bench::paired_cpu_ns(
+            100,
+            || {
+                for press in 0..PRESSES {
+                    let active = black_box((press / GROUP_INTERVAL) % 2);
+                    let names = read_names(&keymap.lock().unwrap());
+                    let mut published = baseline.lock().unwrap();
+                    let name = names.get(active).cloned().unwrap_or_default();
+                    if published.0 != names || published.1 != active {
+                        *published = (names, active);
+                    }
+                    black_box(name);
+                }
+            },
+            || {
+                let mut snapshot = KeyboardLayoutSnapshot {
+                    keymap: 1,
+                    active: 1,
+                    names: Arc::clone(&initial),
+                };
+                for press in 0..PRESSES {
+                    let active = black_box((press / GROUP_INTERVAL) % 2);
+                    if active != snapshot.active {
+                        let live_keymap = keymap.lock().unwrap();
+                        let update =
+                            KeyboardLayoutSnapshot::update(Some(&snapshot), 1, active, || {
+                                Arc::from(read_names(&live_keymap))
+                            })
+                            .unwrap();
+                        drop(live_keymap);
+                        *publication.lock().unwrap() = (Arc::clone(&update.names), active);
+                        black_box(update.names.get(active));
+                        snapshot = update;
+                    }
+                }
+            },
+        );
+        println!(
+            "keyboard layout, {PRESSES} presses, two groups: {:.2} -> {:.2} CPU ns/press, {} -> 0 layout-name reads, {PRESSES} -> {} publication locks",
+            old_ns / PRESSES as f64,
+            new_ns / PRESSES as f64,
+            PRESSES * 2,
+            PRESSES / GROUP_INTERVAL,
+        );
+    }
+
+    fn legacy_upper_layer_hit<T>(
+        mut hit: impl FnMut(Layer) -> Option<T>,
+        fullscreen: impl FnOnce() -> bool,
+    ) -> Option<T> {
+        let fullscreen = fullscreen();
+        hit(Layer::Overlay).or_else(|| (!fullscreen).then(|| hit(Layer::Top)).flatten())
+    }
+
+    #[test]
+    fn pointer_upper_layers_preserve_precedence_and_skip_irrelevant_fullscreen_queries() {
+        use std::cell::Cell;
+
+        for (overlay, top, fullscreen, expected, queries) in [
+            (true, true, false, Some(Layer::Overlay), 0),
+            (true, true, true, Some(Layer::Overlay), 0),
+            (false, false, true, None, 0),
+            (false, true, false, Some(Layer::Top), 1),
+            (false, true, true, None, 1),
+        ] {
+            let lookups = Cell::new(0);
+            let hit = |kind| match kind {
+                Layer::Overlay => overlay.then_some(kind),
+                Layer::Top => top.then_some(kind),
+                _ => unreachable!(),
+            };
+            let fullscreen = || {
+                lookups.set(lookups.get() + 1);
+                fullscreen
+            };
+            assert_eq!(upper_layer_hit(hit, fullscreen), expected);
+            assert_eq!(lookups.get(), queries);
+            assert_eq!(legacy_upper_layer_hit(hit, fullscreen), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_pointer_upper_layers() {
+        use std::{cell::Cell, hint::black_box, sync::Mutex};
+
+        for window_count in [1, 12, 100] {
+            let windows: Vec<_> = (0..window_count).map(|_| Mutex::new(false)).collect();
+            // Overlay, desktop, a Top hit, and the desktop again.
+            let samples = [(true, true), (false, false), (false, true), (false, false)];
+            let candidates = Cell::new(0);
+            let lookup = |legacy: bool, overlay: bool, top: bool, count: bool| {
+                let hit = |kind| match kind {
+                    Layer::Overlay => black_box(overlay).then_some(kind),
+                    Layer::Top => black_box(top).then_some(kind),
+                    _ => unreachable!(),
+                };
+                let fullscreen = || {
+                    black_box(windows.as_slice()).iter().any(|window| {
+                        if count {
+                            candidates.set(candidates.get() + 1);
+                        }
+                        *window.lock().unwrap()
+                    })
+                };
+                if legacy {
+                    legacy_upper_layer_hit(hit, fullscreen)
+                } else {
+                    upper_layer_hit(hit, fullscreen)
+                }
+            };
+            let counts = [true, false].map(|legacy| {
+                candidates.set(0);
+                for (overlay, top) in samples {
+                    black_box(lookup(legacy, overlay, top, true));
+                }
+                candidates.get()
+            });
+            assert_eq!(counts, [4 * window_count, window_count]);
+            let run = |legacy| {
+                for (overlay, top) in black_box(samples) {
+                    black_box(lookup(legacy, overlay, top, false));
+                }
+            };
+            let [before, after] =
+                crate::space_bench::paired_cpu_ns(25_000, || run(true), || run(false));
+            println!(
+                "pointer upper layers, {window_count} windows: {:.2} -> {:.2} CPU ns/hit, {} -> {} fullscreen candidates/four hits",
+                before / 4.0,
+                after / 4.0,
+                counts[0],
+                counts[1]
+            );
+        }
+    }
 
     #[test]
     fn connector_ids_survive_output_destruction_and_monitor_changes() {

@@ -33,9 +33,12 @@
                urgent-windows
                clear-urgent!))
 
+((@@ (minde compositor rust) define-rust-calls) #f
+ (native-window-geometry (wm-window-geometry id)))
+
 (define (window-geometry id)
   "Return visible window ID's (x y width height) in global logical
 coordinates, or #f when the window is unknown, hidden, or unmapped.  The
 coordinates are directly usable with wm-warp-pointer; output reservations and
 configured gaps are already reflected in the rectangle."
-  (rust-call-if-bound 'wm-window-geometry id))
+  (native-window-geometry id))

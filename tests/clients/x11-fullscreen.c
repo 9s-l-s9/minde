@@ -42,6 +42,13 @@ int main(int argc, char **argv) {
                     XChangeWindowAttributes(d, menu, CWOverrideRedirect, &attributes);
                     XMapWindow(d, menu);
                 }
+                else if (!strcmp(cmd, "extents") || !strcmp(cmd, "clear-extents")) {
+                    Atom extents = XInternAtom(d, "_GTK_FRAME_EXTENTS", False);
+                    unsigned long values[] = {8, 8, 8, 8};
+                    if (!strcmp(cmd, "extents"))
+                        XChangeProperty(d, w, extents, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)values, 4);
+                    else XDeleteProperty(d, w, extents);
+                }
                 else if (!strcmp(cmd, "resize")) XResizeWindow(d, w, 320, 240);
                 else if (!strcmp(cmd, "quit")) break;
                 else {

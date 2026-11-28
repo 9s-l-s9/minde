@@ -391,13 +391,16 @@
 
 ;; ---------------------------------------------------------------------
 
-(check "empty window set has zero distinct IDs"
-       ((@@ (minde groups) distinct-window-count) '()) 0)
-(check "mirrored and repeated IDs are counted once"
-       ((@@ (minde groups) distinct-window-count) '(1 2 3 2 1 3 3)) 3)
-(check "large numeric window IDs retain equality semantics"
-       ((@@ (minde groups) distinct-window-count)
-        (list (expt 2 80) (+ (expt 2 80) 0) 7)) 2)
+(let* ((group (make-empty-group "count" 100 100))
+       (tree ((@ (minde compositor model) group-tree) group))
+       (count (@@ (minde groups) distinct-window-count)))
+  (check "empty window set has zero distinct IDs" (count group) 0)
+  ((@ (minde compositor model) set-frame-window-ids!) tree '(1 2 3))
+  ((@ (minde compositor model) set-group-floats!) group '(2 1 3 3))
+  (check "mirrored and repeated IDs are counted once" (count group) 3)
+  ((@ (minde compositor model) set-frame-window-ids!) tree (list (expt 2 80)))
+  ((@ (minde compositor model) set-group-floats!) group (list (+ (expt 2 80) 0) 7))
+  (check "large numeric window IDs retain equality semantics" (count group) 2))
 
 ;; Fullscreen is group-local: other groups keep tiling/focus, and coming
 ;; back restores fullscreen without an intermediate tiled-size configure.
@@ -678,6 +681,57 @@
     (cons "unsupported version"
           '(minde-desktop 2 per-head (("dump-version" #f (leaf (()) (#f) 0) ()))))))
   (delete-file path))
+
+(let* ((target (current-group))
+       (source (create-group! "merge-error")))
+  (handle-window-map! 501 "tiled transfer" "test")
+  (handle-window-map! 502 "floating transfer" "test")
+  (float-window! 502)
+  (handle-window-map! 505 "earlier floating transfer" "test")
+  (float-window! 505)
+  (switch-to-group! target)
+  (let ((rect (float-geometry 502)))
+    (set-float-geometry! 502 '(0 0 100))
+    (check-true "merge propagates malformed float geometry"
+                (raises? (lambda () (merge-group-into-current! source))))
+    (set-float-geometry! 502 rect))
+  (check-true "merge failure leaves the tiled transfer in the target"
+              (group-has-window? (group-name target) 501))
+  (check-true "merge failure leaves the earlier float transfer in the target"
+              (group-has-window? (group-name target) 505))
+  (check-true "merge failure leaves the malformed float in the source"
+              (group-has-window? (group-name source) 502))
+  (merge-group-into-current! source)
+  (check-true "merge retry transfers the float"
+              (group-has-window? (group-name target) 502)))
+
+(let* ((source (create-group! "delete-error"))
+       (target (create-group-in-background! "delete-fallback"))
+       (place wm-place-window))
+  (handle-window-map! 503 "first transfer" "test")
+  (handle-window-map! 504 "failing placement" "test")
+  (float-window! 504)
+  (dynamic-wind
+    (lambda ()
+      (set! wm-place-window
+            (lambda (id x y w h)
+              (if (= id 504) (throw 'placement-error) (place id x y w h)))))
+    (lambda ()
+      (check-true "deletion propagates a placement exception"
+                  (catch 'placement-error
+                    (lambda () (delete-current-group!) #f)
+                    (lambda _ #t))))
+    (lambda () (set! wm-place-window place)))
+  (check-true "deletion failure keeps the source group active" (eq? (current-group) source))
+  (check-true "deletion failure keeps the earlier transfer in the fallback"
+              (group-has-window? (group-name target) 503))
+  (check-true "deletion failure keeps the window whose callback threw"
+              (group-has-window? (group-name target) 504))
+  (check "deletion failure keeps the transferred float tiled"
+         (window-floating? 504) #f)
+  (delete-current-group!)
+  (check "deletion retry preserves the transferred stack"
+         (frame-window-ids (current-frame)) '(503 504)))
 
 (if (zero? %failures)
     (begin

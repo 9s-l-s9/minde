@@ -62,10 +62,12 @@ fn init_load_expression(path: &Path, bundled_dir: &Path) -> String {
 /// the stack before unwinding so unbound variables retain their source lines.
 pub fn init(loop_signal: LoopSignal, recovery: Option<String>) -> Result<(), InitError> {
     set_loop_signal(loop_signal);
-    boot();
+    // Resolve the bundled directory once: it feeds both the load path and
+    // init selection.
+    let bundled_dir = scheme_dir();
+    boot_with(&bundled_dir);
     register_primitives();
 
-    let bundled_dir = scheme_dir();
     let bundled = bundled_dir.join("init.scm");
     let path = if let Some(message) = recovery {
         let _ = RECOVERY_MESSAGE.set(message);

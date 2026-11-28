@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{
+    Failure, MAX_BODY, Options, Res,
+    atspi::*,
+    dbus::Bus,
+    json::{quote, strings},
+    names::{ROLES, STATES},
+    snapshot::Snapshot,
+    wire::{Value as V, malformed},
+};
+use std::io::ErrorKind;
+
+pub fn limit() -> Failure {
+    Failure::new("tree-limit", "Accessibility tree exceeds 4096 nodes")
+}
+fn stale() -> Failure {
+    Failure::new("stale-snapshot", "Cached child identity changed")
+}
+struct Step {
+    node: Node,
+    index: i32,
+    cached: bool,
+}
+struct Visit<'a> {
+    trail: &'a [Step],
+    snapshot: Option<&'a Snapshot>,
+}
+impl Visit<'_> {
+    fn step(&self) -> &Step {
+        self.trail.last().unwrap()
+    }
+    fn name(&self, b: &mut Bus) -> Res<String> {
+        let s = self.step();
+        if s.cached {
+            return Ok(self.snapshot.unwrap().rows[&s.node].name.clone());
+        }
+        Ok(s.node.name(b)?)
+    }
+    fn role(&self, b: &mut Bus) -> Res<String> {
+        let s = self.step();
+        if s.cached {
+            let row = &self.snapshot.unwrap().rows[&s.node];
+            if let Some(&role) = ROLES.get(row.role as usize)
+                && role != "extended"
+            {
+                return Ok(role.to_string());
+            }
+            self.verify(b)?;
+        }
+        Ok(s.node.role(b)?)
+    }
+    fn verify(&self, b: &mut Bus) -> Res<()> {
+        // A live child is a new anchor. Check every subsequent cached edge,
+        // including ancestors removed or reparented since GetItems.
+        let anchor = self.trail.iter().rposition(|s| !s.cached).unwrap();
+        for pair in self.trail[anchor..].windows(2) {
+            match pair[0].node.child(b, pair[1].index) {
+                Ok(n) if n == pair[1].node => {}
+                Err(e) if !matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::NotFound) => {
+                    return Err(e.into());
+                }
+                _ => return Err(stale()),
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Children<'a> {
+    Live(LiveChildren),
+    Cached(std::slice::Iter<'a, (i32, Node)>),
+}
+impl Children<'_> {
+    fn next(&mut self, b: &mut Bus) -> Res<Option<Step>> {
+        let cached = matches!(self, Self::Cached(_));
+        let item = match self {
+            Self::Live(it) => it.next(b)?,
+            Self::Cached(it) => it.next().cloned(),
+        };
+        Ok(item.map(|(index, node)| Step {
+            index,
+            node,
+            cached,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Traversal<'a> {
+    Live,
+    // A shallow query in a large application often touches a small dialog.
+    // Avoid fetching every window's cache until this lookup visits 64 nodes.
+    Probe,
+    Cached(&'a Snapshot),
+}
+
+fn walk(
+    b: &mut Bus,
+    root: &Node,
+    depth: Option<usize>,
+    traversal: Traversal<'_>,
+    mut visit: impl FnMut(&mut Bus, &Visit<'_>) -> Res<()>,
+) -> Res<()> {
+    let snapshot = match traversal {
+        Traversal::Cached(snapshot) => Some(snapshot),
+        _ => None,
+    };
+    let mut stack = vec![Children::Live(LiveChildren::List(
+        vec![(-1, root.clone())].into_iter(),
+    ))];
+    let mut trail = Vec::new();
+    let mut count = 0;
+    while let Some(it) = stack.last_mut() {
+        let Some(step) = it.next(b)? else {
+            stack.pop();
+            trail.pop();
+            continue;
+        };
+        count += 1;
+        if count == 64 && matches!(traversal, Traversal::Probe) {
+            return Err(Failure::new("load-cache", ""));
+        }
+        if count > 4096 {
+            return Err(limit());
+        }
+        trail.push(step);
+        let v = Visit {
+            trail: &trail,
+            snapshot,
+        };
+        visit(b, &v)?;
+        if depth.is_none_or(|d| trail.len() - 1 < d) {
+            let node = &v.step().node;
+            let children = if let Some(cached) = snapshot.and_then(|s| s.children.get(node)) {
+                Children::Cached(cached.iter())
+            } else {
+                v.verify(b)?;
+                let queued: usize = stack
+                    .iter()
+                    .map(|it| match it {
+                        Children::Live(LiveChildren::List(nodes)) => nodes.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                Children::Live(node.children(b, 4096usize.saturating_sub(count + queued))?)
+            };
+            stack.push(children);
+        } else {
+            trail.pop();
+        }
+    }
+    Ok(())
+}
+
+fn lookup(
+    b: &mut Bus,
+    root: &Node,
+    role: Option<&str>,
+    name: Option<&str>,
+    label: &str,
+    depth: Option<usize>,
+    traversal: Traversal<'_>,
+) -> Res<Node> {
+    let mut found = None;
+    walk(b, root, depth, traversal, |b, v| {
+        if let Some(role) = role
+            && v.role(b)? != role
+        {
+            return Ok(());
+        }
+        if let Some(name) = name
+            && v.name(b)? != name
+        {
+            return Ok(());
+        }
+        if found.is_some() {
+            return Err(Failure::ambiguous(label));
+        }
+        v.verify(b)?;
+        let s = v.step();
+        if s.cached
+            && (role.is_some() && role != Some(&s.node.role(b)?)
+                || name.is_some() && name != Some(&s.node.name(b)?))
+        {
+            return Err(stale());
+        }
+        found = Some(s.node.clone());
+        Ok(())
+    })?;
+    found.ok_or_else(|| Failure::missing(label))
+}
+fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<String> {
+    if !has(&node.interfaces(b)?, "Component") {
+        return Ok("null".into());
+    }
+    // Some bridges only implement screen coordinates or return the invalid
+    // rectangle sentinel for WINDOW. Translate valid screen extents against
+    // the matched frame with checked arithmetic.
+    let extents = |b: &mut Bus, n: &Node, coord| match n.rect(b, coord) {
+        Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+        other => other,
+    };
+    let rect = if let Some(rect) = extents(b, node, 1)? {
+        Some(rect)
+    } else if let Some([x, y, w, h]) = extents(b, node, 0)?
+        && let Some([fx, fy, _, _]) = extents(b, frame, 0)?
+    {
+        x.checked_sub(fx)
+            .zip(y.checked_sub(fy))
+            .map(|(x, y)| [x, y, w, h])
+    } else {
+        None
+    };
+    Ok(rect.map_or_else(
+        || "null".into(),
+        |[x, y, w, h]| {
+            format!(r#"{{"x": {x}, "y": {y}, "width": {w}, "height": {h}, "space": "window"}}"#)
+        },
+    ))
+}
+fn inspect(b: &mut Bus, node: &Node, desc: &str) -> Res<String> {
+    let states = node.states(b)?;
+    let mut states: Vec<String> = STATES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| state(&states, *i))
+        .map(|(_, s)| s.to_string())
+        .collect();
+    states.sort();
+    let interfaces = node.interfaces(b)?;
+    let actions = node.actions(b, &interfaces)?;
+    let (mut text, mut truncated, mut value) = ("null".into(), false, "null".into());
+    let V::U32(role) = node.call(b, ACCESS, "GetRole", &[])? else {
+        return Err(malformed().into());
+    };
+    if role != 40 {
+        if has(&interfaces, "Text") {
+            let V::I32(n) = node.property(b, TEXT, "CharacterCount")? else {
+                return Err(malformed().into());
+            };
+            if n >= 0 {
+                text = quote(
+                    node.call(b, TEXT, "GetText", &[V::I32(0), V::I32(n.min(4096))])?
+                        .text()?,
+                );
+                truncated = n > 4096;
+            }
+        }
+        if has(&interfaces, "Value") {
+            let V::Double(n) = node.property(b, VALUE, "CurrentValue")? else {
+                return Err(malformed().into());
+            };
+            if n.is_finite() {
+                let decimal = format!("{n:?}");
+                value = if let Some((m, e)) = decimal.split_once('e') {
+                    format!("{m}e{:+03}", e.parse::<i32>().unwrap())
+                } else {
+                    decimal
+                };
+            }
+        }
+    }
+    Ok(format!(
+        r#"{{{desc}, "states": {}, "interfaces": {}, "actions": {}, "text": {text}, "text_truncated": {truncated}, "value": {value}}}"#,
+        strings(&states),
+        strings(&interfaces),
+        strings(&actions)
+    ))
+}
+fn unsupported(s: &str) -> Failure {
+    Failure::new("unsupported-action", s)
+}
+fn activate(b: &mut Bus, n: &Node) -> Res<i32> {
+    let interfaces = n.interfaces(b)?;
+    n.actions(b, &interfaces)?
+        .iter()
+        .position(|s| matches!(s.to_lowercase().as_str(), "click" | "press" | "activate"))
+        .map(|i| i as i32)
+        .ok_or_else(|| unsupported("Widget exports no click, press or activate action"))
+}
+fn mutate(
+    b: &mut Bus,
+    node: Node,
+    o: &Options,
+    recheck: &mut impl FnMut() -> Res<()>,
+) -> Res<String> {
+    if !state(&node.states(b)?, 8) {
+        return Err(Failure::new("disabled", "The target widget is disabled"));
+    }
+    let mut selected_child = None;
+    let (target, iface, method, args) = match o.op.as_str() {
+        "click" => {
+            let i = activate(b, &node)?;
+            (node, ACTION, "DoAction", vec![V::I32(i)])
+        }
+        "invoke" => {
+            let interfaces = node.interfaces(b)?;
+            let actions = node.actions(b, &interfaces)?;
+            let mut found = actions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| Some(*s) == o.action.as_ref());
+            let (i, _) = found
+                .next()
+                .ok_or_else(|| unsupported("Widget does not export this action"))?;
+            if found.next().is_some() {
+                return Err(Failure::ambiguous("action"));
+            }
+            (node, ACTION, "DoAction", vec![V::I32(i as i32)])
+        }
+        "focus" => {
+            if !has(&node.interfaces(b)?, "Component") {
+                return Err(unsupported("Widget does not expose Component"));
+            }
+            (node, COMPONENT, "GrabFocus", vec![])
+        }
+        "set-text" => {
+            if !has(&node.interfaces(b)?, "EditableText") {
+                return Err(unsupported("Widget does not expose EditableText"));
+            }
+            (
+                node,
+                EDIT,
+                "SetTextContents",
+                vec![V::Str(o.value.clone().unwrap())],
+            )
+        }
+        "select" => {
+            let mut selected = None;
+            walk(b, &node, None, Traversal::Live, |b, v| {
+                let [.., parent, item] = v.trail else {
+                    return Ok(());
+                };
+                if Some(&v.name(b)?) != o.value.as_ref() {
+                    return Ok(());
+                }
+                let role = v.role(b)?;
+                let selection = has(&parent.node.interfaces(b)?, "Selection");
+                if selection
+                    || matches!(role.as_str(), "menu-item" | "list-item" | "radio-menu-item")
+                {
+                    let select_child =
+                        selection && !matches!(role.as_str(), "menu-item" | "radio-menu-item");
+                    if selected
+                        .replace((
+                            select_child,
+                            parent.node.clone(),
+                            item.index,
+                            item.node.clone(),
+                        ))
+                        .is_some()
+                    {
+                        return Err(Failure::ambiguous("selectable entry"));
+                    }
+                }
+                Ok(())
+            })?;
+            let (select, parent, index, item) =
+                selected.ok_or_else(|| Failure::missing("selectable entry"))?;
+            if select {
+                selected_child = Some((index, item));
+                (parent, SELECTION, "SelectChild", vec![V::I32(index)])
+            } else {
+                let i = activate(b, &item)?;
+                (item, ACTION, "DoAction", vec![V::I32(i)])
+            }
+        }
+        _ => unreachable!(),
+    };
+    recheck()?;
+    if let Some((index, expected)) = selected_child
+        && target.child(b, index)? != expected
+    {
+        return Err(Failure::new("stale-target", "Selectable child changed"));
+    }
+    match target.call(b, iface, method, &args)? {
+        V::Bool(true) => Ok("true".into()),
+        V::Bool(false) => Err(Failure::new(
+            "action-failed",
+            "The application declined the action",
+        )),
+        _ => Err(malformed().into()),
+    }
+}
+pub fn request(
+    b: &mut Bus,
+    target: &(u32, String),
+    o: &Options,
+    use_cache: bool,
+    recheck: &mut impl FnMut() -> Res<()>,
+) -> Res<String> {
+    let mut window = super::atspi::window(b, target.0, &target.1)?;
+    let mut run = |b: &mut Bus, window: &Node, traversal: Traversal| {
+        let depth = o.depth.map(|d| d as usize);
+        let scope = if o.within_role.is_some() || o.within_name.is_some() {
+            lookup(
+                b,
+                window,
+                o.within_role.as_deref(),
+                o.within_name.as_deref(),
+                "scope",
+                depth,
+                traversal,
+            )?
+        } else {
+            window.clone()
+        };
+        if o.op == "tree" {
+            let mut result = String::from("[");
+            walk(b, &scope, depth.or(Some(6)), traversal, |b, v| {
+                let row = format!(
+                    r#"{{"depth": {}, "role": {}, "name": {}}}"#,
+                    v.trail.len() - 1,
+                    quote(&v.role(b)?),
+                    quote(&v.name(b)?)
+                );
+                if result.len() + row.len() + 3 > MAX_BODY {
+                    return Err(Failure::too_large());
+                }
+                if result.len() > 1 {
+                    result.push_str(", ");
+                }
+                result.push_str(&row);
+                Ok(())
+            })?;
+            result.push(']');
+            return Ok(result);
+        }
+        let node = lookup(
+            b,
+            &scope,
+            o.role.as_deref(),
+            o.name.as_deref(),
+            "widget",
+            depth,
+            traversal,
+        )?;
+        if !o.read_only() {
+            return mutate(b, node, o, recheck);
+        }
+        let desc = format!(
+            r#""role": {}, "name": {}"#,
+            quote(&node.role(b)?),
+            quote(&node.name(b)?)
+        );
+        if o.op == "inspect" {
+            inspect(b, &node, &desc)
+        } else {
+            Ok(format!(
+                r#"{{{desc}, "bounds": {}}}"#,
+                bounds(b, &node, window)?
+            ))
+        }
+    };
+    if use_cache && o.read_only() && o.depth.is_some_and(|d| d > 0) {
+        let result = run(b, &window, Traversal::Probe);
+        if !matches!(&result, Err(e) if e.code == "load-cache") {
+            return result;
+        }
+    }
+    let snapshot = if use_cache && o.read_only() && o.depth != Some(0) {
+        match Snapshot::load(b, &window.bus, target.0) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                // A timeout can leave half a frame on this socket. Reconnect
+                // and resolve the window again before doing the live walk.
+                *b = Bus::atspi(b.deadline)?;
+                window = super::atspi::window(b, target.0, &target.1)?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let result = run(
+        b,
+        &window,
+        snapshot.as_ref().map_or(Traversal::Live, Traversal::Cached),
+    );
+    if snapshot.is_some()
+        && matches!(&result,Err(e) if matches!(e.code,"ambiguous"|"not-found"|"stale-snapshot"))
+    {
+        run(b, &window, Traversal::Live)
+    } else {
+        result
+    }
+}

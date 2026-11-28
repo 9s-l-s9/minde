@@ -8,10 +8,21 @@ repository = "https://github.com/9s-l-s9/minde"
 readme = "README.md"
 keywords = ["wayland", "compositor", "guile", "scheme"]
 categories = ["gui"]
+# `cargo run` keeps starting the compositor now that the package has a
+# second binary.
+default-run = "minde"
 
 [[bin]]
 name = "minde"
 path = "src/main.rs"
+
+# Native control client: std + libc only. The package-wide build script still
+# emits the libguile link flags, so the release gate checks with `readelf -d`
+# that the linker dropped every compositor library (see
+# tests/mindectl_ipc_elf.rs).
+[[bin]]
+name = "mindectl-ipc"
+path = "src/bin/mindectl_ipc.rs"
 
 [[example]]
 name = "protocol-client"

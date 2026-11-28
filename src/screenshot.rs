@@ -10,7 +10,7 @@ use smithay::reexports::rustix::{
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
     path::{Component, Path, PathBuf},
     sync::{
@@ -113,12 +113,20 @@ impl Destination {
         &self.path
     }
 
-    pub(crate) fn write_rgba(&self, width: u32, height: u32, pixels: &[u8]) -> io::Result<()> {
-        let bytes = crate::png::encode_rgba(width, height, pixels)?;
-        self.publish(&bytes)
+    pub(crate) fn write_bgra(
+        &self,
+        encoder: &mut crate::png::Encoder,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> io::Result<()> {
+        self.publish(|out| encoder.write(out, width, height, pixels))
     }
 
-    fn publish(&self, bytes: &[u8]) -> io::Result<()> {
+    fn publish(
+        &self,
+        encode: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    ) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..16 {
             let name = format!(
@@ -136,9 +144,9 @@ impl Destination {
                 Err(Errno::EXIST) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let mut file = File::from(fd);
+            let mut file = BufWriter::new(File::from(fd));
             let result = (|| {
-                file.write_all(bytes)?;
+                encode(&mut file)?;
                 file.flush()?;
                 // Unlike rename(), NOREPLACE also rejects a destination
                 // created after prepare(), including a dangling symlink.
@@ -151,7 +159,9 @@ impl Destination {
                 )?;
                 Ok(())
             })();
-            let _ = unlinkat(&*self.parent, &name, AtFlags::empty());
+            if result.is_err() {
+                let _ = unlinkat(&*self.parent, &name, AtFlags::empty());
+            }
             return result;
         }
         Err(io::Error::new(
@@ -192,7 +202,9 @@ mod tests {
         let root = Directory::new("png");
         let target = root.prepare("image.png").unwrap();
         assert!(!target.path().exists());
-        target.write_rgba(1, 1, &[255, 0, 0, 255]).unwrap();
+        target
+            .write_bgra(&mut Default::default(), 1, 1, &[255, 0, 0, 255])
+            .unwrap();
         let bytes = fs::read(target.path()).unwrap();
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert!(bytes.windows(4).any(|v| v == b"IEND"));
@@ -216,7 +228,9 @@ mod tests {
         // A missing level below the link is created, as below a plain root.
         let root = linked.join("minde");
         let target = Destination::prepare_at(&root, &root.join("image.png")).unwrap();
-        target.write_rgba(1, 1, &[255, 0, 0, 255]).unwrap();
+        target
+            .write_bgra(&mut Default::default(), 1, 1, &[255, 0, 0, 255])
+            .unwrap();
         assert!(real.0.join("minde/image.png").is_file());
         // Links below the configured directory remain rejected.
         symlink(&holder.0, root.join("escape")).unwrap();
@@ -264,9 +278,24 @@ mod tests {
         let target = root.prepare("child/image.png").unwrap();
         fs::rename(root.0.join("child"), root.0.join("original")).unwrap();
         symlink(&outside.0, root.0.join("child")).unwrap();
-        target.write_rgba(1, 1, &[0; 4]).unwrap();
+        target
+            .write_bgra(&mut Default::default(), 1, 1, &[0; 4])
+            .unwrap();
         assert!(root.0.join("original/image.png").is_file());
         assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn partial_write_failure_removes_the_temporary_file() {
+        let root = Directory::new("partial");
+        let destination = root.prepare("image.png").unwrap();
+        let result = destination.publish(|out| {
+            out.write_all(b"incomplete")?;
+            out.flush()?;
+            Err(io::Error::other("injected failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 
     #[test]
@@ -274,8 +303,8 @@ mod tests {
         let root = Directory::new("race");
         let first = root.prepare("image.png").unwrap();
         let second = root.prepare("image.png").unwrap();
-        let a = std::thread::spawn(move || first.publish(b"first"));
-        let b = std::thread::spawn(move || second.publish(b"second"));
+        let a = std::thread::spawn(move || first.publish(|out| out.write_all(b"first")));
+        let b = std::thread::spawn(move || second.publish(|out| out.write_all(b"second")));
         let (a, b) = (a.join().unwrap(), b.join().unwrap());
         assert_ne!(a.is_ok(), b.is_ok());
         assert_eq!(

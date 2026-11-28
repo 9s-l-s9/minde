@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Real desktop smoke test. Run with GIMP 3.2 and Inkscape 1.4 on PATH:
-# guix shell -m manifest.scm python-pygobject gtk+@3 at-spi2-core dbus gobject-introspection gimp inkscape -- sh tests/a11y-graphics-e2e.sh
+# guix shell -m manifest.scm at-spi2-core dbus gimp inkscape -- sh tests/a11y-graphics-e2e.sh
 set -eu
 cd "$(dirname "$0")/.."
 if [ "${1:-}" != --isolated ]; then

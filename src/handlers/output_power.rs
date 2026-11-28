@@ -100,16 +100,20 @@ impl MindeState {
     /// Powers every head back on and tells the controllers. Used by the
     /// wake-on-input path; harmless when nothing is off.
     pub(crate) fn output_power_wake(&mut self) {
-        let outputs: Vec<Output> = self.powered_off_outputs();
+        let mut outputs = self.powered_off_outputs();
         if outputs.is_empty() {
             return;
         }
         tracing::info!("input activity: powering outputs back on");
-        self.power_all_outputs_on();
-        for output in outputs {
-            if self.output_power_is_on(&output) {
-                self.output_power_notify(&output, true);
+        outputs.retain(|output| match self.set_output_power(output, true) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(output = %output.name(), %err, "failed to power output on");
+                false
             }
+        });
+        for output in outputs {
+            self.output_power_notify(&output, true);
         }
     }
 }

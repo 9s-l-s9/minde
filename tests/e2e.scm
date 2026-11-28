@@ -64,8 +64,8 @@
   (define (e2e-menu-selection)
     (let ((menu (@@ (minde ui menu) %menu)))
       (and menu
-        (cdr (list-ref ((@@ (minde ui menu) menu-view) menu)
-                      ((@@ (minde ui menu) menu-selected) menu))))))
+        (cdr (vector-ref ((@@ (minde ui menu) menu-view) menu)
+                         ((@@ (minde ui menu) menu-selected) menu))))))
   (define e2e-overlays '())
   (define e2e-add-overlay wm-add-overlay)
   (define e2e-clear-overlays wm-clear-overlays)

@@ -14,6 +14,7 @@ mod frame_callbacks;
 mod geometry_events;
 mod guile;
 mod handlers;
+mod idle_notify;
 
 mod grabs;
 mod input;
@@ -25,9 +26,11 @@ mod png;
 mod render;
 mod runtime_dir;
 mod screenshot;
+mod socket_line;
 #[cfg(test)]
 mod space_bench;
 mod state;
+mod synthetic_keymap;
 mod timing;
 mod touch;
 mod transfer;
