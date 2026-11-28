@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1020,11 +1020,142 @@ fn batch_runs_native_commands_when_the_cli_is_real() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"[\"eval\",\"(+ 1 2)\"]\n")
+        .write_all(b"[\"eval\",\"(+ 1 2)\"]\n[\"eval\",\"(+ 2 1)\"]\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(code(&output), 0);
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.starts_with("{\"exit\":0,\"stdout\":\"3"), "{text}");
-    assert_eq!(server.join().unwrap().len(), 1);
+    assert_eq!(text.lines().count(), 2);
+    assert!(
+        text.lines()
+            .all(|line| line.starts_with("{\"exit\":0,\"stdout\":\"3")),
+        "{text}"
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(
+        seen[0],
+        b"MINDE-IPC-STREAM-V1\n27\n(quote minde-ipc-stream-v1)"
+    );
+    assert_eq!(seen[1..], [b"(+ 1 2)", b"(+ 2 1)"]);
+}
+
+fn read_stream_frame(socket: &mut BufReader<UnixStream>) -> Vec<u8> {
+    let mut length = String::new();
+    socket.read_line(&mut length).unwrap();
+    let mut payload = vec![0; length.trim_end().parse().unwrap()];
+    socket.read_exact(&mut payload).unwrap();
+    payload
+}
+
+fn accept_stream(listener: &UnixListener) -> BufReader<UnixStream> {
+    let (socket, _) = listener.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut socket = BufReader::new(socket);
+    let mut header = String::new();
+    socket.read_line(&mut header).unwrap();
+    assert_eq!(header, "MINDE-IPC-STREAM-V1\n");
+    assert_eq!(
+        read_stream_frame(&mut socket),
+        b"(quote minde-ipc-stream-v1)"
+    );
+    socket
+        .get_mut()
+        .write_all(b"24\n(ok minde-ipc-stream-v1)")
+        .unwrap();
+    socket
+}
+
+#[test]
+fn batch_keeps_one_ipc_connection_in_both_input_modes() {
+    for framed in [false, true] {
+        let dir = Dir::new();
+        let listener = UnixListener::bind(dir.path("minde-ipc.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut socket = accept_stream(&listener);
+            for expected in [b"(+ 1 2)", b"(+ 2 1)"] {
+                assert_eq!(read_stream_frame(&mut socket), expected);
+                socket.get_mut().write_all(b"6\n(ok 3)").unwrap();
+            }
+            assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let mut command = mctl(&dir);
+        command.arg("batch").stdin(Stdio::piped());
+        if framed {
+            command.arg("--framed");
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for expression in ["(+ 1 2)", "(+ 2 1)"] {
+            let request = if framed {
+                frame(&[b"eval", expression.as_bytes()])
+            } else {
+                format!("[\"eval\",\"{expression}\"]\n").into_bytes()
+            };
+            input.write_all(&request).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(code(&output), 0, "{output:?}");
+        if framed {
+            let mut bytes = output.stdout.as_slice();
+            assert_eq!(read_frame(&mut bytes), (0, b"3\n".to_vec(), vec![]));
+            assert_eq!(read_frame(&mut bytes), (0, b"3\n".to_vec(), vec![]));
+            assert!(bytes.is_empty());
+        } else {
+            assert_eq!(
+                output.stdout,
+                b"{\"exit\":0,\"stdout\":\"3\\n\",\"stderr\":\"\"}\n".repeat(2)
+            );
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn batch_reconnects_after_idle_close_but_does_not_resend_a_delivered_request() {
+    let dir = Dir::new();
+    let listener = UnixListener::bind(dir.path("minde-ipc.sock")).unwrap();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut socket = accept_stream(&listener);
+        assert_eq!(read_stream_frame(&mut socket), b"(+ 1 2)");
+        socket.get_mut().write_all(b"6\n(ok 3)").unwrap();
+        drop(socket);
+        closed_tx.send(()).unwrap();
+
+        let mut socket = accept_stream(&listener);
+        assert_eq!(read_stream_frame(&mut socket), b"(set! counter 1)");
+        drop(socket);
+
+        let mut socket = accept_stream(&listener);
+        assert_eq!(read_stream_frame(&mut socket), b"counter");
+        socket.get_mut().write_all(b"6\n(ok 1)").unwrap();
+    });
+    let mut child = mctl(&dir)
+        .arg("batch")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |line: &[u8]| {
+        input.write_all(line).unwrap();
+        let mut reply = String::new();
+        output.read_line(&mut reply).unwrap();
+        reply
+    };
+    assert!(request(b"[\"eval\",\"(+ 1 2)\"]\n").contains("\"exit\":0"));
+    closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let failed = request(b"[\"eval\",\"(set! counter 1)\",\"--json\"]\n");
+    assert!(failed.contains("connection-failed"), "{failed}");
+    assert!(
+        failed.contains(r#"effects-may-have-occurred?\":true"#),
+        "{failed}"
+    );
+    assert!(request(b"[\"eval\",\"counter\"]\n").contains("\"stdout\":\"1"));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    server.join().unwrap();
 }

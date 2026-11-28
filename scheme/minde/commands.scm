@@ -79,6 +79,9 @@
     (command-examples . "Returns RECORD's executable Scheme example data.")))
 
 (define %commands (make-hash-table))
+(define %command-generation 0)
+
+(define (command-generation) %command-generation)
 
 (define (canonical-command-name? name)
   (and (symbol? name)
@@ -130,11 +133,13 @@ argument order. Other metadata is readable data; unknown means undeclared."
                                scope effects preconditions completion retry
                                examples)))
     (hash-set! %commands name command)
+    (set! %command-generation (+ %command-generation 1))
     command))
 
 (define (clear-command-registry!)
   "Removes every command from the process-local registry."
-  (set! %commands (make-hash-table)))
+  (set! %commands (make-hash-table))
+  (set! %command-generation (+ %command-generation 1)))
 (define (command-ref name)
   "Returns the registered command named NAME, or #f."
   (hash-ref %commands name))
@@ -418,11 +423,18 @@ commands. EXAMPLES are Scheme call data, never strings to evaluate."
         (cons %widget-tool actions)
         actions)))
 
-(define (capabilities)
-  "Return the versioned command schema, CLI tool entries and action summaries."
+(define (build-capabilities)
   `((schema-version . 1)
     (representation . scheme)
     (schema-types . ,%schema-types)
     (schema-constructors . (enum maybe list-of))
     (tools . (,%widget-tool))
-    (actions . ,(registered-action-summaries ""))))
+    (actions . ,(map (lambda (name) (action-summary (command-ref name)))
+                     (command-names)))))
+
+;; The control module installs its cache here. Commands also work standalone.
+(define %read-capabilities build-capabilities)
+
+(define (capabilities)
+  "Return the versioned command schema, CLI tool entries and action summaries."
+  (%read-capabilities))
