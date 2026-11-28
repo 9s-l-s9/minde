@@ -37,42 +37,109 @@ impl XWaylandShellHandler for MindeState {
         // deferred keyboard focus now, or the client never receives
         // wl_keyboard.enter -> no X FocusIn -> apps like emacs render
         // their unfocused state (hollow cursor).
-        let is_focused = self
-            .focused_window
-            .as_ref()
-            .and_then(|w| w.x11_surface())
-            .map(|x| x == &surface)
-            .unwrap_or(false);
-        if !self.locked && is_focused {
-            self.restore_keyboard_focus();
+        if let Some(key) = x11_window_key(&surface) {
+            self.x11_pids.retire(&key);
         }
-        // The X11/Wayland association can arrive after the buffer commit.
-        // Refresh the inspection mirror even if the client never repaints.
-        if let Some((id, window)) = self.window_for_x11(&surface) {
+        if let Some(window) = self.x11_window(&surface) {
             crate::state::remember_surface_window(&window);
-            window.on_commit();
-            self.update_window_fractional_scale(&window);
-            self.publish_window_geometry(id);
-        } else if let Some(window) = self
-            .space
-            .elements()
-            .find(|w| w.x11_surface() == Some(&surface))
-        {
-            // Override-redirect menus are mapped without a managed window id.
-            crate::state::remember_surface_window(window);
-            window.on_commit();
+            if !self.locked && self.focused_window.as_ref() == Some(&window) {
+                self.restore_keyboard_focus();
+            }
+            // Refresh the inspection mirror even if the associated client
+            // never repaints.
+            if let Some(id) = self.id_for_window(&window) {
+                self.update_window_fractional_scale(&window);
+                self.publish_window_geometry(id);
+            }
         }
         self.schedule_redraw();
     }
 }
 
+/// The window id is local to its X server. It stays available during
+/// DestroyNotify, after Smithay's X11Surface equality starts rejecting it.
+fn x11_window_key(surface: &X11Surface) -> Option<(XwmId, u32)> {
+    Some((surface.xwm_id()?, surface.window_id()))
+}
+
+/// XRes client PIDs by X11 window identity. Only server-returned positive
+/// values are stored, so failures stay retryable. Entries live as long as the
+/// window stays registered: retired on map, unmap, destroy, surface
+/// reassociation and XWM teardown.
+pub(crate) struct PidCache<K = (XwmId, u32)> {
+    pids: std::cell::RefCell<std::collections::HashMap<K, u32>>,
+}
+
+impl<K> Default for PidCache<K> {
+    fn default() -> Self {
+        Self {
+            pids: Default::default(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy> PidCache<K> {
+    pub(crate) fn get_or_query(&self, key: K, query: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        if let Some(pid) = self.pids.borrow().get(&key) {
+            return Some(*pid);
+        }
+        let pid = query().filter(|pid| *pid > 0)?;
+        self.pids.borrow_mut().insert(key, pid);
+        Some(pid)
+    }
+
+    pub(crate) fn retire(&self, key: &K) {
+        self.pids.borrow_mut().remove(key);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.pids.borrow_mut().clear();
+    }
+}
+
 impl MindeState {
+    /// Cached XRes PID of an X11 window, querying the server on a miss.
+    pub(crate) fn x11_client_pid(&self, surface: &X11Surface) -> Option<u32> {
+        match x11_window_key(surface) {
+            Some(key) => self
+                .x11_pids
+                .get_or_query(key, || surface.get_client_pid().ok()),
+            None => surface.get_client_pid().ok().filter(|pid| *pid > 0),
+        }
+    }
+
+    fn remember_x11_window(&mut self, window: &Window) {
+        if let Some(key) = window.x11_surface().and_then(x11_window_key) {
+            // A window identity starts its life uncached: an entry that a
+            // hook re-created mid-unmap can never reach a later window that
+            // reuses the id for another client.
+            self.x11_pids.retire(&key);
+            self.x11_windows.insert(key, window.clone());
+        }
+    }
+
+    pub(super) fn forget_x11_window(&mut self, window: &Window) {
+        if let Some(key) = window.x11_surface().and_then(x11_window_key) {
+            self.x11_pids.retire(&key);
+        }
+        if let Some(key) = window.x11_surface().and_then(x11_window_key)
+            && self.x11_windows.get(&key) == Some(window)
+        {
+            self.x11_windows.remove(&key);
+        }
+        if self.activated_override_redirect.as_ref() == Some(window) {
+            self.activated_override_redirect = None;
+        }
+    }
+
+    fn x11_window(&self, surface: &X11Surface) -> Option<Window> {
+        self.x11_windows.get(&x11_window_key(surface)?).cloned()
+    }
+
     /// The registered (managed) window wrapping this X11 surface, if any.
     fn window_for_x11(&self, surface: &X11Surface) -> Option<(u64, Window)> {
-        self.windows
-            .iter()
-            .find(|(_, w)| matches!(w.x11_surface(), Some(x) if x == surface))
-            .map(|(id, w)| (*id, w.clone()))
+        let window = self.x11_window(surface)?;
+        Some((self.id_for_window(&window)?, window))
     }
 
     /// Retire a failed X server without disturbing native clients.
@@ -113,6 +180,7 @@ impl MindeState {
                 .kill_client(client.id(), DisconnectReason::ConnectionClosed);
         }
         self.xwm = None;
+        self.x11_pids.clear();
 
         let clipboard = current_data_device_selection_userdata(&self.seat)
             .is_some_and(|owner| matches!(*owner, super::SelectionOwner::X11));
@@ -145,6 +213,11 @@ impl XwmHandler for MindeState {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if matches!(property, WmWindowProperty::FrameExtents)
+            && let Some((id, _)) = self.window_for_x11(&window)
+        {
+            self.publish_window_geometry(id);
+        }
         if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class)
             && let Some((_, element)) = self.window_for_x11(&window)
         {
@@ -153,6 +226,9 @@ impl XwmHandler for MindeState {
     }
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if self.x11_window(&window).is_some() {
+            return;
+        }
         if let Err(err) = window.set_mapped(true) {
             tracing::warn!(%err, "failed to map X11 window");
             return;
@@ -164,6 +240,7 @@ impl XwmHandler for MindeState {
         let fullscreen = window.is_fullscreen();
         let element = Window::new_x11_window(window);
         self.space.map_element(element.clone(), (0, 0), false);
+        self.remember_x11_window(&element);
         let id = self.register_window(element);
         guile::on_window_map(id, &title, &class);
         if fullscreen {
@@ -180,28 +257,25 @@ impl XwmHandler for MindeState {
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         // Menus, tooltips, dnd feedback: render where the client asked,
         // unmanaged (not registered with Scheme).
+        if self.x11_window(&window).is_some() {
+            return;
+        }
         let location = window.last_configure().loc;
         let element = Window::new_x11_window(window);
         self.space.map_element(element.clone(), location, true);
+        self.activated_override_redirect = Some(element.clone());
+        self.remember_x11_window(&element);
         crate::state::remember_surface_window(&element);
         self.update_window_fractional_scale(&element);
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.schedule_redraw();
-        if let Some((_, element)) = self.window_for_x11(&window) {
+        if let Some(key) = x11_window_key(&window) {
+            self.x11_pids.retire(&key);
+        }
+        if let Some(element) = self.x11_window(&window) {
             self.unmap_window(&element);
-        } else {
-            // Unmanaged override-redirect window. (Bind before unmapping:
-            // the scrutinee's space borrow lives through an if-let body.)
-            let unmanaged = self
-                .space
-                .elements()
-                .find(|e| matches!(e.x11_surface(), Some(x) if x == &window))
-                .cloned();
-            if let Some(element) = unmanaged {
-                self.unmap_window(&element);
-            }
         }
         if !window.is_override_redirect() {
             let _ = window.set_mapped(false);
@@ -255,12 +329,7 @@ impl XwmHandler for MindeState {
         if !window.is_override_redirect() {
             return;
         }
-        let element = self
-            .space
-            .elements()
-            .find(|e| matches!(e.x11_surface(), Some(x) if x == &window))
-            .cloned();
-        if let Some(element) = element {
+        if let Some(element) = self.x11_window(&window) {
             self.space.map_element(element.clone(), geometry.loc, false);
             self.update_window_fractional_scale(&element);
             self.schedule_redraw();
@@ -431,4 +500,101 @@ impl XwmHandler for MindeState {
     ) {
     }
     fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+}
+
+#[cfg(test)]
+mod pid_cache_tests {
+    use super::PidCache;
+    use std::cell::Cell;
+
+    #[test]
+    fn repeated_lookups_query_once() {
+        let cache = PidCache::<(u8, u32)>::default();
+        let queries = Cell::new(0);
+        for _ in 0..100 {
+            let pid = cache.get_or_query((1, 5), || {
+                queries.set(queries.get() + 1);
+                Some(4242)
+            });
+            assert_eq!(pid, Some(4242));
+        }
+        // Before the cache every lookup was an XRes round trip: 100.
+        assert_eq!(queries.get(), 1);
+    }
+
+    #[test]
+    fn failures_are_not_cached() {
+        let cache = PidCache::<(u8, u32)>::default();
+        let queries = Cell::new(0);
+        assert_eq!(cache.get_or_query((1, 5), || None), None);
+        assert_eq!(cache.get_or_query((1, 5), || Some(0)), None);
+        assert_eq!(
+            cache.get_or_query((1, 5), || {
+                queries.set(queries.get() + 1);
+                Some(7)
+            }),
+            Some(7)
+        );
+        assert_eq!(queries.get(), 1);
+    }
+
+    #[test]
+    fn retire_and_clear_requery() {
+        let cache = PidCache::<(u8, u32)>::default();
+        assert_eq!(cache.get_or_query((1, 5), || Some(1)), Some(1));
+        assert_eq!(cache.get_or_query((1, 6), || Some(2)), Some(2));
+        cache.retire(&(1, 5));
+        assert_eq!(cache.get_or_query((1, 5), || Some(3)), Some(3));
+        assert_eq!(cache.get_or_query((1, 6), || Some(9)), Some(2));
+        cache.clear();
+        assert_eq!(cache.get_or_query((1, 6), || Some(9)), Some(9));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_x11_lookup() {
+        use std::{
+            cell::Cell,
+            collections::{BTreeMap, HashMap},
+            hint::black_box,
+        };
+
+        // Alternating managed native/X11 identities. Query the last X11
+        // window, and an absent XID belonging to a different XWM.
+        for windows in [12, 100] {
+            let legacy = (0..windows)
+                .map(|id| (id, (id % 2 == 1).then_some((7_usize, 1000_u32 + id))))
+                .collect::<BTreeMap<_, _>>();
+            let indexed = legacy
+                .iter()
+                .filter_map(|(&id, &key)| key.map(|key| (key, id)))
+                .collect::<HashMap<_, _>>();
+            for key in [(7, 999 + windows), (8, 999 + windows)] {
+                let probes = Cell::new(0);
+                let expected = legacy.iter().find_map(|(&id, &candidate)| {
+                    probes.set(probes.get() + 1);
+                    (candidate == Some(key)).then_some(id)
+                });
+                assert_eq!(expected, indexed.get(&key).copied());
+                assert_eq!(probes.get(), windows);
+                let [before, after] = crate::space_bench::paired_cpu_ns(
+                    100_000,
+                    || {
+                        let key = black_box(key);
+                        black_box(&legacy)
+                            .iter()
+                            .find_map(|(&id, &candidate)| (candidate == Some(key)).then_some(id))
+                    },
+                    || black_box(&indexed).get(&black_box(key)).copied(),
+                );
+                println!(
+                    "X11 lookup, {windows} windows, {}: {before:.2} -> {after:.2} CPU ns/event, {windows} -> 1 registry entries/probes",
+                    if expected.is_some() { "hit" } else { "miss" },
+                );
+            }
+        }
+    }
 }

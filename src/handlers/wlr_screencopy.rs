@@ -245,7 +245,7 @@ impl MindeState {
         // v3: advertise a dmabuf format (udev render node only) and close the
         // enumeration with buffer_done.
         if frame.version() >= 3 {
-            if self.dmabuf_capture_constraints().is_some() {
+            if self.dmabuf_capture_available() {
                 frame.linux_dmabuf(Fourcc::Xrgb8888 as u32, phys.w as u32, phys.h as u32);
             }
             frame.buffer_done();
@@ -316,7 +316,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, WlrFrameData> for MindeState {
             return;
         }
 
-        state.pending_captures.push(PendingCapture::new(
+        state.enqueue_capture(PendingCapture::new(
             output,
             CaptureFrame::Wlr(WlrPending {
                 frame: frame.clone(),
@@ -328,8 +328,6 @@ impl Dispatch<ZwlrScreencopyFrameV1, WlrFrameData> for MindeState {
             inner.region.loc,
             inner.size,
         ));
-        // Captures are satisfied by the next composite; make sure one runs.
-        state.schedule_redraw();
     }
 
     fn destroyed(

@@ -37,9 +37,6 @@
              (gnu packages pkg-config)
              (gnu packages guile)
              (gnu packages curl)
-             (gnu packages python)
-             ((gnu packages glib) #:select (glib gobject-introspection python-pygobject))
-             ((gnu packages gtk) #:select (at-spi2-core))
              (gnu packages admin)
              (gnu packages freedesktop)
              (gnu packages xdisorg)
@@ -49,6 +46,7 @@
              (gnu packages bash))
 
 (define %source-dir (dirname (current-filename)))
+(primitive-load (string-append %source-dir "/guix/runtime-libraries.scm"))
 (define %project-version "1.0.0-rc1")
 (define %source-archive (getenv "MINDE_SOURCE_ARCHIVE"))
 (define %build-revision
@@ -83,7 +81,8 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
               '("target" ".git" ".local" ".cache" ".claude"
                 ".agents" ".codex" "build")))))
 
-(package
+(with-runtime-libraries
+ (package
   (name "minde")
   (version (or (getenv "MINDE_VERSION") %project-version))
   (source
@@ -109,6 +108,15 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
         ;; cargo's .cargo-checksum.json for those crates.
         (delete 'patch-source-shebangs)
         (delete 'patch-generated-file-shebangs)
+        (add-after 'unpack 'pin-ipc-test-shell
+          (lambda _
+            ;; The IPC tests exec the source launcher and generate executable
+            ;; fixtures, before the standard installed shebang patching phase.
+            (substitute* '("scripts/mindectl" "scripts/minde-a11y" "scripts/minde-browser"
+                           "tests/mindectl_ipc_helpers.rs"
+                           "tests/mindectl_ipc_parity.rs")
+              (("#!/bin/sh")
+               (string-append "#!" #$(this-package-input "bash-minimal") "/bin/sh")))))
         (add-after 'unpack 'pin-keysym-library
           (lambda _
             ;; Standalone mindectl checks also need XKB, without relying on
@@ -139,7 +147,7 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                                 #$(this-package-input "mesa")
                                 #$(this-package-input "libxkbcommon")
                                 #$(this-package-input "libseat")
-                                #$(this-package-input "libinput-minimal")
+                                #$(this-package-input "libinput-runtime")
                                 #$(this-package-input "eudev")))
                      " "))
             (mkdir-p ".cargo")
@@ -167,7 +175,6 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                  "tests/commands-test.scm"
                  "tests/control-test.scm"
                  "tests/control-client-test.scm"))
-              (invoke "python3" "tests/a11y-selector-test.py")
               (invoke "guile" "--no-auto-compile" "-L" "scheme" "tests/control-agent-test.scm"))))
         (replace 'install
           (lambda* (#:key inputs #:allow-other-keys)
@@ -179,6 +186,19 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                    (sessions (string-append out "/share/wayland-sessions"))
                    (mesa #$(this-package-input "mesa")))
               (install-file "target/release/minde" bin)
+              ;; Native control client; `cargo build --release` builds every [[bin]].
+              (copy-file "target/release/mindectl-ipc" (string-append bin "/mindectl"))
+              (chmod (string-append bin "/mindectl") #o755)
+              (for-each (lambda (name) (symlink "mindectl" (string-append bin "/" name)))
+                        '("mindectl-ipc" "minde-a11y" "minde-browser"))
+              (let ((dest (string-append bin "/mindectl-guile")))
+                (copy-file "scripts/mindectl" dest)
+                (substitute* dest
+                  (("^set -eu") "set -eu\nexport MINDE_NO_NATIVE_CTL=1")
+                  (("^GUILE=\\$\\{MINDE_GUILE:-guile\\}")
+                   (string-append "GUILE=${MINDE_GUILE:-" #$(this-package-input "guile")
+                                  "/bin/guile}")))
+                (chmod dest #o755))
               (copy-recursively "scheme" (string-append share "/scheme"))
               (copy-recursively "scheme/minde"
                                 (string-append guile-site "/minde"))
@@ -314,7 +334,7 @@ exec ~a/minde --tty \"$@\" > \"$LOGDIR/session.log\" 2>&1
                       (string-append "GUILE=" #$(this-package-input "guile")
                                      "/bin/guile")))
                    (chmod dest #o755)))
-               '("minde-cmd" "minde-msg" "mindectl" "minde-agent"))
+               '("minde-cmd" "minde-msg" "minde-agent"))
               (let ((dest (string-append bin "/minde-agent")))
                 (wrap-program dest
                   `("GUILE_LOAD_PATH" prefix
@@ -323,20 +343,6 @@ exec ~a/minde --tty \"$@\" > \"$LOGDIR/session.log\" 2>&1
                     (,(string-append #$(this-package-input "guile-json") "/lib/guile/3.0/site-ccache")))
                   `("MINDE_CURL" = (,(string-append #$(this-package-input "curl") "/bin/curl")))
                   `("PATH" prefix (,(string-append #$(this-package-input "coreutils") "/bin")))))
-              (let ((helper (string-append bin "/minde-a11y")))
-                (install-file "scripts/minde-a11y" bin)
-                (substitute* helper
-                  (("^#!/usr/bin/env python3")
-                   (string-append "#!" #$python "/bin/python3")))
-                (wrap-program helper
-                  `("GUIX_PYTHONPATH" prefix
-                    (,(string-append #$python-pygobject "/lib/python"
-                                     #$(version-major+minor (package-version python))
-                                     "/site-packages")))
-                  `("GI_TYPELIB_PATH" prefix
-                    (,(string-append #$at-spi2-core "/lib/girepository-1.0")
-                     ,(string-append #$gobject-introspection "/lib/girepository-1.0")
-                     ,(string-append #$glib "/lib/girepository-1.0")))))
               (call-with-output-file (string-append sessions "/minde.desktop")
                 (lambda (port)
                   (display "[Desktop Entry]
@@ -351,7 +357,6 @@ Type=Application
          (list rust "cargo")
          (list rust "tools")
          git-minimal
-         python
          pkg-config
          guile-3.0))
   (inputs
@@ -362,7 +367,7 @@ Type=Application
          coreutils
          wayland
          libxkbcommon
-         libinput-minimal
+         libinput-runtime
          eudev
          libseat
          mesa
@@ -377,4 +382,4 @@ Type=Application
    "minde is a Wayland compositor built on Smithay whose entire policy
 layer (frames, groups, keybindings) lives in embedded Guile Scheme, with a
 live REPL for runtime reconfiguration.")
-  (license license:gpl3+))
+  (license license:gpl3+)))

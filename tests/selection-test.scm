@@ -217,4 +217,35 @@
 (switch-to-group! group-a)
 (check "reentrant change preserves the original layout" (dump-frames) before-hook)
 
+(create-group! "cycle mirrors")
+(split-frame-horizontal!)
+(let* ((leaves (frame-leaves (current-tree))) (a (car leaves)) (b (cadr leaves)))
+  ((@ (minde compositor model) set-frame-window-ids!) a '(901))
+  ((@ (minde compositor model) set-frame-current-window!) a 901)
+  ((@ (minde compositor model) set-frame-window-ids!) b '(902 901))
+  (focus-window-by-id! 902)
+  (focus-next-window!)
+  (check "cycling to a later mirrored ID selects its first frame" (eq? a (current-frame)) #t)
+  (focus-window-by-id! 902)
+  (pull-hidden-next!)
+  (check "pull removes a mirrored hidden window from its first owner" (frame-window-ids a) '())
+  (check "pull selects the hidden ID in the destination" (frame-current-window b) 901))
+
+;; A cross-head jump synchronizes before selecting its target window.
+;; A hook can replace the active group and its frames during that sync.
+(create-group! "cycle hook")
+(handle-heads-change! '((10 0 0 1280 720) (11 1280 0 1280 720)))
+(focus-head! 11)
+(handle-window-map! 904 "other head" "foot")
+(focus-head! 10)
+(handle-window-map! 903 "this head" "foot")
+(define (switch-during-cycle . args)
+  (remove-event-hook! 'focus-frame switch-during-cycle)
+  (switch-to-group! group-b))
+(add-event-hook! 'focus-frame switch-during-cycle)
+(focus-next-window!)
+(check "cross-head cycle preserves the hook's group" (eq? (current-group) group-b) #t)
+(check "cross-head cycle keeps the new group's current frame"
+       (and (memq (current-frame) (frame-leaves (current-tree))) #t) #t)
+
 (if (zero? failures) (display "all modal selection tests passed\n") (exit 1))

@@ -317,3 +317,63 @@ pub fn run() {
     output.result(config, 2, 0);
     evaluate("(begin (collapse-to-one-frame!) #t)", "#t");
 }
+
+/// The layer itself is outside the crop but its popup straddles the left
+/// edge. Compare all pixels against the corresponding full-output capture.
+pub fn capture_region() {
+    use super::capture::Capture;
+    let mut capture = Capture::new();
+    let mut panel = Panel::new("cropped popup parent", 3, 0);
+    let others: Vec<_> = (0..7)
+        .map(|index| Panel::new(&format!("remote layer {index}"), 2, 0))
+        .collect();
+    let (popup, geometry) = Popup::new(
+        &mut panel.input.c,
+        0,
+        Some(panel.layer),
+        [270, 90, 10, 10],
+        0,
+    );
+    assert_eq!(geometry, [280, 100, 160, 120]);
+    // The popup ends at x=460. Its child extends past that edge and must
+    // be visible past the popup root and the layer parent.
+    let child = panel.input.new_surface();
+    let subcompositor = panel.input.bind("wl_subcompositor", 1);
+    let child_role = panel.input.alloc();
+    panel.input.send(
+        subcompositor,
+        1,
+        &words(&[child_role, child, popup.surface]),
+    );
+    panel.input.send(child_role, 1, &words(&[160, 20]));
+    panel.input.paint(child, 12, 24, 0x1234ab);
+    panel.input.send(popup.surface, 6, &[]);
+    panel.input.roundtrip();
+    let mut output = Outputs::new("cropped popup output");
+    let region = [424, 140, 64, 64];
+    for fixed_scale in [384, 256] {
+        let (config, head) = output.configuration(Some(true));
+        output.c.send(head, 4, &words(&[fixed_scale]));
+        output.result(config, 2, 0);
+        let full = capture.image(false, None);
+        let expected = full.crop(region.map(|v| v * fixed_scale / 256));
+        assert!(expected.contains(&0x00ff00), "cropped popup is missing");
+        assert!(
+            expected.contains(&0x1234ab),
+            "cropped subsurface is missing"
+        );
+        evaluate("(wm-log \"popup-region-begin\")", "#t");
+        assert_eq!(capture.image(false, Some(region)).pixels, expected);
+        evaluate("(wm-log \"popup-region-end\")", "#t");
+    }
+    for other in others {
+        other.destroy();
+    }
+    panel.input.send(child_role, 0, &[]);
+    panel.input.send(child, 0, &[]);
+    popup.destroy(&mut panel.input.c);
+    panel.destroy();
+    println!(
+        "ok - cropped layer popup matches the full capture at 1x and 1.5x with its parent outside"
+    );
+}

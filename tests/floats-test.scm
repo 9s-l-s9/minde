@@ -271,6 +271,18 @@
   (shift-current-window-to-previous-group!)
   (check "a moved float keeps an available custom number" (window-number 20) custom))
 
+(create-group! "bulk destination")
+(handle-window-map! 25 "resident float" "term")
+(float-this!)
+(handle-window-map! 26 "resident tile" "term")
+(create-floating-group-in-background! "bulk source")
+(add-placement-rule! #:app-id "bulk-float" #:group "bulk source")
+(handle-window-map! 27 "first incoming float" "bulk-float")
+(handle-window-map! 28 "second incoming float" "bulk-float")
+(merge-group-into-current! "bulk source")
+(check "bulk merge reserves resident numbers and each incoming float's number"
+       (sort (map window-number '(25 26 27 28)) <) '(0 1 2 3))
+
 (if (zero? %failures)
     (format #t "all tests passed~%")
     (begin (format #t "~a failure(s)~%" %failures)

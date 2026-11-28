@@ -100,6 +100,12 @@
 ;; The group list
 ;; ---------------------------------------------------------------------
 
+;; Operation-local bulk helpers; see their definitions in frames.scm.
+(define id-set (@@ (minde compositor frames) id-set))
+(define frame-window-adder (@@ (minde compositor frames) frame-window-adder))
+(define window-number-ensurer (@@ (minde compositor frames) window-number-ensurer))
+(define window-remover (@@ (minde compositor frames) window-remover))
+
 ;; Ordered list of all <group>s. The active one (per (current-group) in
 ;; frames.scm) is always a member of this list.
 (define %groups '())
@@ -146,29 +152,30 @@
 (define (group-has-window? name id)
   "Returns true when group NAME contains window ID in a tree or float list."
   (let ((g (find-group-by-name name)))
-    (and g (member id (group-window-ids g)) #t)))
+    (and g ((@@ (minde compositor frames) group-contains-id?) g id) #t)))
 
 (define (window-group id)
-  (find (lambda (g) (member id (group-window-ids g))) %groups))
+  (find (lambda (group)
+          ((@@ (minde compositor frames) group-contains-id?) group id))
+        %groups))
 
-(define (distinct-window-count ids)
-  ;; Mirrored heads can contain the same ID. Count without constructing a
-  ;; deduplicated list or repeatedly comparing each ID with the whole tail.
+(define (distinct-window-count group)
   (let ((seen (make-hash-table)) (count 0))
-    (for-each (lambda (id)
-                (unless (hash-ref seen id)
-                  (hash-set! seen id #t)
-                  (set! count (+ count 1))))
-              ids)
+    ((@@ (minde compositor frames) for-each-group-id)
+     (lambda (id)
+       (unless (hashv-ref seen id)
+         (hashv-set! seen id #t)
+         (set! count (+ count 1))))
+     group)
     count))
 
 (define (group-status-summaries)
   "Returns stable status tuples for every group.
 Each tuple is (NAME FOCUSED? WINDOW-COUNT FLOATING? DYNAMIC?)."
   (map (lambda (group)
-         (list (group-name group)
+         (list (string-copy (group-name group))
                (eq? group (current-group))
-               (distinct-window-count (group-window-ids group))
+               (distinct-window-count group)
                (group-float? group)
                (dynamic-group? group)))
        %groups))
@@ -287,11 +294,14 @@ gnew)."
 (define (create-auto-named-group!)
   "Creates and switches to a group with the first unused roman-numeral
 name, starting at I. With the default groups present, starts at IV."
-  (let loop ((n 1))
-    (let ((name (string-append " " (integer->roman n) " ")))
-      (if (find-group-loose name)
-          (loop (+ n 1))
-          (create-group! name)))))
+  (let ((taken (make-hash-table)))
+    (for-each (lambda (g) (hash-set! taken (string-trim-both (group-name g)) #t))
+              %groups)
+    (let loop ((n 1))
+      (let ((roman (integer->roman n)))
+        (if (hash-ref taken roman)
+            (loop (+ n 1))
+            (create-group! (string-append " " roman " ")))))))
 
 (define (create-floating-group-in-background! name)
   "Creates a new float group in the background (StumpWM gnewbg-float):
@@ -329,17 +339,24 @@ A no-op with one group."
         ;; Adopt the doomed group's windows into the fallback group's
         ;; current frame (numbers re-uniquified there), parked off-screen
         ;; until that group is shown.
-        (for-each
-         (lambda (id)
-           ;; Floats of the doomed group are unfloated into the fallback
-           ;; group's frame like everything else.
-           (unless (remove-float! g id)
-             (find (lambda (t) (remove-window-from-tree-in! t id))
-                   (group-all-trees g)))
-           (hide-window! id)
-           (ensure-unique-window-number! id fallback)
-           (frame-add-window! (group-current-frame fallback) id))
-         ids)
+        ;; One uninterrupted pass: locate, renumber and append in bulk.
+        (let ((take-out! (window-remover (group-all-trees g)))
+              (ensure! (window-number-ensurer fallback))
+              (add! (frame-window-adder (group-current-frame fallback))))
+          (dynamic-wind
+            (lambda () #t)
+            (lambda ()
+              (for-each
+               (lambda (id)
+                 ;; Queue the destination before unfloating or hiding, which
+                 ;; can call native code after unlinking ID from the source.
+                 (add! id)
+                 (ensure! id)
+                 (unless (remove-float! g id)
+                   (take-out! id))
+                 (hide-window! id))
+               ids))
+            add!))
         (switch-to-group! fallback)
         (set! %groups (delq g %groups))
         (unmark-dynamic! g)
@@ -386,9 +403,12 @@ gprev-with-window)."
 ;; shared core of merge-group-into-current! and delete-other-groups!; callers sync and echo.
 (define (adopt-group-into-current! g)
   (when (and (not (eq? g (current-group))) (memq g %groups))
-    (for-each
-     (lambda (id) (move-window-between-groups! id g (current-group)))
-     (group-window-ids g))
+    (if (dynamic-group? (current-group))
+        ;; Each arrival retiles the visible group, which runs hooks.
+        (for-each
+         (lambda (id) (move-window-between-groups! id g (current-group)))
+         (group-window-ids g))
+        (adopt-windows-in-bulk! g (current-group)))
     (set! %groups (delq g %groups))
     (unmark-dynamic! g)
     (when (eq? %last-group g) (set! %last-group #f))))
@@ -419,9 +439,9 @@ and clears their marks (StumpWM gmove-marked)."
   (let ((target (resolve-target name-or-index)))
     (if (or (not target) (eq? target (current-group)))
         (echo "no such group")
-        (let ((ids (filter (lambda (id)
-                             (member id (group-window-ids (current-group))))
-                           (marked-windows))))
+        (let* ((resident (id-set (group-window-ids (current-group))))
+               (ids (filter (lambda (id) (hash-ref resident id))
+                            (marked-windows))))
           (if (null? ids)
               (echo "no marked windows")
               (begin
@@ -470,6 +490,42 @@ marked * (StumpWM groups/vgroups)."
                   (group-window-count g)))
         %groups)
    "\n"))
+
+;; move-window-between-groups! for every window of FROM into the visible
+;; manual group TO, as one uninterrupted pass: no retile or hook runs, so
+;; each window is located once and the stacks are installed once.
+(define (adopt-windows-in-bulk! from to)
+  (let ((ids (group-window-ids from))
+        (floats (id-set (group-floats from)))
+        (take-out! (window-remover (group-all-trees from)))
+        (ensure! (window-number-ensurer to))
+        (add! (frame-window-adder (current-frame)))
+        (moved-floats '()))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (for-each
+         (lambda (id)
+           (if (window-floating? id)
+               (begin
+                 (let ((moving? (hash-ref floats id)))
+                   (when moving?
+                     (rust-call-place-float-offscreen id (float-geometry id))
+                     (hash-remove! floats id)
+                     (set! moved-floats (cons id moved-floats)))
+                   (ensure! id moving?)))
+               (if (take-out! id)
+                   (begin (add! id) (ensure! id))
+                   (ensure! id #f))))
+         ids))
+      (lambda ()
+        (add!)
+        (unless (null? moved-floats)
+          (let ((moved (id-set moved-floats)))
+            (set-group-floats! from (remove (lambda (id) (hash-ref moved id))
+                                            (group-floats from)))
+            (set-group-floats! to (append moved-floats (group-floats to)))
+            (set! moved-floats '())))))))
 
 ;; Parks a float off-screen without disturbing its remembered geometry
 ;; (hide-window! would place it with tiled states).
@@ -576,12 +632,18 @@ selected-leaf-index). Selects SELECTED when present, otherwise the master."
 (define (dynamic-frame-dump g hid dump)
   (let* ((st (dynamic-state g hid))
          (tiled (apply append (cadr dump)))
-         (kept (filter (lambda (id) (member id tiled)) (car st)))
-         (order (append (filter (lambda (id) (not (member id kept))) tiled) kept))
+         (membership (make-hash-table))
          (layout (cadr st))
          (ratio (caddr st)))
-    (set-dynamic-state! g hid order layout ratio)
-    (dynamic-dump order layout ratio (list-ref (caddr dump) (cadddr dump)))))
+    (for-each (lambda (id) (hash-set! membership id 'tiled)) tiled)
+    (let* ((kept (filter (lambda (id)
+                           (and (hash-ref membership id)
+                                (begin (hash-set! membership id 'kept) #t)))
+                         (car st)))
+           (new (filter (lambda (id) (eq? (hash-ref membership id) 'tiled)) tiled))
+           (order (append new kept)))
+      (set-dynamic-state! g hid order layout ratio)
+      (dynamic-dump order layout ratio (list-ref (caddr dump) (cadddr dump))))))
 
 (define (retile-dynamic!)
   "Recomputes the current head's master/stack tiling for the current
@@ -727,6 +789,11 @@ retile)."
 ;; LOCK? #t (the default, StumpWM's :lock) applies the rule when the
 ;; window maps; #f rules only fire through place-existing-windows!.
 (define %placement-rules '())
+(define %placement-rule-index '(#f . #f))
+
+(define (replace-placement-rules! rules)
+  (set! %placement-rules rules)
+  (set! %placement-rule-index '(#f . #f)))
 
 (define* (add-placement-rule! #:optional (matcher #f)
                               #:key (app-id #f) (title #f) (group #f) (frame 0)
@@ -747,12 +814,27 @@ tiled instead of the default centered float."
                     group frame (or follow? raise?) lock? float?)))
     (unless (valid-placement-rules? (list rule)) (error "invalid placement rule" rule))
     (unless (member rule %placement-rules)
-      (let* ((candidate (append %placement-rules (list rule)))
-             (new-warnings (lset-difference string=?
-                            (placement-rule-warnings candidate)
-                            (placement-rule-warnings %placement-rules))))
-        (set! %placement-rules candidate)
-        (for-each (lambda (warning) (rust-call-if-bound 'wm-log warning)) new-warnings)))))
+      (let ((warning ((@@ (minde placement) appended-rule-warning)
+                      %placement-rules rule)))
+        (replace-placement-rules! (append %placement-rules (list rule)))
+        (when warning (rust-call-if-bound 'wm-log warning))))))
+
+(define (find-placement-rule accept? title app-id id)
+  ;; (find (lambda (r) (and (accept? r) (rule-matches? r title app-id)))
+  ;;       %placement-rules)
+  (let ((rules %placement-rules))
+    (and (pair? rules)
+         (let ((index %placement-rule-index))
+           (unless (eq? (car index) rules)
+             (set! index (cons rules ((@@ (minde placement) compile-placement-rules) rules)))
+             (when (eq? rules %placement-rules)
+               (set! %placement-rule-index index)))
+           ((@@ (minde placement) find-compiled-placement-rule)
+            (cdr index)
+            (lambda (rule)
+              (and (accept? rule)
+                   (or (not (rule-dialog-selector? rule)) (window-dialog? id))))
+            title app-id)))))
 
 (define (rule-lock? rule)
   (list-ref rule 4))
@@ -762,7 +844,7 @@ tiled instead of the default centered float."
 
 (define (clear-placement-rules!)
   "Removes every in-memory placement rule without writing the rules file."
-  (set! %placement-rules '()))
+  (replace-placement-rules! '()))
 
 ;; ---------------------------------------------------------------------
 ;; Rule persistence + remember/forget (StumpWM remember / forget /
@@ -782,7 +864,7 @@ tiled instead of the default centered float."
                     (error "invalid placement rules" candidate))
                   (normalize-placement-rules candidate))
                 #:version placement-rules-version #:migrate migrate-placement-rules)))
-    (and saved (begin (set! %placement-rules saved) #t))))
+    (and saved (begin (replace-placement-rules! saved) #t))))
 
 (define (save-placement-rules!)
   "Writes deduplicated placement rules atomically. Returns #f on failure,
@@ -798,7 +880,7 @@ until a successful reload or removal. Returns #t on success."
   (load-persistent-state!
    (rules-file) 'minde-placement-rules valid-placement-rules?
    (lambda (saved)
-     (set! %placement-rules (normalize-placement-rules saved))
+     (replace-placement-rules! (normalize-placement-rules saved))
      (for-each (lambda (warning) (rust-call-if-bound 'wm-log warning))
                (placement-rule-warnings %placement-rules)))
    #:version placement-rules-version #:migrate migrate-placement-rules))
@@ -817,7 +899,8 @@ Refuses windows without an app-id instead of remembering a transient title."
               (begin (echo "cannot remember: window has no app-id") #f)
               (and (persist-placement-rules!
                 (append %placement-rules
-                        (list (list `((app-id . ,app-id)) (string-trim-both (current-group-name))
+                        (list (list (make-placement-matcher #f app-id #f)
+                                    (string-trim-both (current-group-name))
                                     frame-idx #f #t #f))))
                (begin
                  (echo (format #f "remembered: ~a ->~a frame ~a"
@@ -843,10 +926,7 @@ Refuses windows without an app-id instead of remembering a transient title."
 
 (define (window-in-active-group? id)
   "True when ID is tiled in one of the active group's frame trees."
-  (any (lambda (tree)
-         (any (lambda (leaf) (and (member id (frame-window-ids leaf)) #t))
-              (frame-leaves tree)))
-       (group-all-trees (current-group))))
+  (and ((@@ (minde compositor frames) group-contains-tiled-id?) (current-group) id) #t))
 
 (define* (rule-matches? rule title app-id #:optional (id #f))
   ;; Only rules with a dialog selector need the window's hints.
@@ -858,10 +938,9 @@ Refuses windows without an app-id instead of remembering a transient title."
 
 (define (find-group-loose name)
   (and name
-       (find (lambda (g)
-               (string=? (string-trim-both (group-name g))
-                         (string-trim-both name)))
-             %groups)))
+       (let ((wanted (string-trim-both name)))
+         (find (lambda (g) (string=? (string-trim-both (group-name g)) wanted))
+               %groups))))
 
 (define (place-by-rule! rule id title app-id)
   (let* ((g (or (find-group-loose (cadr rule)) (current-group)))
@@ -899,16 +978,17 @@ are left alone; a window already in its rule's target frame stays put.
 Float rules and floating target groups float matching tiled windows.
 Affected dynamic groups retile every head immediately."
   (let ((moved 0))
-    (for-each
-     (lambda (id)
-       (unless (window-floating? id)
-         (let* ((title (window-client-title id))
-                (rule (find (lambda (r)
-                              (rule-matches? r title (window-app-id id) id))
-                            %placement-rules)))
-           (when (and rule (apply-rule-to-mapped! id rule))
-             (set! moved (+ moved 1))))))
-     (all-window-ids))
+    (unless (null? %placement-rules)
+      (for-each
+       (lambda (id)
+         (unless (window-floating? id)
+           (let* ((pair ((@@ (minde compositor frames) window-client-metadata) id))
+                  (title (and pair (car pair)))
+                  (app-id (and pair (cdr pair)))
+                  (rule (find-placement-rule (const #t) title app-id id)))
+             (when (and rule (apply-rule-to-mapped! id rule))
+               (set! moved (+ moved 1))))))
+       (all-window-ids)))
     (sync-frames!)
     (echo (format #f "placed ~a window(s)" moved))))
 
@@ -982,9 +1062,15 @@ the window actually moved; the caller re-syncs."
          (and (list? window-lists)
               (every (lambda (ids) (and (list? ids) (every window-id? ids)))
                      window-lists)
-              ;; A window belongs to one frame.
-              (let ((ids (concatenate window-lists)))
-                (= (length ids) (length (delete-duplicates ids))))
+              ;; A window belongs to one frame. IDs are validated exact
+              ;; integers, so an eqv? set finds the first duplicate.
+              (let ((seen (make-hash-table)))
+                (every (lambda (ids)
+                         (every (lambda (id)
+                                  (and (not (hashv-ref seen id))
+                                       (hashv-set! seen id #t)))
+                                ids))
+                       window-lists))
               (list? currents)
               (every (lambda (id) (or (not id) (window-id? id))) currents)))
        (window-id? (cadddr dump))))
@@ -1025,12 +1111,15 @@ file is validated first; a malformed one changes nothing."
                         (g (or (find-group-loose name) (create-group-in-background! name))))
                    (set-group-float?! g (cadr entry))
                    (restore-group-frames! g (caddr entry))
-                   (for-each
-                    (lambda (fg)
-                      (when (and (pair? (cdr fg))
-                                 (member (car fg) (group-floats g)))
-                        (set-float-geometry! (car fg) (cdr fg))))
-                    (cadddr entry))))
+                   ;; set-float-geometry! leaves the float list alone.
+                   (let ((floats #f))
+                     (for-each
+                      (lambda (fg)
+                        (when (pair? (cdr fg))
+                          (unless floats (set! floats (id-set (group-floats g))))
+                          (when (hash-ref floats (car fg))
+                            (set-float-geometry! (car fg) (cdr fg)))))
+                      (cadddr entry)))))
                (cadddr d))
               (sync-frames!)
               (echo (string-append "desktop restored from " path))))))
@@ -1072,9 +1161,7 @@ file is validated first; a malformed one changes nothing."
 
 (define (handle-window-map! id title app-id)
   "Places a newly mapped window, applies locked rules, and retiles if dynamic."
-  (let ((rule (find (lambda (r) (and (rule-lock? r)
-                                     (rule-matches? r title app-id id)))
-                    %placement-rules)))
+  (let ((rule (find-placement-rule rule-lock? title app-id id)))
     (if rule
         (place-by-rule! rule id title app-id)
         (track-window-map! id title app-id))
@@ -1099,21 +1186,18 @@ first becomes known."
     ;; Picture-in-Picture window may initially map with empty strings. Only
     ;; newly matching rules float it, so unfloating by hand isn't
     ;; overridden by later retitles.
-    (when (and (not (window-floating? id))
-               (window-in-active-group? id))
-      (let ((rule (find (lambda (r) (and (rule-lock? r) (rule-float? r)
-                                         (rule-matches? r title app-id id)
-                                         (not (rule-matches? r old-title
-                                                             old-app-id id))))
-                        %placement-rules)))
-        (when rule
+    (unless (window-floating? id)
+      (let ((rule (find-placement-rule
+                   (lambda (r) (and (rule-lock? r) (rule-float? r)
+                                    (not (rule-matches? r old-title old-app-id id))))
+                   title app-id id)))
+        (when (and rule (window-in-active-group? id))
           (float-window! id)
           (retile-group-heads! (current-group)))))
     (when (and first-app-id? (not (window-floating? id)))
-      (let ((rule (find (lambda (r) (and (rule-lock? r)
-                                         (not (rule-float? r))
-                                         (rule-matches? r title app-id id)))
-                        %placement-rules)))
+      (let ((rule (find-placement-rule
+                   (lambda (r) (and (rule-lock? r) (not (rule-float? r))))
+                   title app-id id)))
         (when (and rule (apply-rule-to-mapped! id rule))
           (let ((target (or (find-group-loose (cadr rule)) (current-group))))
             (if (and (cadddr rule) (not (eq? target (current-group))))

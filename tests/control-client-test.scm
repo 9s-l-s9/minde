@@ -1,9 +1,15 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
-(use-modules (minde control-client) (minde control-json) (srfi srfi-13))
+(use-modules (minde control-client) (ice-9 textual-ports) (srfi srfi-1) (srfi srfi-13))
 (define failures 0)
 (define (check name value)
   (unless value (set! failures (+ failures 1)) (format #t "FAIL: ~a~%" name)))
 (define (throws? thunk) (catch #t (lambda () (thunk) #f) (lambda _ #t)))
+
+(check "plain client import leaves optional modules unloaded"
+       (every (lambda (name)
+                (not (resolve-module (list 'minde name) #f #:ensure #f)))
+              '(config control-json command-catalog control)))
+(use-modules (minde control-json))
 
 (check "read exactly one datum" (equal? (read-one-datum "((a . 1))") '((a . 1))))
 (check "empty reader input rejected" (throws? (lambda () (read-one-datum ""))))
@@ -24,6 +30,16 @@
   (check "named arguments are quoted data" (equal? (caddr code) `(quote ((text . ,value)))))
   (check "session is a literal string" (equal? (list-ref code 4) "s\"quoted")))
 (check "raw eval retains source" (equal? (build-control-expression "eval" '("(+ 1 2)") '()) "(+ 1 2)"))
+(let* ((expression (read-one-datum (build-control-expression "query" '("windows") '())))
+       (compositor (make-fresh-user-module))
+       (control (make-module)))
+  (module-define! compositor 'resolve-module (lambda (name) control))
+  (module-define! compositor 'desktop-snapshot (lambda () '((windows . #(old)) (groups . #()))))
+  (check "windows query works on an older compositor"
+         (equal? (eval expression compositor) '((windows . #(old)))))
+  (module-define! control 'windows-snapshot (lambda () '((windows . #(new)))))
+  (check "windows query uses the narrow projection when available"
+         (equal? (eval expression compositor) '((windows . #(new))))))
 (check "unknown command rejected" (throws? (lambda () (build-control-expression "unknown" '() '()))))
 (check "invalid cursor rejected" (throws? (lambda () (build-control-expression "events-since" '("-1") '()))))
 (check "raw list is tagged, never guessed to be an object"
@@ -50,5 +66,126 @@
                         "\"trees\":[{\"head\":0,\"scheme\":\"(leaf)\"}]"))
 (check "JSON escaping preserves control characters and Unicode"
        (string=? (control-json "λ\n\"\\" 'raw) "\"λ\\n\\\"\\\\\""))
+(check "all C0 escapes preserve their spelling between clean Unicode spans"
+       (let ((controls (list->string (map integer->char (iota 32)))))
+         (string=? (raw-scheme-json (string-append "λ" controls "界"))
+                   (string-append "\"λ\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007"
+                                  "\\u0008\\t\\n\\u000b\\u000c\\r\\u000e\\u000f"
+                                  "\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017"
+                                  "\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f界\""))))
+(check "record field order, optional false, null, and number spelling are preserved"
+       (string=? (control-json '((z . 3.5) (error . #f) (value . null) (a . -4)) 'action)
+                 "{\"z\":3.5,\"error\":false,\"value\":null,\"a\":-4}"))
+(check "JSON output is atomic when a later field cannot be projected"
+       (string-null?
+        (call-with-output-string
+         (lambda (out)
+           (with-output-to-port out
+             (lambda ()
+               (unless (throws?
+                        (lambda ()
+                          (emit-reply '(ok ((session . "started") (windows . #(#t))))
+                                      'desktop #:mode 'json)))
+                 (display "projection unexpectedly succeeded"))))))))
+
+(define* (run-waited-call options exchanges #:key (quiet-event? #f) (timeout-ms "700")
+                          (command '("call" "focus-window!" "((window . 42))"
+                                     "--wait" "--request-id" "test:17")))
+  (let* ((directory (mkdtemp (string-copy "/tmp/minde-client-XXXXXX")))
+         (path (string-append directory "/minde-ipc.sock"))
+         (event-path (string-append directory "/minde-events.sock"))
+         (listener (socket AF_UNIX SOCK_STREAM 0))
+         (event-listener (and quiet-event? (socket AF_UNIX SOCK_STREAM 0)))
+         (server #f))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (bind listener AF_UNIX path)
+        (listen listener 4)
+        (when event-listener
+          (bind event-listener AF_UNIX event-path)
+          (listen event-listener 4))
+        (force-output)
+        (set! server (primitive-fork))
+        (when (zero? server)
+          (alarm 5)
+          (primitive-exit
+           (catch #t
+             (lambda ()
+               (let ((event-peer (and event-listener (car (accept event-listener)))))
+                 (for-each
+                  (lambda (exchange)
+                    (let ((client (car (accept listener))))
+                      (unless (equal? (read-one-datum (get-string-all client)) (car exchange))
+                        (error "unexpected request"))
+                      (display (cdr exchange) client)
+                      (close-port client)))
+                  exchanges)
+                 (when event-peer (close-port event-peer)))
+               0)
+             (lambda _ 1))))
+        (let* ((stdout (open-output-string))
+               (stderr (open-output-string))
+               (status
+                (with-output-to-port stdout
+                  (lambda ()
+                    (with-error-to-port stderr
+                      (lambda ()
+                        (control-client-main
+                         (append (list path) command (list "--timeout-ms" timeout-ms) options)))))))
+               (server-status (cdr (waitpid server))))
+          (set! server #f)
+          (check "expected call exchanges arrived" (equal? 0 (status:exit-val server-status)))
+          (when (null? exchanges)
+            (check "no call submitted after the deadline" (null? (car (select (list listener) '() '() 0)))))
+          (list status (get-output-string stdout) (get-output-string stderr))))
+      (lambda ()
+        (when server (kill server SIGKILL) (waitpid server))
+        (close-port listener)
+        (when event-listener (close-port event-listener) (delete-file event-path))
+        (when (file-exists? path) (delete-file path))
+        (rmdir directory)))))
+
+(define submission '(perform-action! 'focus-window! '((window . 42)) #:request-id "test:17"))
+(define status-query '(action-status "test:17" #:session "test"))
+(let* ((pending "(ok ((session . \"test\") (request-id . \"test:17\") (status . pending)))")
+       (applied "(ok ((session . \"test\") (request-id . \"test:17\") (status . applied)))")
+       (exchanges `((,submission . ,pending) (,status-query . ,pending) (,status-query . ,applied))))
+  (let ((result (run-waited-call '("--scheme") exchanges)))
+    (check "call wait falls back to polling without an event socket" (equal? (car result) 0))
+    (check "call wait returns only the terminal receipt" (equal? (cadr result) (string-append applied "\n"))))
+  (let ((result (run-waited-call '("--scheme") exchanges #:quiet-event? #t #:timeout-ms "200")))
+    (check "quiet event socket still polls within the 200 ms budget" (equal? (car result) 0))
+    (check "quiet event socket returns the completed receipt" (equal? (cadr result) (string-append applied "\n"))))
+  ;; Ordinary backoff between these eight replies would take over three seconds.
+  (let ((original (getenv "MINDE_REPLAY_EXCHANGES"))
+        (history (append (make-list 7 (cons status-query pending)) (list (cons status-query applied)))))
+    (dynamic-wind
+      (lambda () (setenv "MINDE_REPLAY_EXCHANGES" (number->string (length history))))
+      (lambda ()
+        (let ((result (run-waited-call '("--scheme") history #:timeout-ms "400"
+                                       #:command '("wait" "test:17" "--session" "test"))))
+          (check "recorded wait polls finish within the remaining budget"
+                 (and (equal? (car result) 0) (equal? (cadr result) (string-append applied "\n"))))))
+      (lambda () (if original (setenv "MINDE_REPLAY_EXCHANGES" original)
+                     (unsetenv "MINDE_REPLAY_EXCHANGES"))))))
+
+(let ((original (getenv "MINDE_WAIT_DEADLINE_MS")))
+  (dynamic-wind
+    (lambda () (setenv "MINDE_WAIT_DEADLINE_MS" "0"))
+    (lambda ()
+      (let ((result (run-waited-call '("--scheme") '())))
+        (check "expired native deadline is preserved by delegation" (equal? (car result) 3))
+        (check "expired native deadline returns timeout" (string-contains (cadr result) "(error timeout "))))
+    (lambda ()
+      (if original (setenv "MINDE_WAIT_DEADLINE_MS" original)
+          (unsetenv "MINDE_WAIT_DEADLINE_MS")))))
+
+(let ((result (run-waited-call '() `((,submission . "")))))
+  (check "call wait reports a lost submission reply as transport failure" (equal? (car result) 3))
+  (check "human transport diagnostics retain the explicit receipt ID"
+         (string-contains (caddr result) "request-id \"test:17\""))
+  (check "human transport diagnostics retain the receipt session"
+         (string-contains (caddr result) "session \"test\"")))
 
 (if (zero? failures) (display "control-client-test: all checks passed\n") (exit 1))

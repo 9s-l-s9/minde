@@ -36,7 +36,7 @@ use smithay::reexports::calloop::{
     ping::{Ping, make_ping},
 };
 
-use crate::MindeState;
+use crate::{MindeState, socket_line::try_write_line};
 
 const MAX_SUBSCRIBERS: usize = 16;
 const MAX_BACKLOG_BYTES: usize = 256 * 1024;
@@ -48,7 +48,29 @@ const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalEvent {
     pub sequence: u64,
-    pub line: String,
+    wire: Arc<str>,
+}
+
+impl JournalEvent {
+    pub fn line(&self) -> &str {
+        &self.wire[..self.wire.len() - 1]
+    }
+}
+
+// Share the contiguous wire line between the journal and every socket.
+fn frame(line: &str) -> Arc<str> {
+    let buffer = Arc::<[u8]>::new_uninit_slice(line.len() + 1);
+    let raw = Arc::into_raw(buffer);
+    // SAFETY: raw owns the only reference to the new allocation. Both
+    // ranges are valid and disjoint, and the newline initializes the last
+    // byte. The slice and str have the same layout and length metadata,
+    // and the bytes are UTF-8 by construction.
+    unsafe {
+        let dst = raw.cast::<u8>().cast_mut();
+        std::ptr::copy_nonoverlapping(line.as_ptr(), dst, line.len());
+        dst.add(line.len()).write(b'\n');
+        Arc::from_raw(raw as *const str)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +80,30 @@ pub struct JournalPage {
     pub events: Vec<JournalEvent>,
 }
 
+enum JournalLine {
+    Text(String),
+    Framed(Arc<str>),
+}
+
+impl JournalLine {
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(line) => line.len(),
+            Self::Framed(wire) => wire.len() - 1,
+        }
+    }
+
+    fn share(&mut self) -> Arc<str> {
+        if let Self::Text(line) = self {
+            *self = Self::Framed(frame(line));
+        }
+        let Self::Framed(wire) = self else {
+            unreachable!();
+        };
+        Arc::clone(wire)
+    }
+}
+
 #[derive(Default)]
 struct EventJournal {
     sequence: u64,
@@ -65,32 +111,30 @@ struct EventJournal {
     // explicitly also handles one oversized publication with no retained row.
     floor: u64,
     bytes: usize,
-    events: VecDeque<JournalEvent>,
+    events: VecDeque<(u64, JournalLine)>,
 }
 
 impl EventJournal {
-    fn record(&mut self, line: &str) {
+    fn record(&mut self, line: &str, wire: Option<Arc<str>>) {
         self.sequence += 1;
-        if line.len() > MAX_JOURNAL_BYTES {
+        let len = line.len();
+        if len > MAX_JOURNAL_BYTES {
             self.events.clear();
             self.bytes = 0;
             self.floor = self.sequence;
             return;
         }
-        while self.events.len() >= MAX_JOURNAL_EVENTS || self.bytes + line.len() > MAX_JOURNAL_BYTES
-        {
-            let evicted = self.events.pop_front().expect("bounded journal entry");
-            self.bytes -= evicted.line.len();
-            self.floor = evicted.sequence;
+        while self.events.len() >= MAX_JOURNAL_EVENTS || self.bytes + len > MAX_JOURNAL_BYTES {
+            let (sequence, evicted) = self.events.pop_front().expect("bounded journal entry");
+            self.bytes -= evicted.len();
+            self.floor = sequence;
         }
-        self.bytes += line.len();
-        self.events.push_back(JournalEvent {
-            sequence: self.sequence,
-            line: line.to_owned(),
-        });
+        self.bytes += len;
+        let line = wire.map_or_else(|| JournalLine::Text(line.to_owned()), JournalLine::Framed);
+        self.events.push_back((self.sequence, line));
     }
 
-    fn since(&self, cursor: u64) -> JournalPage {
+    fn since(&mut self, cursor: u64) -> JournalPage {
         let gap = cursor < self.floor || cursor > self.sequence;
         JournalPage {
             sequence: self.sequence,
@@ -101,33 +145,29 @@ impl EventJournal {
                 Vec::new()
             } else {
                 self.events
-                    .iter()
-                    .filter(|event| event.sequence > cursor)
-                    .cloned()
+                    .iter_mut()
+                    .skip((cursor - self.floor) as usize)
+                    .map(|(sequence, line)| JournalEvent {
+                        sequence: *sequence,
+                        wire: line.share(),
+                    })
                     .collect()
             },
         }
     }
 }
 
-static JOURNAL: Mutex<EventJournal> = Mutex::new(EventJournal {
-    sequence: 0,
-    floor: 0,
-    bytes: 0,
-    events: VecDeque::new(),
-});
-
 /// Current process-local publication sequence. A desktop snapshot reads this
 /// after gathering its facts on the compositor thread; a restart requires a
 /// new session identifier and snapshot, even when the cursor happens to match.
 pub fn cursor() -> u64 {
-    JOURNAL.lock().unwrap().sequence
+    subscribers().lock().unwrap().journal.sequence
 }
 
 /// Return every retained publication strictly after `cursor`, or an explicit
 /// gap when it is no longer possible to supply a complete suffix.
 pub fn since(cursor: u64) -> JournalPage {
-    JOURNAL.lock().unwrap().since(cursor)
+    subscribers().lock().unwrap().journal.since(cursor)
 }
 
 struct Subscriber {
@@ -140,6 +180,7 @@ struct Subscriber {
 
 #[derive(Default)]
 struct SubscriberSet {
+    journal: EventJournal,
     subscribers: Vec<Subscriber>,
     next_id: u64,
     ping: Option<Ping>,
@@ -181,28 +222,38 @@ pub fn has_subscribers() -> bool {
 }
 
 /// Preserve order and enforce the ceiling before growing the pending buffer.
-fn deliver(subscriber: &mut Subscriber, bytes: &[u8]) -> std::io::Result<()> {
+fn deliver(subscriber: &mut Subscriber, bytes: &[u8], append_newline: bool) -> std::io::Result<()> {
     try_flush(subscriber)?;
     let mut offset = 0;
     if subscriber.pending.is_empty() {
-        while offset < bytes.len() {
-            match subscriber.stream.write(&bytes[offset..]) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(written) => offset += written,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+        if append_newline {
+            if try_write_line(&mut subscriber.stream, bytes, &mut offset)? {
+                return Ok(());
+            }
+        } else {
+            while offset < bytes.len() {
+                match subscriber.stream.write(&bytes[offset..]) {
+                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(written) => offset += written,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
     let remaining = &bytes[offset..];
-    if remaining.len() > MAX_BACKLOG_BYTES - subscriber.pending.len() {
+    if remaining.len() + usize::from(append_newline) > MAX_BACKLOG_BYTES - subscriber.pending.len()
+    {
         return Err(std::io::Error::new(
             ErrorKind::OutOfMemory,
             "event subscriber exceeded the backlog ceiling",
         ));
     }
     subscriber.pending.extend(remaining);
+    if append_newline {
+        subscriber.pending.push_back(b'\n');
+    }
     Ok(())
 }
 
@@ -223,13 +274,22 @@ impl SubscriberSet {
     }
 }
 
-fn publish_to(shared: &SharedSubscribers, bytes: &[u8]) {
+fn publish_to(shared: &SharedSubscribers, line: &str) {
+    // One ordering for journal replay and the subscription socket, even
+    // when publications come from the REPL and compositor concurrently.
     let mut set = shared.lock().unwrap();
+    if set.subscribers.is_empty() {
+        set.journal.record(line, None);
+        return;
+    }
+    let wire = (line.len() <= MAX_JOURNAL_BYTES).then(|| frame(line));
+    let bytes = wire.as_deref().unwrap_or(line).as_bytes();
+    let append_newline = wire.is_none();
     let mut changed = false;
     let mut index = 0;
     while index < set.subscribers.len() {
         let subscriber = &mut set.subscribers[index];
-        match deliver(subscriber, bytes) {
+        match deliver(subscriber, bytes, append_newline) {
             Ok(()) => {
                 changed |= !subscriber.pending.is_empty() && subscriber.writer.is_none();
                 index += 1;
@@ -242,6 +302,7 @@ fn publish_to(shared: &SharedSubscribers, bytes: &[u8]) {
             }
         }
     }
+    set.journal.record(line, wire);
     if changed {
         set.wake();
     }
@@ -250,17 +311,7 @@ fn publish_to(shared: &SharedSubscribers, bytes: &[u8]) {
 /// Mirrors one serialized event, appending a newline. Slow readers have a
 /// bounded backlog, drained by write readiness even after the last publish.
 pub fn publish_line(line: &str) {
-    // Keep journal and legacy delivery in one order, including publications
-    // from the optional REPL thread and the direct automation completion path.
-    let mut journal = JOURNAL.lock().unwrap();
-    journal.record(line);
-    if !has_subscribers() {
-        return;
-    }
-    let mut bytes = Vec::with_capacity(line.len() + 1);
-    bytes.extend_from_slice(line.as_bytes());
-    bytes.push(b'\n');
-    publish_to(subscribers(), &bytes);
+    publish_to(subscribers(), line);
 }
 
 fn register_writer<D: 'static>(
@@ -447,8 +498,8 @@ mod tests {
         let mut journal = EventJournal::default();
         assert_eq!(journal.since(0).sequence, 0);
         assert!(!journal.since(0).gap);
-        journal.record("(focus-window 7)");
-        journal.record("(automation-result 1 screenshot done)");
+        journal.record("(focus-window 7)", None);
+        journal.record("(automation-result 1 screenshot done)", None);
         let page = journal.since(1);
         assert_eq!(page.sequence, 2);
         assert!(!page.gap);
@@ -456,9 +507,11 @@ mod tests {
             page.events,
             vec![JournalEvent {
                 sequence: 2,
-                line: "(automation-result 1 screenshot done)".into(),
+                wire: frame("(automation-result 1 screenshot done)"),
             }]
         );
+        let replayed = journal.since(1);
+        assert!(Arc::ptr_eq(&page.events[0].wire, &replayed.events[0].wire));
         assert!(journal.since(2).events.is_empty());
         assert!(journal.since(3).gap);
         assert!(journal.since(3).events.is_empty());
@@ -468,7 +521,7 @@ mod tests {
     fn journal_eviction_requires_snapshot_instead_of_partial_replay() {
         let mut journal = EventJournal::default();
         for _ in 0..=MAX_JOURNAL_EVENTS {
-            journal.record("(focus-window 7)");
+            journal.record("(focus-window 7)", None);
         }
         assert_eq!(journal.events.len(), MAX_JOURNAL_EVENTS);
         assert_eq!(journal.floor, 1);
@@ -482,19 +535,19 @@ mod tests {
     fn journal_is_byte_bounded_and_oversized_lines_advance_gap_watermark() {
         let mut journal = EventJournal::default();
         let half = "x".repeat(MAX_JOURNAL_BYTES / 2);
-        journal.record(&half);
-        journal.record(&half);
-        journal.record("x");
+        journal.record(&half, None);
+        journal.record(&half, None);
+        journal.record("x", None);
         assert_eq!(journal.events.len(), 2);
         assert_eq!(journal.floor, 1);
         assert!(journal.bytes <= MAX_JOURNAL_BYTES);
-        journal.record(&"x".repeat(MAX_JOURNAL_BYTES + 1));
+        journal.record(&"x".repeat(MAX_JOURNAL_BYTES + 1), None);
         assert_eq!(journal.sequence, 4);
         assert_eq!(journal.floor, 4);
         assert_eq!(journal.bytes, 0);
         assert!(journal.since(3).gap);
         assert!(!journal.since(4).gap);
-        journal.record("(focus-window 8)");
+        journal.record("(focus-window 8)", None);
         assert_eq!(journal.since(4).events[0].sequence, 5);
     }
 
@@ -507,7 +560,7 @@ mod tests {
         assert!(
             page.events
                 .iter()
-                .any(|event| event.line == "(journal-no-subscribers-test)")
+                .any(|event| event.line() == "(journal-no-subscribers-test)")
         );
         assert!(page.sequence > before);
     }
@@ -533,9 +586,10 @@ mod tests {
     fn backpressure(shared: &SharedSubscribers) -> Vec<u8> {
         let mut expected = Vec::new();
         for index in 0..1024 {
-            let bytes = format!("({index:04} {})\n", "x".repeat(8192));
-            publish_to(shared, bytes.as_bytes());
-            expected.extend_from_slice(bytes.as_bytes());
+            let line = format!("({index:04} {})", "x".repeat(8192));
+            publish_to(shared, &line);
+            expected.extend_from_slice(line.as_bytes());
+            expected.push(b'\n');
             let set = shared.lock().unwrap();
             assert_eq!(set.subscribers.len(), 1);
             if !set.subscribers[0].pending.is_empty() {
@@ -551,7 +605,7 @@ mod tests {
         let mut expected = backpressure(&shared);
         // Exercise the off-thread publish path, including its coalesced ping.
         let worker_shared = shared.clone();
-        std::thread::spawn(move || publish_to(&worker_shared, b"(last)\n"))
+        std::thread::spawn(move || publish_to(&worker_shared, "(last)"))
             .join()
             .unwrap();
         expected.extend_from_slice(b"(last)\n");
@@ -586,7 +640,7 @@ mod tests {
         backpressure(&shared);
         event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
         assert!(shared.lock().unwrap().subscribers[0].writer.is_some());
-        publish_to(&shared, &vec![b'x'; MAX_BACKLOG_BYTES + 1]);
+        publish_to(&shared, &"x".repeat(MAX_BACKLOG_BYTES + 1));
         assert!(shared.lock().unwrap().subscribers.is_empty());
         event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
         assert!(shared.lock().unwrap().retired.is_empty());
@@ -608,7 +662,7 @@ mod tests {
         let subscriber = &mut set.subscribers[0];
         let before = subscriber.pending.len();
         let capacity = subscriber.pending.capacity();
-        let error = deliver(subscriber, &vec![b'x'; MAX_BACKLOG_BYTES + 1]).unwrap_err();
+        let error = deliver(subscriber, &vec![b'x'; MAX_BACKLOG_BYTES + 1], true).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::OutOfMemory);
         assert_eq!(subscriber.pending.len(), before);
         assert_eq!(subscriber.pending.capacity(), capacity);
@@ -648,7 +702,7 @@ mod tests {
             .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert_eq!(shared.lock().unwrap().subscribers.len(), 1);
-        publish_to(&shared, b"(after-half-close)\n");
+        publish_to(&shared, "(after-half-close)");
         let mut received = Vec::new();
         drain(&mut peer, &mut received);
         assert_eq!(received, b"(after-half-close)\n");
@@ -672,6 +726,191 @@ mod tests {
         register_subscriber(&event_loop.handle(), &shared, stream).unwrap();
         assert_eq!(shared.lock().unwrap().subscribers.len(), MAX_SUBSCRIBERS);
         assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "measurement only; run with --ignored --nocapture"]
+    fn bench_event_publication() {
+        use std::hint::black_box;
+
+        // At 96 bytes per line only the row bound applies. The fixture
+        // uses the old copy, two-lock, and contiguous-write path.
+        const LINE_BYTES: usize = 96;
+        const ROUNDS: usize = 8;
+        const WRITES: usize = 4_096;
+        const BATCH: usize = 32;
+        let line = "x".repeat(LINE_BYTES);
+
+        #[derive(Default)]
+        struct Work {
+            publication_locks: usize,
+            copied_wire_bytes: usize,
+        }
+        let measure = |legacy: bool, count: usize| {
+            let line = black_box(line.as_str());
+            let mut work = Work::default();
+            let mut peers = Vec::new();
+            let subscribers = Arc::new(Mutex::new(SubscriberSet::default()));
+            for id in 0..count {
+                let (writer, reader) = UnixStream::pair().unwrap();
+                writer.set_nonblocking(true).unwrap();
+                subscribers.lock().unwrap().subscribers.push(Subscriber {
+                    id: id as u64,
+                    stream: writer,
+                    pending: VecDeque::new(),
+                    watcher: None,
+                    writer: None,
+                });
+                peers.push(reader);
+            }
+            let mut received = [0u8; (LINE_BYTES + 1) * BATCH];
+            let old_journal = Mutex::new(VecDeque::<(u64, String)>::new());
+            let mut sequence = 0u64;
+            let mut floor = 0u64;
+            let mut journal_bytes = 0;
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..(WRITES / BATCH) {
+                let started = Instant::now();
+                for _ in 0..BATCH {
+                    if legacy {
+                        let mut old = old_journal.lock().unwrap();
+                        work.publication_locks += 1;
+                        sequence += 1;
+                        while old.len() >= MAX_JOURNAL_EVENTS
+                            || journal_bytes + line.len() > MAX_JOURNAL_BYTES
+                        {
+                            let (evicted, line) = old.pop_front().unwrap();
+                            floor = evicted;
+                            journal_bytes -= line.len();
+                        }
+                        journal_bytes += line.len();
+                        old.push_back((sequence, line.to_owned()));
+                        work.publication_locks += 1;
+                        if !subscribers.lock().unwrap().subscribers.is_empty() {
+                            let mut bytes = Vec::with_capacity(LINE_BYTES + 1);
+                            bytes.extend_from_slice(line.as_bytes());
+                            bytes.push(b'\n');
+                            work.copied_wire_bytes += bytes.len();
+                            work.publication_locks += 1;
+                            for subscriber in &mut subscribers.lock().unwrap().subscribers {
+                                try_flush(subscriber).unwrap();
+                                subscriber.stream.write_all(&bytes).unwrap();
+                            }
+                        }
+                    } else {
+                        work.publication_locks += 1;
+                        publish_to(&subscribers, line);
+                    }
+                }
+                elapsed += started.elapsed();
+                for peer in &mut peers {
+                    peer.read_exact(&mut received).unwrap();
+                    assert!(received.chunks_exact(LINE_BYTES + 1).all(|wire| {
+                        &wire[..LINE_BYTES] == line.as_bytes() && wire[LINE_BYTES] == b'\n'
+                    }));
+                }
+            }
+            let locks = WRITES
+                * if legacy {
+                    2 + usize::from(count > 0)
+                } else {
+                    1
+                };
+            assert_eq!(work.publication_locks, locks);
+            let (actual_sequence, actual_floor) = if legacy {
+                (sequence, floor)
+            } else {
+                let set = subscribers.lock().unwrap();
+                (set.journal.sequence, set.journal.floor)
+            };
+            assert_eq!(actual_sequence, WRITES as u64);
+            assert_eq!(actual_floor, (WRITES - MAX_JOURNAL_EVENTS) as u64);
+            assert_eq!(
+                work.copied_wire_bytes,
+                if legacy && count > 0 {
+                    WRITES * (LINE_BYTES + 1)
+                } else {
+                    0
+                }
+            );
+            elapsed.as_nanos() as f64 / WRITES as f64
+        };
+        let report = |mut samples: [Vec<f64>; 2]| {
+            samples
+                .iter_mut()
+                .for_each(|times| times.sort_by(f64::total_cmp));
+            samples.map(|times| (times[ROUNDS / 2 - 1] + times[ROUNDS / 2]) / 2.0)
+        };
+
+        for readers in [0, 1, 16] {
+            let mut timings = [Vec::new(), Vec::new()];
+            for round in 0..ROUNDS {
+                for offset in 0..2 {
+                    let index = (round + offset) % 2;
+                    timings[index].push(measure(index == 0, readers));
+                }
+            }
+            let [before, after] = report(timings);
+            let old_locks = if readers == 0 { 2 } else { 3 };
+            let wire_bytes = if readers == 0 { 0 } else { LINE_BYTES + 1 };
+            println!(
+                "event publish, {readers} readers: {before:.2} -> {after:.2} ns/event, locks {old_locks} -> 1, duplicate wire bytes {wire_bytes} -> 0",
+            );
+        }
+
+        let mut journal = EventJournal::default();
+        let mut old_journal = VecDeque::new();
+        for sequence in 1..=(MAX_JOURNAL_EVENTS as u64) {
+            journal.record(&line, None);
+            old_journal.push_back((sequence, line.clone()));
+        }
+        // The first replay promotes entries published without subscribers.
+        // Measure the steady-state indexed replay after that one-time copy.
+        drop(journal.since(0));
+        for suffix in [0, 1, MAX_JOURNAL_EVENTS] {
+            let iterations = 4_096;
+            let mut timings = [Vec::new(), Vec::new()];
+            let cursor = (MAX_JOURNAL_EVENTS - suffix) as u64;
+            for round in 0..ROUNDS {
+                for offset in 0..2 {
+                    let index = (round + offset) % 2;
+                    let started = Instant::now();
+                    let mut visited = 0;
+                    for _ in 0..iterations {
+                        if index == 0 {
+                            let entries = black_box(&old_journal)
+                                .iter()
+                                .filter(|(sequence, _)| {
+                                    visited += 1;
+                                    *sequence > black_box(cursor)
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            assert_eq!(black_box(entries).len(), suffix);
+                        } else {
+                            let page = black_box(&mut journal).since(black_box(cursor));
+                            visited += page.events.len();
+                            assert_eq!(black_box(page).events.len(), suffix);
+                        }
+                    }
+                    assert_eq!(
+                        visited,
+                        iterations
+                            * if index == 0 {
+                                MAX_JOURNAL_EVENTS
+                            } else {
+                                suffix
+                            }
+                    );
+                    timings[index].push(started.elapsed().as_nanos() as f64 / iterations as f64);
+                }
+            }
+            let [before, after] = report(timings);
+            println!(
+                "event replay, {suffix} rows: {before:.2} -> {after:.2} ns/page, entries visited {MAX_JOURNAL_EVENTS} -> {suffix}, copied line bytes {} -> 0",
+                suffix * LINE_BYTES,
+            );
+        }
     }
 
     #[test]

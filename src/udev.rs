@@ -43,7 +43,12 @@
 //! client commit dirties the outputs, so a client waiting on a callback is
 //! never starved. A short watchdog covers a vblank that never arrives.
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::os::fd::AsFd;
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use smithay::backend::renderer::element::default_primary_scanout_output_compare;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -75,7 +80,7 @@ use smithay::{
     },
     desktop::utils::{
         OutputPresentationFeedback, surface_presentation_feedback_flags_from_states,
-        surface_primary_scanout_output, update_surface_primary_scanout_output,
+        update_surface_primary_scanout_output,
     },
     output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -105,6 +110,8 @@ mod device;
 use device::{EventRegistration, SessionDevice};
 mod connectors;
 use connectors::{ConnectorScan, Probe as ConnectorProbe};
+mod probe;
+use probe::{ProbeDone, ProbeScheduler};
 
 /// The renderer type produced by `GpuManager::single_renderer`, matching
 /// anvil's `UdevRenderer` alias. We only ever address the primary node
@@ -144,6 +151,27 @@ const SUPPORTED_FORMATS: &[Fourcc] = &[
     Fourcc::Argb8888,
 ];
 
+enum RedrawTargets<'a> {
+    All,
+    Outputs(&'a [Output]),
+    Cursor(&'a [Point<f64, Logical>]),
+}
+
+impl RedrawTargets<'_> {
+    fn includes(
+        &self,
+        output: &Output,
+        geometry: impl FnOnce() -> Option<smithay::utils::Rectangle<i32, Logical>>,
+    ) -> bool {
+        match self {
+            Self::All => true,
+            Self::Outputs(outputs) => outputs.contains(output),
+            Self::Cursor(points) => geometry()
+                .is_some_and(|geo| points.iter().any(|point| geo.to_f64().contains(*point))),
+        }
+    }
+}
+
 /// Where an output's repaint loop stands. Transitions live in
 /// `schedule_redraw` (dirtying), `render_now` (rendering), `frame_finish`
 /// (vblank) and the two timer callbacks; see the module docs.
@@ -157,12 +185,41 @@ enum RedrawState {
     /// watchdog timer fires if the vblank never comes (VT switch mid-flip,
     /// driver hiccup) so the loop cannot get stuck here.
     WaitingForVblank { watchdog: RegistrationToken },
-    /// No vblank is expected. Wait one refresh interval after an undamaged
-    /// render, or the retry delay after a failure.
+    /// An undamaged frame finished. The next request is paced until this
+    /// deadline. An idle head has no registered timer.
+    Cooldown { until: Instant },
+    /// A dirty request during cooldown, or a retry after a render failure.
     WaitingForTimer { token: RegistrationToken },
 }
 
 impl RedrawState {
+    /// Coalesce damage while a repaint or flip is already pending.
+    fn request(
+        &mut self,
+        dirty: &mut bool,
+        paused: bool,
+        arm_timer: impl FnOnce(Instant) -> Option<RegistrationToken>,
+    ) -> bool {
+        *dirty = true;
+        if paused {
+            return false;
+        }
+        match self {
+            Self::Idle => {}
+            Self::Cooldown { until } => {
+                if *until > Instant::now()
+                    && let Some(token) = arm_timer(*until)
+                {
+                    *self = Self::WaitingForTimer { token };
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        *self = Self::Scheduled;
+        true
+    }
+
     /// Consume only the watchdog belonging to the completed flip. A forced
     /// repaint may already have replaced it with a timer or idle callback.
     fn finish_vblank(&mut self) -> Option<RegistrationToken> {
@@ -180,7 +237,7 @@ impl RedrawState {
             Self::WaitingForVblank { watchdog: token } | Self::WaitingForTimer { token } => {
                 handle.remove(token);
             }
-            Self::Idle | Self::Scheduled => {}
+            Self::Idle | Self::Scheduled | Self::Cooldown { .. } => {}
         }
     }
 }
@@ -352,6 +409,8 @@ struct DeviceData {
     _registration: EventRegistration<MindeState>,
     drm_output_manager: GbmDrmOutputManager,
     connectors: ConnectorScan,
+    /// Coalesces and invalidates off-thread forced connector probes.
+    probe: ProbeScheduler,
     waiting_connectors: std::collections::HashSet<connector::Handle>,
     heads: HashMap<crtc::Handle, HeadEntry>,
     render_node: Option<DrmNode>,
@@ -391,6 +450,11 @@ pub struct UdevBackendData {
     primary_gpu: DrmNode,
     gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     devices: HashMap<DrmNode, DeviceData>,
+    /// Worker-to-loop channel for forced connector snapshots.
+    probe_tx: smithay::reexports::calloop::channel::Sender<ProbeDone<Vec<connector::Info>>>,
+    /// Enabled heads with DPMS Off. Updated alongside HeadEntry's enabled
+    /// and power transitions so idle input can test it without a head scan.
+    pub(crate) powered_off: Vec<Output>,
     /// Whether `handle-startup!` has fired (once, on the first output).
     started: bool,
     /// Set while the libseat session is paused (VT switched away): the DRM
@@ -540,12 +604,24 @@ pub fn init_udev(
     let presentation_state =
         PresentationState::new::<MindeState>(&state.display_handle, CLOCK_MONOTONIC);
 
+    let (probe_tx, probe_rx) = smithay::reexports::calloop::channel::channel();
+    event_loop
+        .handle()
+        .insert_source(probe_rx, |event, _, state| {
+            if let smithay::reexports::calloop::channel::Event::Msg(done) = event {
+                probe_finished(state, done);
+            }
+        })
+        .map_err(|err| err.error)?;
+
     state.session = Some(session.clone());
     state.udev_data = Some(UdevBackendData {
         session: session.clone(),
         primary_gpu,
         gpus,
         devices: HashMap::new(),
+        probe_tx,
+        powered_off: Vec::new(),
         started: false,
         paused: !session.is_active(),
         dmabuf_state: None,
@@ -602,6 +678,7 @@ pub fn init_udev(
                 if let Some(udev) = state.udev_data.as_mut() {
                     udev.paused = true;
                     for device in udev.devices.values_mut() {
+                        device.probe.invalidate();
                         device.drm_output_manager.pause();
                         // Park every repaint loop: no timer may fire into an
                         // inactive device, and a vblank for a flip that was
@@ -625,6 +702,7 @@ pub fn init_udev(
                 if let Some(udev) = state.udev_data.as_mut() {
                     udev.paused = false;
                     for (node, device) in udev.devices.iter_mut() {
+                        device.probe.invalidate();
                         match device.drm_output_manager.lock().activate(false) {
                             Ok(()) => active_nodes.push(*node),
                             Err(err) => warn!(?node, %err, "failed to reactivate drm device"),
@@ -687,14 +765,18 @@ pub fn init_udev(
                     warn!(?err, ?node, "failed to add hotplugged drm device");
                 }
             }
-            UdevEvent::Changed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
-                    device_changed(state, node);
-                }
-            }
-            UdevEvent::Removed { device_id } => {
-                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+            UdevEvent::Changed { device_id } | UdevEvent::Removed { device_id } => {
+                let Some(node) = state
+                    .udev_data
+                    .as_ref()
+                    .and_then(|udev| registered_node(&udev.devices, device_id))
+                else {
+                    return;
+                };
+                if matches!(event, UdevEvent::Removed { .. }) {
                     device_removed(state, node);
+                } else {
+                    request_forced_scan(state, node);
                 }
             }
         })?;
@@ -843,6 +925,7 @@ fn device_added(state: &mut MindeState, node: DrmNode, path: &Path) -> Result<()
             _registration: registration,
             drm_output_manager,
             connectors: ConnectorScan::default(),
+            probe: ProbeScheduler::new(node),
             waiting_connectors: Default::default(),
             heads: HashMap::new(),
             render_node,
@@ -883,15 +966,84 @@ fn remove_device_syncobj<N: PartialEq>(
 fn scan_connectors_then_probe(state: &mut MindeState, node: DrmNode) {
     scan_connectors(state, node, ConnectorProbe::Cached);
     state.handle.insert_idle(move |state| {
-        scan_connectors(state, node, ConnectorProbe::Forced);
+        request_forced_scan(state, node);
     });
+}
+
+/// Start a forced probe on a worker unless one is already running for this
+/// device (then it is remembered and one fresh probe follows).
+fn request_forced_scan(state: &mut MindeState, node: DrmNode) {
+    let Some(udev) = state.udev_data.as_mut() else {
+        return;
+    };
+    if udev.paused || !udev.session.is_active() {
+        return;
+    }
+    let tx = udev.probe_tx.clone();
+    let Some(device) = udev.devices.get_mut(&node) else {
+        return;
+    };
+    let drm = device.drm_output_manager.device();
+    if !drm.is_active() {
+        return;
+    }
+    let Some(ticket) = device.probe.request() else {
+        return;
+    };
+    match probe::ProbeFd::dup(drm.device_fd().as_fd()) {
+        Ok(fd) => probe::spawn(tx, ticket, move || ConnectorProbe::Forced.snapshot(&fd)),
+        Err(err) => probe::spawn(tx, ticket, move || Err(err)),
+    }
+}
+
+/// A worker delivered a forced snapshot: apply it only for the same device
+/// instance and activation generation.
+fn probe_finished(state: &mut MindeState, done: ProbeDone<Vec<connector::Info>>) {
+    let node = done.ticket.node;
+    let Some(udev) = state.udev_data.as_mut() else {
+        return;
+    };
+    let live = !udev.paused && udev.session.is_active();
+    let Some(device) = udev.devices.get_mut(&node) else {
+        return;
+    };
+    let completion = device.probe.complete(done.ticket);
+    if !live || !device.drm_output_manager.device().is_active() {
+        return;
+    }
+    if completion.apply {
+        match done.result {
+            Ok(snapshot) => {
+                let count = snapshot.len();
+                let started = std::time::Instant::now() - done.elapsed;
+                info!(
+                    ?node,
+                    probe = ?ConnectorProbe::Forced,
+                    connectors = count,
+                    elapsed_ms = done.elapsed.as_millis() as u64,
+                    "connector scan"
+                );
+                crate::timing::record_with(crate::timing::Probe::ConnectorScan, started, || {
+                    format!("{node} Forced connectors={count} (worker)")
+                });
+                device
+                    .connectors
+                    .apply(device.drm_output_manager.device(), snapshot);
+                reconcile_connectors(state, node);
+            }
+            Err(err) => warn!(?node, ?err, "failed to scan connectors"),
+        }
+    }
+    if completion.rescan {
+        request_forced_scan(state, node);
+    }
 }
 
 /// Reconcile heads against the full current mapping. A waiting connector
 /// can acquire a CRTC without another Connected event, and a known head
 /// can gain usable modes after its first scan.
 fn scan_connectors(state: &mut MindeState, node: DrmNode, probe: ConnectorProbe) {
-    let (connected, retired) = {
+    {
         let udev = state.udev_data.as_mut().unwrap();
         if udev.paused || !udev.session.is_active() {
             return;
@@ -921,6 +1073,17 @@ fn scan_connectors(state: &mut MindeState, node: DrmNode, probe: ConnectorProbe)
             warn!(?err, "failed to scan connectors");
             return;
         }
+    }
+    reconcile_connectors(state, node);
+}
+
+/// Reconcile heads against the connectors just stored in the device.
+fn reconcile_connectors(state: &mut MindeState, node: DrmNode) {
+    let (connected, retired) = {
+        let udev = state.udev_data.as_mut().unwrap();
+        let Some(device) = udev.devices.get_mut(&node) else {
+            return;
+        };
         let mut connected = Vec::new();
         let mut waiting = std::collections::HashSet::new();
         for info in device.connectors.connectors() {
@@ -981,13 +1144,12 @@ fn scan_connectors(state: &mut MindeState, node: DrmNode, probe: ConnectorProbe)
         state.invalidate_lock_presentation();
         state.space.refresh();
         state.update_usable_area();
-        // A replacement Output can keep the same Scheme head ID and
-        // geometry, so update_usable_area need not detect an association change.
-        state.refresh_foreign_toplevel_outputs();
         state.update_fractional_scales();
         state.reconfigure_lock_surfaces();
         state.absolute_pointer_motion.reset();
         state.pointer_location = state.clamp_to_outputs(state.pointer_location);
+        // Losing the last renderable head closes the parked-frame gate.
+        state.sync_parked_frames();
         state.start_udev_if_ready();
         state.schedule_redraw();
     }
@@ -1047,6 +1209,9 @@ fn set_connector_modes(output: &Output, modes: &[WlMode], preferred: Option<WlMo
     let changed = old.len() != modes.len()
         || old.iter().any(|mode| !modes.contains(mode))
         || output.preferred_mode() != preferred;
+    if !changed {
+        return false;
+    }
     for mode in old {
         if !modes.contains(&mode) {
             output.delete_mode(mode);
@@ -1058,7 +1223,7 @@ fn set_connector_modes(output: &Output, modes: &[WlMode], preferred: Option<WlMo
     if let Some(mode) = preferred {
         output.set_preferred(mode);
     }
-    changed
+    true
 }
 
 fn automatic_mode<M: Copy>(
@@ -1296,6 +1461,9 @@ fn enable_head_with_power(
         return Err(err);
     }
 
+    if power == PowerState::Off {
+        udev.powered_off.push(output);
+    }
     state.space.refresh();
     if !state.applying_output_config {
         state.update_usable_area();
@@ -1458,6 +1626,9 @@ fn disable_head_inner(
 
     let output = entry.output.clone();
     let global = entry.global.take();
+    if was_powered_off {
+        udev.powered_off.retain(|head| head != &output);
+    }
     info!(?crtc, output = %output.name(), "disabling head");
 
     // The Output and its controls survive disable/enable. Report the reset
@@ -1535,17 +1706,12 @@ fn remove_head(state: &mut MindeState, node: DrmNode, crtc: crtc::Handle) {
     state.output_management_remove_output(&entry.output);
 }
 
-fn device_changed(state: &mut MindeState, node: DrmNode) {
-    let has_device = state
-        .udev_data
-        .as_ref()
-        .map(|u| u.devices.contains_key(&node))
-        .unwrap_or(false);
-    if !has_device {
-        return;
-    }
-    // The kernel reported a change: detect displays and modes again.
-    scan_connectors(state, node, ConnectorProbe::Forced);
+/// The udev event still carries the device number after its sysfs entry is gone.
+fn registered_node<T>(devices: &HashMap<DrmNode, T>, device_id: libc::dev_t) -> Option<DrmNode> {
+    devices
+        .keys()
+        .find(|node| node.dev_id() == device_id)
+        .copied()
 }
 
 fn device_removed(state: &mut MindeState, node: DrmNode) {
@@ -1693,7 +1859,8 @@ impl MindeState {
                 .and_then(|udev| udev.devices.get_mut(&node))
                 .and_then(|device| device.heads.get_mut(&crtc))
                 .is_some_and(|entry| {
-                    entry.enabled()
+                    entry.gamma_reapply
+                        && entry.enabled()
                         && entry.power == PowerState::On
                         && entry.surface.as_ref().is_some_and(|surface| {
                             !surface
@@ -1747,65 +1914,87 @@ impl MindeState {
     /// overlays, output configuration, queued captures. Wakes winit through its
     /// coalescing ping source.
     pub fn schedule_redraw(&mut self) {
-        self.schedule_redraw_where(|_, _| true);
+        self.schedule_redraw_targets(RedrawTargets::All);
     }
 
     /// Like [`schedule_redraw`](Self::schedule_redraw), but only for the
     /// outputs whose geometry contains one of `points` -- the pointer's old
     /// and new location on motion, or its location on a cursor image change.
     pub fn schedule_redraw_at(&mut self, points: &[Point<f64, Logical>]) {
-        self.schedule_redraw_where(|_, geo| points.iter().any(|p| geo.to_f64().contains(*p)));
+        self.schedule_redraw_targets(RedrawTargets::Cursor(points));
     }
 
     /// A content commit can affect only its current and previous outputs.
     /// Do not wake the nested backend for an empty (hidden) surface footprint.
     pub(crate) fn schedule_redraw_outputs(&mut self, outputs: &[Output]) {
         if !outputs.is_empty() {
-            self.schedule_redraw_where(|output, _| outputs.contains(output));
+            self.schedule_redraw_targets(RedrawTargets::Outputs(outputs));
         }
     }
 
-    fn schedule_redraw_where(
-        &mut self,
-        mut wanted: impl FnMut(&Output, smithay::utils::Rectangle<i32, Logical>) -> bool,
-    ) {
-        if let Some(ping) = &self.winit_redraw_ping {
-            ping.ping();
+    fn schedule_redraw_targets(&mut self, targets: RedrawTargets<'_>) {
+        if let Some((output, ping)) = &self.winit_redraw_ping {
+            let wake = match targets {
+                RedrawTargets::All => true,
+                RedrawTargets::Outputs(outputs) => outputs.contains(output),
+                // The host paints the unlocked pointer. Move grabs and
+                // surface commits schedule their own desktop damage.
+                RedrawTargets::Cursor(_) => {
+                    self.locked
+                        || self
+                            .pending_captures
+                            .for_output(output)
+                            .iter()
+                            .any(|c| c.draw_cursor)
+                }
+            };
+            if wake {
+                ping.ping();
+            }
         }
         let Some(udev) = self.udev_data.as_mut() else {
             return;
         };
         let paused = udev.paused;
-        let mut to_schedule = Vec::new();
-        for (node, device) in udev.devices.iter_mut() {
-            for (crtc, entry) in device.heads.iter_mut() {
+        for (&node, device) in &mut udev.devices {
+            for (&crtc, entry) in &mut device.heads {
+                // A live surface belongs to a mapped, powered-on head with
+                // a mode. Only point selection needs the actual rectangle.
                 let Some(surface) = entry.surface.as_mut() else {
                     continue;
                 };
-                let Some(geo) = self.space.output_geometry(&entry.output) else {
-                    continue;
-                };
-                if !wanted(&entry.output, geo) {
-                    continue;
-                }
-                surface.dirty = true;
-                if !paused && matches!(surface.redraw, RedrawState::Idle) {
-                    surface.redraw = RedrawState::Scheduled;
-                    to_schedule.push((*node, *crtc));
+                if targets.includes(&entry.output, || self.space.output_geometry(&entry.output))
+                    && surface
+                        .redraw
+                        .request(&mut surface.dirty, paused, |deadline| {
+                            Self::arm_redraw_timer(&self.handle, node, crtc, deadline)
+                        })
+                {
+                    self.handle.insert_idle(move |state| {
+                        if state
+                            .output_surface_mut(node, crtc)
+                            .is_some_and(|surface| matches!(surface.redraw, RedrawState::Scheduled))
+                        {
+                            state.render_now(node, crtc);
+                        }
+                    });
                 }
             }
         }
-        for (node, crtc) in to_schedule {
-            self.handle.insert_idle(move |state| {
-                let scheduled = state
-                    .output_surface_mut(node, crtc)
-                    .map(|surface| matches!(surface.redraw, RedrawState::Scheduled))
-                    .unwrap_or(false);
-                if scheduled {
-                    state.render_now(node, crtc);
-                }
-            });
-        }
+    }
+
+    fn arm_redraw_timer(
+        handle: &smithay::reexports::calloop::LoopHandle<'_, Self>,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        deadline: Instant,
+    ) -> Option<RegistrationToken> {
+        handle
+            .insert_source(Timer::from_deadline(deadline), move |_, _, state| {
+                state.redraw_timer_fired(node, crtc);
+                TimeoutAction::Drop
+            })
+            .ok()
     }
 
     /// Watchdog: a queued frame's vblank never arrived. Treat it as done so
@@ -1840,6 +2029,13 @@ impl MindeState {
         if surface.dirty {
             self.render_now(node, crtc);
         }
+    }
+
+    /// wlr advertises a single fixed format when the primary renderer is available.
+    pub(crate) fn dmabuf_capture_available(&mut self) -> bool {
+        self.udev_data
+            .as_mut()
+            .is_some_and(|udev| udev.gpus.single_renderer(&udev.primary_gpu).is_ok())
     }
 
     /// Dmabuf capture constraints for `ext-image-copy-capture-v1`: the
@@ -1919,6 +2115,7 @@ impl MindeState {
         if !on {
             info!(?crtc, output = %output.name(), "powering head off");
             entry.power = PowerState::Off;
+            udev.powered_off.push(output.clone());
             // Cancel any pending watchdog/rate-limit timer, then release
             // the CRTC (Drop for DrmOutput); with no surface the damage
             // loop simply stays idle for this head.
@@ -1966,22 +2163,9 @@ impl MindeState {
         {
             entry.power = PowerState::On;
         }
+        udev.powered_off.retain(|head| head != output);
         self.render_now(node, crtc);
         Ok(())
-    }
-
-    /// Whether the udev head for `output` is powered on. `None` if the
-    /// output is not a udev head.
-    pub(crate) fn udev_output_power(&self, output: &Output) -> Option<bool> {
-        let (node, crtc) = self.udev_head_for_output(output)?;
-        let entry = self
-            .udev_data
-            .as_ref()?
-            .devices
-            .get(&node)?
-            .heads
-            .get(&crtc)?;
-        Some(entry.power == PowerState::On)
     }
 
     /// The udev backend's `backend_realize_head`: enables or disables the
@@ -2259,8 +2443,8 @@ impl MindeState {
     }
 
     /// Renders one output now and arms the follow-up: the vblank (plus a
-    /// watchdog) when a frame was queued, a refresh-interval timer when
-    /// nothing changed, or a bounded retry timer after a render failure.
+    /// watchdog) when a frame was queued, a refresh-interval cooldown
+    /// when nothing changed, or a bounded retry timer after a render failure.
     /// Paused sessions keep their damage until resume forces a new render.
     fn render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let handle = self.handle.clone();
@@ -2284,7 +2468,7 @@ impl MindeState {
         let interval = refresh_interval(&output);
 
         let started = std::time::Instant::now();
-        let captures = self.pending_captures.len();
+        let captures = self.pending_captures.for_output(&output).len();
         let rendered = self.render_surface(node, crtc);
         crate::timing::record_with(crate::timing::Probe::Render, started, || {
             let outcome = match &rendered {
@@ -2331,14 +2515,13 @@ impl MindeState {
                 })
                 .ok()
                 .map(|watchdog| RedrawState::WaitingForVblank { watchdog })
-        } else {
-            handle
-                .insert_source(Timer::from_duration(delay), move |_, _, state| {
-                    state.redraw_timer_fired(node, crtc);
-                    TimeoutAction::Drop
-                })
-                .ok()
+        } else if surface.dirty {
+            Self::arm_redraw_timer(&handle, node, crtc, Instant::now() + delay)
                 .map(|token| RedrawState::WaitingForTimer { token })
+        } else {
+            Some(RedrawState::Cooldown {
+                until: Instant::now() + delay,
+            })
         };
         // A failed timer insert leaves the loop idle; the next dirtying
         // event restarts it.
@@ -2466,19 +2649,22 @@ impl MindeState {
                 .as_ref()
                 .and_then(|w| self.space.element_geometry(w))
         });
-        let all_elements = crate::handlers::screencopy::output_scene_elements(
-            &mut renderer,
-            &output,
+        let desktop = crate::handlers::screencopy::OutputScene {
+            output: &output,
             output_geo,
-            (0, 0).into(),
             scale,
-            &self.space,
-            Some((&mut self.cursor_state, self.pointer_location)),
-            self.message.as_ref().filter(|_| message_here),
-            &self.overlays,
+            fullscreen: crate::state::output_has_fullscreen(&self.space, output_geo),
+            space: &self.space,
+            message: self.message.as_ref().filter(|_| message_here),
+            overlays: &self.overlays,
             focus,
-            self.border_color,
-            &self.appearance,
+            border_color: self.border_color,
+            appearance: &self.appearance,
+        };
+        let elements = desktop.elements(
+            &mut renderer,
+            None,
+            Some((&mut self.cursor_state, self.pointer_location)),
             &mut output_surface.border_buffers,
         );
 
@@ -2486,7 +2672,7 @@ impl MindeState {
             .drm_output
             .render_frame(
                 &mut renderer,
-                &all_elements,
+                elements.view(true),
                 self.appearance.background,
                 FrameFlags::DEFAULT,
             )
@@ -2500,64 +2686,28 @@ impl MindeState {
                 _ => SwapBuffersError::AlreadySwapped,
             })?;
 
-        // wp-presentation-time: collect the feedback owed to every surface
-        // scanned out on this output. `update_surface_primary_scanout_output`
-        // records which output each surface landed on (needed by
-        // `surface_primary_scanout_output`), and the render report flags
-        // zero-copy scanout. The feedback rides along as the queued frame's
-        // user-data and is delivered on the matching vblank in `frame_finish`.
-        // `output_scene_elements` released its layer-map guard; open one here
-        // for the feedback and frame-callback walks (a second guard on the
-        // same output panics -- see the frame-callback NOTE below).
+        // The feedback walk visits the window/layer tree and its popups.
+        // Select each surface's primary output while collecting its feedback.
         let layer_map = smithay::desktop::layer_map_for_output(&output);
         let mut presentation_feedback = OutputPresentationFeedback::new(&output);
-        // Use the cached membership directly: querying outputs_for_element
-        // for each window repeatedly scans Space and allocates a Vec.
+        let primary = |surface: &_, states: &_| {
+            update_surface_primary_scanout_output(
+                surface,
+                &output,
+                states,
+                None,
+                &render_result.states,
+                default_primary_scanout_output_compare,
+            )
+        };
+        let flags = |surface: &_, _: &_| {
+            surface_presentation_feedback_flags_from_states(surface, None, &render_result.states)
+        };
         for window in self.space.elements_for_output(&output) {
-            window.with_surfaces(|surface, states| {
-                update_surface_primary_scanout_output(
-                    surface,
-                    &output,
-                    states,
-                    None,
-                    &render_result.states,
-                    default_primary_scanout_output_compare,
-                );
-            });
-            window.take_presentation_feedback(
-                &mut presentation_feedback,
-                surface_primary_scanout_output,
-                |surface, _| {
-                    surface_presentation_feedback_flags_from_states(
-                        surface,
-                        None,
-                        &render_result.states,
-                    )
-                },
-            );
+            window.take_presentation_feedback(&mut presentation_feedback, primary, flags);
         }
-        for layer_surface in layer_map.layers() {
-            layer_surface.with_surfaces(|surface, states| {
-                update_surface_primary_scanout_output(
-                    surface,
-                    &output,
-                    states,
-                    None,
-                    &render_result.states,
-                    default_primary_scanout_output_compare,
-                );
-            });
-            layer_surface.take_presentation_feedback(
-                &mut presentation_feedback,
-                surface_primary_scanout_output,
-                |surface, _| {
-                    surface_presentation_feedback_flags_from_states(
-                        surface,
-                        None,
-                        &render_result.states,
-                    )
-                },
-            );
+        for layer in layer_map.layers() {
+            layer.take_presentation_feedback(&mut presentation_feedback, primary, flags);
         }
 
         let queued = !render_result.is_empty;
@@ -2579,7 +2729,7 @@ impl MindeState {
 
         // Only the selected rendering output services parked windows.
         let now = self.start_time.elapsed();
-        if frame_callbacks.send_visible(&output, now) {
+        if frame_callbacks.send_visible(&output, now, &self.parked_frames) {
             self.parked_frames.schedule(&self.handle, now);
         }
         // Layer surfaces need frame callbacks too, or clients like fuzzel
@@ -2597,34 +2747,24 @@ impl MindeState {
                 |_, _| Some(output.clone()),
             );
         }
-        self.space.refresh();
-        self.popups.cleanup();
-
-        // Satisfy any queued screen-capture frames for this output. Drop the
-        // layer_map guard first: `output_scene_elements` re-opens it, and two
-        // live guards on the same output's RefCell panic (see the frame-
-        // callback NOTE above).
+        // A translated capture assembles layers again. Release the RefCell
+        // guard before dispatching it.
         drop(layer_map);
-        if !self.pending_captures.is_empty() {
+        if !self.pending_captures.for_output(&output).is_empty() {
             let time = Clock::<Monotonic>::new().now();
             crate::handlers::screencopy::satisfy_output_captures(
                 &mut renderer,
-                &output,
-                output_geo,
-                scale,
+                &desktop,
+                &elements,
                 time,
                 &mut self.pending_captures,
                 &mut self.capture_cache,
-                &self.space,
                 &mut self.cursor_state,
                 self.pointer_location,
-                self.message.as_ref().filter(|_| message_here),
-                &self.overlays,
-                focus,
-                self.border_color,
-                &self.appearance,
             );
         }
+        self.space.refresh();
+        self.popups.cleanup();
 
         let _ = self.display_handle.flush_clients();
 
@@ -2633,10 +2773,16 @@ impl MindeState {
 }
 
 #[cfg(test)]
+#[path = "udev/probe_tests.rs"]
+mod probe_tests;
+#[cfg(test)]
+mod scheduler_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn monitor() -> Output {
+    pub(super) fn monitor() -> Output {
         Output::new(
             "DP-1".into(),
             PhysicalProperties {
@@ -2647,6 +2793,217 @@ mod tests {
                 serial_number: "1".into(),
             },
         )
+    }
+
+    #[test]
+    fn fused_feedback_selects_the_same_surfaces_and_zero_copy_flags() {
+        use crate::frame_callbacks::tests::TestSurfaceTree;
+        use smithay::{
+            backend::renderer::element::{
+                RenderElementPresentationState as Stage, RenderElementState, RenderElementStates,
+            },
+            desktop::utils::{
+                surface_primary_scanout_output, take_presentation_feedback_surface_tree,
+                with_surfaces_surface_tree,
+            },
+        };
+        let trees = [TestSurfaceTree::new(), TestSurfaceTree::new()];
+        let heads = [monitor(), monitor()];
+        for head in &heads {
+            head.change_current_state(Some(wl(200, 150, 60_000)), None, None, None);
+        }
+        // Move the direct scanout from A to B, then occlude the tree on A.
+        for (head, areas) in [
+            (&heads[0], [100, 12, 0]),
+            (&heads[1], [400, 0, 3]),
+            (&heads[0], [0, 0, 0]),
+        ] {
+            let [legacy, fused] = std::array::from_fn(|variant| {
+                let tree = &trees[variant];
+                let mut states = RenderElementStates::default();
+                for (surface, area) in tree.surfaces.iter().zip(areas) {
+                    if area != 0 {
+                        states.states.insert(
+                            surface.into(),
+                            RenderElementState {
+                                visible_area: area,
+                                presentation_state: if area >= 100 {
+                                    Stage::ZeroCopy
+                                } else {
+                                    Stage::Rendering { reason: None }
+                                },
+                                needs_capture: false,
+                            },
+                        );
+                    }
+                }
+                let root = &tree.surfaces[0];
+                let primary = |surface: &_, data: &_| {
+                    update_surface_primary_scanout_output(
+                        surface,
+                        head,
+                        data,
+                        None,
+                        &states,
+                        default_primary_scanout_output_compare,
+                    )
+                };
+                let visits = std::cell::Cell::new(0);
+                if variant == 0 {
+                    with_surfaces_surface_tree(root, |surface, data| {
+                        visits.set(visits.get() + 1);
+                        primary(surface, data);
+                    });
+                }
+                let mut selected = Vec::new();
+                let mut flags = Vec::new();
+                take_presentation_feedback_surface_tree(
+                    root,
+                    &mut OutputPresentationFeedback::new(head),
+                    |surface, data| {
+                        visits.set(visits.get() + 1);
+                        let output = if variant == 0 {
+                            surface_primary_scanout_output(surface, data)
+                        } else {
+                            primary(surface, data)
+                        };
+                        selected.push(output.clone());
+                        output
+                    },
+                    |surface, _| {
+                        let kind =
+                            surface_presentation_feedback_flags_from_states(surface, None, &states);
+                        flags.push((
+                            tree.surfaces.iter().position(|s| s == surface).unwrap(),
+                            kind,
+                        ));
+                        kind
+                    },
+                );
+                (selected, flags, visits.get())
+            });
+            assert_eq!(legacy.0, fused.0);
+            assert_eq!(legacy.1, fused.1);
+            assert_eq!((legacy.2, fused.2), (6, 3));
+        }
+    }
+
+    struct CaptureReplay {
+        space: smithay::desktop::Space<smithay::desktop::Window>,
+        outputs: [Output; 3],
+    }
+
+    impl CaptureReplay {
+        fn new() -> Self {
+            let mut space = smithay::desktop::Space::default();
+            let outputs = std::array::from_fn(|i| {
+                let output = monitor();
+                output.change_current_state(Some(wl(200, 150, 60_000)), None, None, None);
+                space.map_output(&output, (200 * i as i32, 0));
+                output
+            });
+            Self { space, outputs }
+        }
+
+        // One recording request per dispatch, and one independent commit
+        // on the second head in the middle of the recording.
+        fn run(&self, targeted: bool) -> ([usize; 3], usize) {
+            let mut attempts = [0; 3];
+            let mut geometry_reads = 0;
+            for frame in 0..1000 {
+                let mut states = [RedrawState::Idle, RedrawState::Idle, RedrawState::Idle];
+                let mut dirty = [false; 3];
+                let mut schedule = |targets: RedrawTargets<'_>| {
+                    for (i, output) in self.outputs.iter().enumerate() {
+                        let mut geometry = || {
+                            geometry_reads += 1;
+                            self.space.output_geometry(output)
+                        };
+                        let selected = if targeted {
+                            targets.includes(output, geometry)
+                        } else {
+                            // The old scheduler fetched every head's geometry
+                            // before consulting the all/explicit predicate.
+                            geometry().is_some()
+                                && match targets {
+                                    RedrawTargets::All => true,
+                                    RedrawTargets::Outputs(outputs) => outputs.contains(output),
+                                    RedrawTargets::Cursor(_) => unreachable!(),
+                                }
+                        };
+                        if selected && states[i].request(&mut dirty[i], false, |_| unreachable!()) {
+                            attempts[i] += 1;
+                        }
+                    }
+                };
+                schedule(if targeted {
+                    RedrawTargets::Outputs(std::slice::from_ref(&self.outputs[0]))
+                } else {
+                    RedrawTargets::All
+                });
+                if frame == 500 {
+                    schedule(RedrawTargets::Outputs(std::slice::from_ref(
+                        &self.outputs[1],
+                    )));
+                }
+            }
+            (attempts, geometry_reads)
+        }
+    }
+
+    #[test]
+    fn capture_targeting_preserves_independent_damage_and_coalesces_pending_flips() {
+        let replay = CaptureReplay::new();
+        assert_eq!(replay.run(false), ([1000, 1000, 1000], 3003));
+        assert_eq!(replay.run(true), ([1000, 1, 0], 0));
+
+        // Parked/disabled heads have no OutputSurface. For a live target
+        // already awaiting vblank, preserve the flip and just mark it dirty.
+        let event_loop = EventLoop::<()>::try_new().unwrap();
+        let watchdog = event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(1)), |_, _, _| {
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        let mut state = RedrawState::WaitingForVblank { watchdog };
+        let mut dirty = false;
+        assert!(!state.request(&mut dirty, false, |_| unreachable!()));
+        assert!(dirty);
+        assert_eq!(state.finish_vblank(), Some(watchdog));
+    }
+
+    #[test]
+    #[ignore = "GPU-free capture scheduling benchmark"]
+    fn measure_capture_scheduling() {
+        let replay = CaptureReplay::new();
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for variant in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                let (attempts, reads) = std::hint::black_box(&replay).run(variant == 1);
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(
+                    (attempts, reads),
+                    if variant == 0 {
+                        ([1000, 1000, 1000], 3003)
+                    } else {
+                        ([1000, 1, 0], 0)
+                    }
+                );
+                if round >= 2 {
+                    samples[variant].push(elapsed);
+                }
+            }
+        }
+        let median = samples.map(|mut ns| {
+            ns.sort_unstable();
+            (ns[4] + ns[5]) as f64 / 2000.0
+        });
+        eprintln!(
+            "capture scheduling, 1000 requests + 1 independent commit, median µs/batch: {:.2} -> {:.2}, render attempts 3000 -> 1001, geometry reads 3003 -> 0",
+            median[0], median[1]
+        );
     }
 
     #[test]
@@ -2678,6 +3035,51 @@ mod tests {
         assert_eq!(output.current_mode(), None);
         assert_eq!(output.preferred_mode(), None);
         assert!(output.modes().is_empty());
+    }
+
+    #[test]
+    #[ignore = "GPU-free unchanged connector mode benchmark"]
+    fn benchmark_unchanged_connector_modes() {
+        let modes: Vec<_> = (0..32).map(|i| wl(1920, 1080, 60_000 + i)).collect();
+        let preferred = Some(modes[0]);
+        let output = monitor();
+        assert!(set_connector_modes(&output, &modes, preferred));
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for path in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                for _ in 0..500 {
+                    let advertised = std::hint::black_box(modes.as_slice());
+                    if path == 0 {
+                        let old = output.modes();
+                        std::hint::black_box(
+                            old.len() != advertised.len()
+                                || old.iter().any(|m| !advertised.contains(m))
+                                || output.preferred_mode() != preferred,
+                        );
+                        for m in old {
+                            if !advertised.contains(&m) {
+                                output.delete_mode(m);
+                            }
+                        }
+                        for m in advertised {
+                            output.add_mode(*m);
+                        }
+                        output.set_preferred(modes[0]);
+                    } else {
+                        std::hint::black_box(set_connector_modes(&output, advertised, preferred));
+                    }
+                }
+                if round >= 2 {
+                    times[path].push(start.elapsed().as_nanos() / 500);
+                }
+            }
+        }
+        let [before, after] = times.map(|mut t| {
+            t.sort_unstable();
+            (t[4] + t[5]) / 2
+        });
+        eprintln!("unchanged 32-mode scan: mode write calls 33->0, median ns {before}->{after}");
     }
 
     #[test]
@@ -2725,6 +3127,23 @@ mod tests {
         let mut replacement = physical.clone();
         replacement.subpixel = Subpixel::HorizontalRgb;
         assert!(!same_monitor(&output, &replacement, Some(&edid)));
+    }
+
+    #[test]
+    #[ignore = "requires a DRM node to seed the registry"]
+    fn removal_uses_only_the_registered_device_number() {
+        let node = std::fs::read_dir("/dev/dri")
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("card"))
+            .find_map(|entry| DrmNode::from_path(entry.path()).ok())
+            .unwrap();
+        let mut devices = HashMap::from([(node, ())]);
+        let saved = registered_node(&devices, node.dev_id()).unwrap();
+        assert_eq!(saved, node);
+        assert!(registered_node(&devices, node.dev_id() + 1).is_none());
+        devices.remove(&saved);
+        assert!(registered_node(&devices, node.dev_id()).is_none());
     }
 
     #[test]
@@ -2909,7 +3328,7 @@ mod tests {
         assert_eq!(calls, 0, "a completed flip must cancel its watchdog");
     }
 
-    fn wl(w: i32, h: i32, refresh: i32) -> WlMode {
+    pub(super) fn wl(w: i32, h: i32, refresh: i32) -> WlMode {
         WlMode {
             size: (w, h).into(),
             refresh,

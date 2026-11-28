@@ -34,6 +34,9 @@
                              (if dialog? '((dialog . #t)) '())))))
     (unless (valid-matcher? matcher)
       (error "placement requires a nonempty #:app-id or #:title, or #:dialog? #t"))
+    ;; Exact app IDs become hash keys. Legacy matchers also match app IDs.
+    (let ((app (or (assq 'app-id matcher) (assq 'legacy matcher))))
+      (when app (set-cdr! app (string-copy (cdr app)))))
     matcher))
 
 (define (valid-rule-fields? rule)
@@ -50,12 +53,15 @@
 
 (define (normalize-placement-rules rules)
   ;; Canonical matcher order makes equivalent hand-written rules deduplicate.
-  (delete-duplicates
-   (map (lambda (rule)
-          (cons (filter-map (lambda (key) (assq key (car rule)))
-                            '(app-id title dialog legacy))
-                (cdr rule)))
-        rules)))
+  (let ((seen (make-hash-table)))
+    (filter-map
+     (lambda (rule)
+       (let ((canonical (cons (filter-map (lambda (key) (assq key (car rule)))
+                                          '(app-id title dialog legacy))
+                              (cdr rule))))
+         (and (not (hash-ref seen canonical))
+              (begin (hash-set! seen canonical #t) canonical))))
+     rules)))
 
 (define (migrate-placement-rules version rules)
   (unless (and (= version 1) (list? rules)
@@ -112,20 +118,85 @@ Keeps duplicates so diagnostics refer to the original file's rule positions."
                 (or (not title)
                     (and other-title (string-contains other-title title))))))))
 
+(define (shadow-index rules end rule)
+  (let ((locked? (list-ref rule 4)))
+    (let loop ((rest rules) (index 1))
+      (and (not (eq? rest end))
+           (let ((prior (car rest)))
+             (if (and (or (not locked?) (list-ref prior 4))
+                      (matcher-covers? (car prior) (car rule)))
+                 index
+                 (loop (cdr rest) (+ index 1))))))))
+
+(define (shadow-warning index prior)
+  (format #f "placement rule ~a is shadowed for initial placement by earlier rule ~a"
+          index prior))
+
+(define (appended-rule-warning rules rule)
+  (let ((prior (shadow-index rules '() rule)))
+    (and prior (shadow-warning (+ 1 (length rules)) prior))))
+
 (define (placement-rule-warnings rules)
   "Returns diagnostics for rules shadowed during initial placement.
 Unlocked earlier rules do not shadow locked rules at map time."
-  (let loop ((remaining rules) (earlier '()) (index 1) (warnings '()))
-    (if (null? remaining) (reverse warnings)
-        (let* ((rule (car remaining))
-               (shadow (find (lambda (entry)
-                               (let ((prior (cdr entry)))
-                                 (and (or (list-ref prior 4) (not (list-ref rule 4)))
-                                      (matcher-covers? (car prior) (car rule)))))
-                             earlier)))
-          (loop (cdr remaining) (append earlier (list (cons index rule)))
-                (+ index 1)
-                (if shadow
-                    (cons (format #f "placement rule ~a is shadowed for initial placement by earlier rule ~a"
-                                  index (car shadow)) warnings)
+  (let loop ((rest rules) (index 1) (warnings '()))
+    (if (null? rest) (reverse warnings)
+        (let ((prior (shadow-index rules rest (car rest))))
+          (loop (cdr rest) (+ index 1)
+                (if prior (cons (shadow-warning index prior) warnings)
                     warnings))))))
+
+;; ---------------------------------------------------------------------
+;; Private ordered rule index for map-time matching. Each entry carries
+;; its original position and pre-extracted matcher fields. Rules with an
+;; exact app-id are indexed by it; title-only and legacy rules are always
+;; candidates. Merging both candidate lists by position preserves
+;; first-match order: an indexed rule for another app-id cannot match.
+;; ---------------------------------------------------------------------
+
+(define (compile-placement-rules rules)
+  (let ((by-app (make-hash-table)))
+    (let loop ((rest rules) (position 0) (others '()))
+      (if (null? rest)
+          (begin
+            (hash-for-each (lambda (app entries) (hash-set! by-app app (reverse! entries)))
+                           by-app)
+            (cons by-app (reverse! others)))
+          (let* ((rule (car rest)) (matcher (car rule))
+                 (legacy (assq-ref matcher 'legacy))
+                 (app (assq-ref matcher 'app-id))
+                 (entry (vector position rule legacy app (assq-ref matcher 'title))))
+            (if (and app (not legacy))
+                (begin
+                  (hash-set! by-app app (cons entry (hash-ref by-app app '())))
+                  (loop (cdr rest) (+ position 1) others))
+                (loop (cdr rest) (+ position 1) (cons entry others))))))))
+
+(define (compiled-rule-matches? entry title app-id)
+  ;; placement-rule-matches? on pre-extracted fields.
+  (let ((legacy (vector-ref entry 2))
+        (app (vector-ref entry 3))
+        (text (vector-ref entry 4)))
+    (if legacy
+        (if (nonempty-text? app-id) (string=? app-id legacy)
+            (and (string? title) (string-contains title legacy) #t))
+        (and (or (not app) (and (string? app-id) (string=? app-id app)))
+             (or (not text) (and (string? title) (string-contains title text) #t))))))
+
+(define (find-compiled-placement-rule index accept? title app-id)
+  "Returns the first rule, in original order, that matches TITLE and
+APP-ID and satisfies ACCEPT?, or #f."
+  (define (try entry)
+    (and (compiled-rule-matches? entry title app-id)
+         (accept? (vector-ref entry 1))
+         (vector-ref entry 1)))
+  (let loop ((indexed (if (string? app-id) (hash-ref (car index) app-id '()) '()))
+             (others (cdr index)))
+    (cond
+     ((null? indexed)
+      (any try others))
+     ((or (null? others)
+          (< (vector-ref (car indexed) 0) (vector-ref (car others) 0)))
+      (or (try (car indexed)) (loop (cdr indexed) others)))
+     (else
+      (or (try (car others)) (loop indexed (cdr others)))))))

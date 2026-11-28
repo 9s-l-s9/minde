@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+
+script_dir=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+for native in "$script_dir/mindectl-ipc" "$script_dir/mindectl" \
+              "$script_dir/../target/release/mindectl-ipc" \
+              "$script_dir/../target/debug/mindectl-ipc"; do
+    if [ -f "$native" ] && [ -x "$native" ]; then
+        if [ "$native" = "$script_dir/mindectl" ]; then
+            [ "$(od -An -N4 -tx1 "$native" | tr -d ' \n')" = 7f454c46 ] || continue
+        fi
+        exec env MINDE_ENTRYPOINT=minde-browser "$native" "$@"
+    fi
+done
+echo "minde-browser: cannot locate mindectl-ipc" >&2
+exit 127

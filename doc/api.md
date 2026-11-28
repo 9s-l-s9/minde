@@ -256,9 +256,9 @@ region. Without this option, selectors search all levels and `tree` displays
 six levels below its root. A traversal exceeding 4096 objects returns an
 error. Use `mindectl a11y --help` for the command list.
 
-The controller resolves the application's process ID and window title. A separate
-helper queries the session accessibility bus, so a slow application does not
-block the compositor's event loop. Selectors match exact accessible names and
+The native controller resolves the application's process ID and window title,
+then queries the session accessibility bus directly. A slow application does
+not block the compositor's event loop. Selectors match exact accessible names and
 roles. An ambiguous match fails before the helper acts. Selection, text edits
 and button presses use the widget's own interfaces, independently of keyboard
 focus. After an action opens or closes a dialog, resolve the new window ID and
@@ -269,8 +269,7 @@ and depth. Find reports window-relative bounds when the toolkit supplies them. A
 Check the resulting application state when completion matters.
 
 The session needs a working AT-SPI bus and a toolkit that exports accessible
-objects. When running from a source checkout, the helper also needs Python
-with PyGObject and the Atspi 2.0 introspection data. For GTK3, check that `NO_AT_BRIDGE` is unset. Custom-drawn diagram
+objects. For GTK3, check that `NO_AT_BRIDGE` is unset. Custom-drawn diagram
 canvases may expose only a single object. Use the compositor's screenshot and
 pointer facilities for those regions. The headless GTK3 integration test and
 its Guix invocation are in [tests/a11y-e2e.sh](../tests/a11y-e2e.sh).

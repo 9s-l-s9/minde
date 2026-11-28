@@ -356,12 +356,7 @@ same action belong to one modal operation and may transition without cleanup."
                    (else
                     (format #f "~a is not bound in the prefix map" spec))))))))
 
-(define (wm-handle-key mods-bitmask keysym keysym-name . rest)
-  "Called from Rust on every key press (4th argument: the UTF-8 text the
-key produces under the active keymap, empty for Return/BackSpace/...).
-Returns #t if the key was consumed (and should not be forwarded to the
-focused client), #f otherwise."
-  (define utf8 (if (pair? rest) (car rest) ""))
+(define (handle-key-press mods-bitmask keysym-name utf8)
   (cond
    ;; describe-key armed: report on the next real key instead of
    ;; dispatching it.
@@ -382,6 +377,19 @@ focused client), #f otherwise."
         #f
         (menu-handle-key! mods-bitmask keysym-name utf8)))
    (else (dispatch-key mods-bitmask keysym-name))))
+
+(define wm-handle-key
+  (case-lambda
+    ((mods-bitmask keysym keysym-name utf8)
+     (handle-key-press mods-bitmask keysym-name utf8))
+    ((mods-bitmask keysym keysym-name . rest)
+     (handle-key-press mods-bitmask keysym-name (if (pair? rest) (car rest) "")))))
+
+(set-procedure-property! wm-handle-key 'documentation
+  "Called from Rust on every key press (4th argument: the UTF-8 text the
+key produces under the active keymap, empty for Return/BackSpace/...).
+Returns #t if the key was consumed (and should not be forwarded to the
+focused client), #f otherwise.")
 
 (define (dispatch-key mods-bitmask keysym-name)
   (if (hash-table? %key-state)
@@ -480,8 +488,11 @@ focused client), #f otherwise."
               #t)
              ;; Per-app remapped keys (StumpWM define-remapped-keys): a
              ;; key headed for the client may translate to a different
-             ;; synthesized key for this app-id.
-             ((and (not (modifier-keysym? keysym-name))
+             ;; synthesized key for this app-id. Read the live rule state
+             ;; before building the notation expected by remap-target.
+             ((and (@@ (minde compositor frames) %remapped-keys-on)
+                   (pair? (@@ (minde compositor frames) %remapped-keys))
+                   (not (modifier-keysym? keysym-name))
                    (remap-target (key-spec mods-bitmask keysym-name)))
               => (lambda (target)
                    (send-key target)
@@ -797,22 +808,29 @@ unbound-variable path."
 (define %path-commands #f)
 (define (path-commands)
   (unless %path-commands
-    (set! %path-commands
-          (sort
-           (delete-duplicates
-            (append-map
-             (lambda (dir)
-               (catch #t
-                 (lambda ()
-                   (let ((d (opendir dir)))
-                     (let loop ((acc '()))
-                       (let ((e (readdir d)))
-                         (if (eof-object? e)
-                             (begin (closedir d) acc)
-                             (loop (if (member e '("." "..")) acc (cons e acc))))))))
-                 (lambda _ '())))
-             (string-split (or (getenv "PATH") "") #\:)))
-           string<?)))
+    (let ((seen (make-hash-table)))
+      (for-each
+       (lambda (dir)
+         (let ((entries (catch #t
+                          (lambda ()
+                            (let ((stream (opendir dir)))
+                              (dynamic-wind
+                                (lambda () #t)
+                                (lambda ()
+                                  (let loop ((entries '()))
+                                    (let ((entry (readdir stream)))
+                                      (if (eof-object? entry)
+                                          entries
+                                          (loop (cons entry entries))))))
+                                (lambda () (closedir stream)))))
+                          (lambda _ '()))))
+           (for-each (lambda (entry)
+                       (unless (or (string=? entry ".") (string=? entry ".."))
+                         (hash-set! seen entry #t)))
+                     entries)))
+       (string-split (or (getenv "PATH") "") #\:))
+      (set! %path-commands (sort! (hash-map->list (lambda (name _) name) seen)
+                                  string<?))))
   %path-commands)
 
 (define (run-prompt!)
@@ -859,16 +877,14 @@ unbound-variable path."
         (select-from-menu items focus-window-by-id! #:prompt "frame windows:"))))
 
 (define (windowlist-by-class!)
-  (let* ((ids (sort (all-window-ids)
-                    (lambda (a b)
-                      (string<? (or (window-app-id a) "?")
-                                (or (window-app-id b) "?")))))
-         (items (map (lambda (id)
-                       (cons (format #f "~a | ~a"
-                                     (or (window-app-id id) "?")
-                                     (window-title id))
-                             id))
-                     ids)))
+  (let* ((classes (map (lambda (id) (cons (or (window-app-id id) "?") id))
+                       (all-window-ids)))
+         (sorted (stable-sort! classes (lambda (a b) (string<? (car a) (car b)))))
+         (items (map (lambda (entry)
+                       (let ((id (cdr entry)))
+                         (cons (format #f "~a | ~a" (car entry) (window-title id))
+                               id)))
+                     sorted)))
     (if (null? items)
         (echo "no windows")
         (select-from-menu items focus-window-by-id! #:prompt "windows by class:"))))
@@ -1372,7 +1388,7 @@ reload baseline, including globals. Call once after adding imperative bindings."
   (visit %prefix-bindings))
 
 (when (or (getenv "MINDE_FULL_KEYMAP") (getenv "MINDE_E2E_LEGACY_KEYMAP"))
-  (load-from-path "keymaps/stumpwm.scm")
+  (load-from-path "keymaps/stumpwm")
   (refresh-command-help!))
 
 (reload-configuration!)
@@ -1404,7 +1420,7 @@ reload baseline, including globals. Call once after adding imperative bindings."
 ;; file ipc-reply.scm so it can be exercised headlessly by
 ;; tests/ipc-reply-test.scm. `load` searches the load path, which already
 ;; contains the scheme/ directory (added above and via -L at startup).
-(load-from-path "ipc-reply.scm")
+(load-from-path "ipc-reply")
 
 ;; Event push socket glue: run-event-hook! (in (minde hooks)) resolves and
 ;; calls the top-level `minde-mirror-event' defined here on every firing, so
@@ -1413,14 +1429,14 @@ reload baseline, including globals. Call once after adding imperative bindings."
 ;; hook. Loaded after ipc-reply.scm because it reuses ipc-writable-datum for the
 ;; writable-data guarantee. Kept in a plain file for headless testing
 ;; (tests/event-stream-test.scm).
-(load-from-path "event-stream.scm")
+(load-from-path "event-stream")
 
 ;; Runtime API introspection: `describe-api' returns the whole control surface
 ;; (commands, public module procedures, wm-* gsubrs and event hooks) as plain
 ;; re-readable data, so an agent's first IPC call can discover what is callable
 ;; here. Kept in a plain file for headless testing and to feed the generated
 ;; doc/generated/api-catalog.scm from the same source (see api-introspect.scm).
-(load-from-path "api-introspect.scm")
+(load-from-path "api-introspect")
 
 ;; The Guile REPL server owns another thread and can race policy mutation.
 ;; Keep it solely as an explicit development escape hatch.

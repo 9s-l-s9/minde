@@ -19,7 +19,10 @@
 (define %messages '())
 (define (wm-message text . _) (set! %messages (cons text %messages)))
 (define %client-titles (make-hash-table))
-(define (wm-window-title id) (hash-ref %client-titles id))
+(define %metadata-reads 0)
+(define (wm-window-title id)
+  (set! %metadata-reads (+ %metadata-reads 1))
+  (hash-ref %client-titles id))
 
 (define (wm-place-window id x y w h)
   (hash-set! %placements id (list x y w h))
@@ -520,9 +523,71 @@
 (clear-placement-rules!)
 (add-placement-rule! #:dialog? #t #:float? #t #:group "III")
 (check-true "dialog rule alone is valid" (= 1 (length (@@ (minde groups) %placement-rules))))
+(handle-window-map! 307 "plain" "other")
+(check "a compiled dialog-only rule skips a normal window" (group-has-window? " III " 307) #f)
+(hash-set! %hints 308 '((parent . 300) (type . normal) (size . #f)))
+(handle-window-map! 308 "dialog" "other")
+(check-true "the same compiled rule routes a transient" (group-has-window? " III " 308))
 (clear-placement-rules!)
 
 ;; ---------------------------------------------------------------------
+
+(clear-placement-rules!)
+(set! %metadata-reads 0)
+(place-existing-windows!)
+(check "reapplying an empty rule list needs no metadata" %metadata-reads 0)
+(for-each (lambda (app) (add-placement-rule! #:app-id app)) '("missing-a" "missing-b"))
+(set! %metadata-reads 0)
+(place-existing-windows!)
+(check "all rule misses share one metadata read per tiled window"
+       %metadata-reads (count (lambda (id) (not (window-floating? id))) (all-window-ids)))
+
+;; The map-time rule index merges exact app-id rules with title-only and
+;; legacy rules by original position, and follows every rule-list change.
+(clear-placement-rules!)
+(add-placement-rule! #:title "ordered" #:group "III")
+(add-placement-rule! #:app-id "ordered-app" #:group "II")
+(handle-window-map! 140 "ordered title" "ordered-app")
+(check-true "an earlier title-only rule beats a later app-id rule"
+            (group-has-window? " III " 140))
+(clear-placement-rules!)
+(add-placement-rule! #:app-id "ordered-app" #:group "II")
+(add-placement-rule! #:title "ordered" #:group "III")
+(handle-window-map! 141 "ordered title" "ordered-app")
+(check-true "an earlier app-id rule beats a later title-only rule"
+            (group-has-window? " II " 141))
+(add-placement-rule! "legacy-ordered" #:group "III")
+(handle-window-map! 142 "legacy-ordered window" "")
+(check-true "a legacy rule matches the title without an app-id"
+            (group-has-window? " III " 142))
+(check-true "a lookup has populated the rule index"
+            (cdr (@@ (minde groups) %placement-rule-index)))
+(clear-placement-rules!)
+(check "clearing the rules releases the compiled index immediately"
+       (cdr (@@ (minde groups) %placement-rule-index)) #f)
+(handle-window-map! 144 "ordered title" "ordered-app")
+(check "cleared rules no longer route windows"
+       (or (group-has-window? " II " 144) (group-has-window? " III " 144)) #f)
+
+(let ((app-id (string-copy "alpha")))
+  (add-placement-rule! #:app-id app-id #:group "II")
+  (handle-window-map! 145 "warm the index" "alpha")
+  (check-true "the registered app-id routes before mutation"
+              (group-has-window? " II " 145))
+  (string-set! app-id 0 #\z)
+  (handle-window-map! 146 "original app-id" "alpha")
+  (handle-window-map! 147 "mutated app-id" "zlpha")
+  (check-true "the index still routes the original app-id after caller mutation"
+              (group-has-window? " II " 146))
+  (check "caller mutation does not register a different app-id"
+         (group-has-window? " II " 147) #f))
+
+(call-with-output-file %rules-path
+  (lambda (port) (write '(minde-placement-rules 2 ()) port)))
+(check-true "an empty placement rule file loads" (load-placement-rules!))
+(check "loading empty rules releases the compiled index immediately"
+       (cdr (@@ (minde groups) %placement-rule-index)) #f)
+(delete-file %rules-path)
 
 (if (zero? %failures)
     (begin

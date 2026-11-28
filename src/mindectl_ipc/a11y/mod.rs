@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Request-local AT-SPI client. The compositor authorizes the target, the
+//! accessibility bus supplies its tree, and neither connection survives exit.
+mod atspi;
+mod dbus;
+mod ipc;
+mod json;
+mod names;
+mod selector;
+mod snapshot;
+mod wire;
+
+use crate::{output::Output, paths};
+use json::{Parser, quote};
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+const MAX_BODY: usize = 16 << 20;
+const USAGE: &str = "usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]\n";
+const STANDALONE: &str = "usage: minde-a11y OPERATION (--window ID [--ipc-socket PATH] | --pid PID --title TITLE) [OPTIONS]\n";
+const OPS: &[&str] = &[
+    "tree", "find", "inspect", "focus", "invoke", "click", "set-text", "select", "batch",
+];
+type Res<T> = Result<T, Failure>;
+#[derive(Debug)]
+struct Failure {
+    code: &'static str,
+    message: String,
+    status: i32,
+}
+impl Failure {
+    fn new(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: msg.into(),
+            status: 1,
+        }
+    }
+    fn transport(msg: impl Into<String>) -> Self {
+        Self {
+            status: 3,
+            ..Self::new("transport", msg)
+        }
+    }
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            status: 2,
+            ..Self::new("usage", msg)
+        }
+    }
+    fn missing(label: &str) -> Self {
+        Self::new("not-found", format!("No matching {label}"))
+    }
+    fn ambiguous(label: &str) -> Self {
+        Self::new("ambiguous", format!("More than one matching {label}"))
+    }
+    fn too_large() -> Self {
+        Self::new("response-too-large", "Response exceeds size limit")
+    }
+    fn json(&self) -> String {
+        if self.code == "response-too-large" {
+            format!(
+                r#""ok": false, "error": {{"code": "response-too-large", "message": {}}}"#,
+                quote(&self.message)
+            )
+        } else {
+            format!(
+                r#""ok": false, "error": {}, "message": {}"#,
+                quote(self.code),
+                quote(&self.message)
+            )
+        }
+    }
+}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::TimedOut => Self::new("timeout", e.to_string()),
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset => Self::transport(e.to_string()),
+            _ => Self::new("atspi-error", e.to_string()),
+        }
+    }
+}
+#[derive(Default, Clone)]
+struct Options {
+    op: String,
+    depth: Option<i64>,
+    role: Option<String>,
+    name: Option<String>,
+    within_role: Option<String>,
+    within_name: Option<String>,
+    value: Option<String>,
+    action: Option<String>,
+}
+impl Options {
+    fn read_only(&self) -> bool {
+        matches!(self.op.as_str(), "tree" | "find" | "inspect")
+    }
+    fn field(&mut self, key: &str) -> Option<&mut Option<String>> {
+        match key {
+            "role" => Some(&mut self.role),
+            "name" => Some(&mut self.name),
+            "within-role" => Some(&mut self.within_role),
+            "within-name" => Some(&mut self.within_name),
+            "value" => Some(&mut self.value),
+            "action" => Some(&mut self.action),
+            _ => None,
+        }
+    }
+    fn validate(&self, target: &(u32, String)) -> Res<()> {
+        if target.0 == 0 || target.1.is_empty() || self.depth.is_some_and(|d| d < 0) {
+            return Err(Failure::new(
+                "invalid-target",
+                "Expected positive PID, window title and nonnegative depth",
+            ));
+        }
+        if !matches!(self.op.as_str(), "tree" | "batch")
+            && self.name.is_none()
+            && self.role.as_deref().unwrap_or("").is_empty()
+        {
+            return Err(Failure::new("invalid-selector", "Specify --role or --name"));
+        }
+        if self.op == "invoke" && self.action.as_deref().unwrap_or("").is_empty() {
+            return Err(Failure::new(
+                "missing-action",
+                "Specify --action with the exact advertised name",
+            ));
+        }
+        if matches!(self.op.as_str(), "select" | "set-text") && self.value.is_none() {
+            return Err(Failure::new(
+                "missing-value",
+                "This action requires --value",
+            ));
+        }
+        Ok(())
+    }
+    fn item(&self, raw: &str) -> Res<Self> {
+        let bad = || {
+            Failure::new(
+                "invalid-operation",
+                "Expected an object with an AT-SPI operation in op",
+            )
+        };
+        let mut p = Parser::new(raw);
+        if !p.eat('{') {
+            return Err(bad());
+        }
+        let mut fields = vec![];
+        while !p.eat('}') {
+            let key = p.string().ok_or_else(bad)?;
+            p.eat(':');
+            let value = p.value(0).ok_or_else(bad)?;
+            fields.push((key, value));
+            p.eat(',');
+        }
+        let mut o = self.clone();
+        o.op = fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "op")
+            .and_then(|(_, v)| Parser::new(v).string())
+            .filter(|s| s != "batch" && OPS.contains(&s.as_str()))
+            .ok_or_else(bad)?;
+        for (key, v) in fields {
+            let key = key.replace('_', "-");
+            if key == "op" {
+                continue;
+            }
+            if key == "depth" {
+                o.depth =
+                    Some(v.parse().map_err(|_| {
+                        Failure::new("invalid-option", "Expected an integer depth")
+                    })?);
+            } else if let Some(field) = o.field(&key) {
+                *field = Some(Parser::new(v).string().ok_or_else(|| {
+                    Failure::new(
+                        "invalid-option",
+                        format!("Expected a string for {}", key.replace('-', "_")),
+                    )
+                })?);
+            } else {
+                return Err(Failure::new(
+                    "invalid-option",
+                    format!("Unknown batch option: {}", key.replace('-', "_")),
+                ));
+            }
+        }
+        Ok(o)
+    }
+}
+#[derive(Default)]
+struct Args {
+    options: Options,
+    window: Option<String>,
+    socket: Option<PathBuf>,
+    pid: Option<i64>,
+    title: Option<String>,
+}
+impl Args {
+    fn parse(args: &[OsString]) -> Res<Self> {
+        let mut parsed = Self::default();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let arg = arg
+                .to_str()
+                .ok_or_else(|| Failure::usage("expected UTF-8 argument"))?;
+            let Some(option) = arg.strip_prefix("--") else {
+                if !parsed.options.op.is_empty() || !OPS.contains(&arg) {
+                    return Err(Failure::usage(format!("unexpected argument: {arg}")));
+                }
+                parsed.options.op = arg.into();
+                continue;
+            };
+            let (key, attached) = option
+                .split_once('=')
+                .map_or((option, None), |(k, v)| (k, Some(v)));
+            if (key == "window" && parsed.window.is_some())
+                || (key == "ipc-socket" && parsed.socket.is_some())
+            {
+                return Err(Failure::usage(format!("provide --{key} only once")));
+            }
+            if !matches!(key, "window" | "ipc-socket" | "pid" | "title" | "depth")
+                && parsed.options.field(key).is_none()
+            {
+                return Err(Failure::usage(format!("unknown option: --{key}")));
+            }
+            let value = match attached {
+                Some(v) => v,
+                None => {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| Failure::usage(format!("--{key} requires a value")))?;
+                    if key == "ipc-socket" && !v.as_encoded_bytes().starts_with(b"--") {
+                        parsed.socket = Some(v.into());
+                        continue;
+                    }
+                    v.to_str()
+                        .filter(|v| !v.starts_with("--"))
+                        .ok_or_else(|| Failure::usage(format!("--{key} requires a value")))?
+                }
+            };
+            let integer = || {
+                value
+                    .parse::<i64>()
+                    .map_err(|_| Failure::usage(format!("expected an integer for --{key}")))
+            };
+            match key {
+                "window" => {
+                    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(Failure::usage("expected a numeric window ID"));
+                    }
+                    parsed.window = Some(
+                        if digits.bytes().all(|b| b == b'0') {
+                            "0"
+                        } else {
+                            value.trim_start_matches('+')
+                        }
+                        .into(),
+                    );
+                }
+                "ipc-socket" => parsed.socket = Some(value.into()),
+                "pid" => parsed.pid = Some(integer()?),
+                "title" => parsed.title = Some(value.into()),
+                "depth" => parsed.options.depth = Some(integer()?),
+                _ => *parsed.options.field(key).unwrap() = Some(value.into()),
+            }
+        }
+        if parsed.options.op.is_empty() || parsed.window.is_some() == parsed.pid.is_some() {
+            return Err(Failure::usage(
+                "specify an operation and exactly one of --window or --pid",
+            ));
+        }
+        if parsed.pid.is_some() != parsed.title.is_some() {
+            return Err(Failure::usage("--title belongs with --pid"));
+        }
+        Ok(parsed)
+    }
+}
+
+pub fn run(args: &[OsString], out: &mut Output) -> i32 {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "-h" || arg == "--help")
+    {
+        out.stdout.extend_from_slice(include_bytes!("help.txt"));
+        return 0;
+    }
+    let usage = |out: &mut Output| {
+        out.stderr.extend_from_slice(USAGE.as_bytes());
+        2
+    };
+    let [op, id, rest @ ..] = args else {
+        return usage(out);
+    };
+    if !op.to_str().is_some_and(|s| OPS.contains(&s)) {
+        return usage(out);
+    }
+    // Standalone flags are also accepted after "a11y" for direct PID/title use.
+    if id.as_encoded_bytes().starts_with(b"--") {
+        return run_standalone(args, out);
+    }
+    if id.is_empty() || !id.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+        out.stderr
+            .extend_from_slice(b"mindectl: expected a numeric window ID\n");
+        return 2;
+    }
+    let mut argv = vec![
+        op.clone(),
+        "--window".into(),
+        id.clone(),
+        "--ipc-socket".into(),
+        paths::ipc_socket().into_os_string(),
+    ];
+    argv.extend_from_slice(rest);
+    run_standalone(&argv, out)
+}
+fn invalid_batch() -> Failure {
+    Failure::new(
+        "invalid-batch",
+        "Expected a JSON array of operations on stdin",
+    )
+}
+fn batch_input(out: &Output, deadline: Instant) -> Res<String> {
+    let mut bytes = vec![];
+    if !out.is_captured() {
+        let mut input = io::stdin().lock();
+        let mut chunk = [0; 8192];
+        while bytes.len() <= MAX_BODY {
+            let remaining = dbus::remaining(deadline)?;
+            let mut fd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, with a timeout bounded by the invocation.
+            let ready = unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32 + 1) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if ready == 0 {
+                continue;
+            }
+            let n = input.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+    }
+    if bytes.len() > MAX_BODY {
+        return Err(Failure::new(
+            "invalid-batch",
+            "batch input exceeds size limit",
+        ));
+    }
+    // json.loads accepts UTF-8, UTF-16 and UTF-32, with or without a BOM.
+    let wide32 = bytes.starts_with(&[0, 0, 0xfe, 0xff])
+        || bytes.starts_with(&[0xff, 0xfe, 0, 0])
+        || bytes.get(..3) == Some(&[0, 0, 0])
+        || bytes.get(1..4) == Some(&[0, 0, 0]);
+    if wide32 {
+        let le = bytes.first() != Some(&0);
+        let mut chunks = bytes.chunks_exact(4);
+        let s = chunks
+            .by_ref()
+            .map(|c| {
+                let a = c.try_into().unwrap();
+                char::from_u32(if le {
+                    u32::from_le_bytes(a)
+                } else {
+                    u32::from_be_bytes(a)
+                })
+                .ok_or_else(invalid_batch)
+            })
+            .collect::<Res<String>>()?;
+        return if chunks.remainder().is_empty() {
+            Ok(s)
+        } else {
+            Err(invalid_batch())
+        };
+    }
+    if bytes.starts_with(&[0xff, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xff])
+        || bytes.first() == Some(&0)
+        || bytes.get(1) == Some(&0)
+    {
+        let le = bytes[0] != 0 && bytes[0] != 0xfe;
+        let mut chunks = bytes.chunks_exact(2);
+        let s = char::decode_utf16(chunks.by_ref().map(|c| {
+            let a = c.try_into().unwrap();
+            if le {
+                u16::from_le_bytes(a)
+            } else {
+                u16::from_be_bytes(a)
+            }
+        }))
+        .collect::<Result<String, _>>()
+        .map_err(|_| invalid_batch())?;
+        return if chunks.remainder().is_empty() {
+            Ok(s)
+        } else {
+            Err(invalid_batch())
+        };
+    }
+    String::from_utf8(bytes).map_err(|_| invalid_batch())
+}
+
+#[derive(Default)]
+struct BatchProgress {
+    completed: String,
+    count: usize,
+    started: bool,
+}
+fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let o = &args.options;
+    let batch = o.op == "batch";
+    let input = if batch {
+        batch_input(out, deadline)?
+    } else {
+        String::new()
+    };
+    let guarded =
+        args.window.is_some() || batch || args.socket.is_some() || paths::ipc_socket().exists();
+    let socket = args
+        .socket
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(paths::ipc_socket);
+    let target = if let Some(id) = &args.window {
+        if id.starts_with('-') {
+            return Err(Failure {
+                status: 2,
+                ..Failure::new("invalid-target", "expected a numeric window ID")
+            });
+        }
+        ipc::identity(&socket, id, deadline)?
+    } else {
+        if guarded {
+            ipc::lock(&socket, deadline)?;
+        }
+        (
+            args.pid.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+            args.title.unwrap_or_default(),
+        )
+    };
+    o.validate(&target)?;
+    let mut recheck = || {
+        if let Some(id) = &args.window {
+            if ipc::identity(&socket, id, deadline)? != target {
+                return Err(Failure::new(
+                    "unknown-window",
+                    "window identity changed during request",
+                ));
+            }
+        } else if guarded {
+            ipc::lock(&socket, deadline)?;
+        }
+        Ok(())
+    };
+    let mut bus = None;
+    let mut snapshot = std::env::var_os("MINDE_A11Y_SNAPSHOT").is_none_or(|v| v != "0");
+    let mut request = |op: &Options| -> Res<String> {
+        dbus::remaining(deadline)?;
+        if batch {
+            recheck()?;
+        }
+        if !op.read_only() {
+            snapshot = false;
+        }
+        if bus.is_none() {
+            bus = Some(dbus::Bus::atspi(deadline).map_err(|e| {
+                Failure::new(
+                    "bus-unavailable",
+                    format!("Could not initialize AT-SPI on the session bus: {e}"),
+                )
+            })?);
+        }
+        let bus = bus.as_mut().unwrap();
+
+        selector::request(bus, &target, op, snapshot, &mut recheck)
+    };
+    if !batch {
+        let value = request(o)?;
+        if value.len() + 24 > MAX_BODY {
+            return Err(Failure::too_large());
+        }
+        return Ok(format!(r#"{{"ok": true, "result": {value}}}"#));
+    }
+    let (mut items, count) = Parser::batch(&input).ok_or_else(invalid_batch)?;
+    // Reserve the longest size-error envelope (including its newline) before
+    // admitting results. A mutation always returns four bytes on success.
+    let reserve = partial(&Failure::too_large().json(), count, "").len() + 1;
+    progress.started = true;
+    let BatchProgress {
+        completed,
+        count: index,
+        ..
+    } = progress;
+    while !items.eat(']') {
+        let op = o.item(items.value(0).ok_or_else(invalid_batch)?)?;
+        op.validate(&target)?;
+        let used = completed.len() + usize::from(*index > 0) + reserve;
+        if !op.read_only() && used + 4 > MAX_BODY {
+            return Err(Failure::too_large());
+        }
+        let value = request(&op)?;
+        if used + value.len() > MAX_BODY {
+            return Err(Failure::too_large());
+        }
+        if *index > 0 {
+            completed.push(',');
+        }
+        completed.push_str(&value);
+        *index += 1;
+        items.eat(',');
+    }
+    Ok(format!(r#"{{"ok":true,"results":[{completed}]}}"#))
+}
+fn partial(header: &str, index: usize, completed: &str) -> String {
+    format!(r#"{{{header}, "failed_index": {index}, "completed": [{completed}]}}"#)
+}
+pub fn run_standalone(args: &[OsString], out: &mut Output) -> i32 {
+    if args.iter().any(|s| s == "--help" || s == "-h") {
+        out.stdout.extend_from_slice(STANDALONE.as_bytes());
+        return 0;
+    }
+    let args = match Args::parse(args) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(out.stderr, "minde-a11y: {}", e.message);
+            return e.status;
+        }
+    };
+    let batch = args.options.op == "batch";
+    let mut progress = BatchProgress::default();
+    let (status, result) = match execute(args, out, &mut progress) {
+        Ok(value) => (0, value),
+        Err(e) => {
+            let BatchProgress {
+                completed,
+                count: index,
+                started,
+            } = progress;
+            let header = e.json();
+            let mut status = e.status;
+            let mut error = if batch {
+                partial(&header, index, &completed)
+            } else if e.code == "response-too-large" {
+                format!(r#"{{{header}, "completed": []}}"#)
+            } else {
+                format!("{{{header}}}")
+            };
+            let diagnostic =
+                if !started && matches!(e.code, "locked" | "unknown-window" | "transport") {
+                    format!("mindectl: {}\n", e.message)
+                } else {
+                    String::new()
+                };
+            if error.len() + diagnostic.len() + 1 > MAX_BODY {
+                status = 1;
+                let header = Failure::too_large().json();
+                error = if batch {
+                    partial(&header, index, &completed)
+                } else {
+                    format!(r#"{{{header}, "completed": []}}"#)
+                };
+            } else {
+                out.stderr.extend_from_slice(diagnostic.as_bytes());
+            }
+            (status, error)
+        }
+    };
+    let _ = writeln!(out.stdout, "{result}");
+    status
+}

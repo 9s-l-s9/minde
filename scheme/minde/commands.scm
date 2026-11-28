@@ -6,6 +6,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 optargs)
+  #:use-module ((rnrs bytevectors) #:select (bytevector? bytevector-copy))
   #:use-module (ice-9 regex)
   #:export (register-command!
             clear-command-registry!
@@ -79,11 +80,25 @@
     (command-examples . "Returns RECORD's executable Scheme example data.")))
 
 (define %commands (make-hash-table))
+(define %command-generation 0)
+
+(define (command-generation) %command-generation)
 
 (define (canonical-command-name? name)
   (and (symbol? name)
        (string-match "^[a-z][a-z0-9]*(-[a-z0-9]+)*[!?]?$"
                      (symbol->string name))))
+
+(define (copy-datum value)
+  ;; Public replies may contain mutable pairs, vectors, strings and bytevectors.
+  (cond ((pair? value) (cons (copy-datum (car value)) (copy-datum (cdr value))))
+        ((vector? value)
+         (let* ((length (vector-length value)) (copy (make-vector length)))
+           (do ((i 0 (+ i 1))) ((= i length) copy)
+             (vector-set! copy i (copy-datum (vector-ref value i))))))
+        ((string? value) (string-copy value))
+        ((bytevector? value) (bytevector-copy value))
+        (else value)))
 
 (define* (register-command! name procedure
                             #:key (arguments '()) category summary
@@ -125,16 +140,18 @@ argument order. Other metadata is readable data; unknown means undeclared."
   (unless (list? examples) (error "command examples must be a list" name))
   (when (hash-ref %commands name)
     (error "duplicate command" name))
-  (let ((command (make-command name procedure arguments category summary
+  (let ((command (make-command name procedure arguments category (string-copy summary)
                                documentation demo-id parameters result-schema
-                               scope effects preconditions completion retry
+                               (copy-datum scope) (copy-datum effects) preconditions completion retry
                                examples)))
     (hash-set! %commands name command)
+    (set! %command-generation (+ %command-generation 1))
     command))
 
 (define (clear-command-registry!)
   "Removes every command from the process-local registry."
-  (set! %commands (make-hash-table)))
+  (set! %commands (make-hash-table))
+  (set! %command-generation (+ %command-generation 1)))
 (define (command-ref name)
   "Returns the registered command named NAME, or #f."
   (hash-ref %commands name))
@@ -418,11 +435,21 @@ commands. EXAMPLES are Scheme call data, never strings to evaluate."
         (cons %widget-tool actions)
         actions)))
 
-(define (capabilities)
-  "Return the versioned command schema, CLI tool entries and action summaries."
+(define (build-capabilities)
   `((schema-version . 1)
     (representation . scheme)
     (schema-types . ,%schema-types)
     (schema-constructors . (enum maybe list-of))
     (tools . (,%widget-tool))
-    (actions . ,(registered-action-summaries ""))))
+    (actions . ,(map (lambda (name) (action-summary (command-ref name)))
+                     (command-names)))))
+
+;; The control module installs its cache here. Commands also work standalone.
+(define %read-capabilities build-capabilities)
+
+(define (install-capabilities-reader! reader)
+  (set! %read-capabilities reader))
+
+(define (capabilities)
+  "Return the versioned command schema, CLI tool entries and action summaries."
+  (%read-capabilities))

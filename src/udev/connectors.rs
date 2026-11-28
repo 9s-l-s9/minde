@@ -95,6 +95,22 @@ pub(super) enum Probe {
     Forced,
 }
 
+impl Probe {
+    pub(super) fn snapshot(self, drm: &impl Device) -> std::io::Result<Vec<connector::Info>> {
+        let resources = drm.resource_handles()?;
+        read_connectors(resources.connectors(), |handle| {
+            drm.get_connector(handle, self == Self::Forced)
+        })
+    }
+}
+
+fn read_connectors<T>(
+    handles: &[connector::Handle],
+    read: impl FnMut(connector::Handle) -> std::io::Result<T>,
+) -> std::io::Result<Vec<T>> {
+    handles.iter().copied().map(read).collect()
+}
+
 /// The connectors of one device as last read, with their controllers.
 #[derive(Default)]
 pub(super) struct ConnectorScan {
@@ -104,15 +120,19 @@ pub(super) struct ConnectorScan {
 
 impl ConnectorScan {
     pub(super) fn scan(&mut self, drm: &impl Device, probe: Probe) -> std::io::Result<()> {
-        let resources = drm.resource_handles()?;
-        self.connectors = resources
-            .connectors()
-            .iter()
-            .filter_map(|handle| drm.get_connector(*handle, probe == Probe::Forced).ok())
+        let snapshot = probe.snapshot(drm)?;
+        self.apply(drm, snapshot);
+        Ok(())
+    }
+
+    /// Install a complete snapshot (possibly read on a worker) and assign
+    /// controllers. The mapper's ioctls are cheap, non-forced reads.
+    pub(super) fn apply(&mut self, drm: &impl Device, snapshot: Vec<connector::Info>) {
+        self.connectors = snapshot
+            .into_iter()
             .map(|info| (info.handle(), info))
             .collect();
         self.mapper.map(drm, self.connectors.values());
-        Ok(())
     }
 
     pub(super) fn connectors(&self) -> impl Iterator<Item = &connector::Info> {
@@ -139,6 +159,20 @@ pub(super) fn retired<C: Copy + Eq, R: Copy + Eq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_failed_read_rejects_the_entire_snapshot() {
+        use smithay::reexports::drm::control::from_u32;
+        let handles = [from_u32(1).unwrap(), from_u32(2).unwrap()];
+        let snapshot = read_connectors(&handles, |handle| {
+            if handle == handles[1] {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                Ok(handle)
+            }
+        });
+        assert_eq!(snapshot.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 
     fn routes(ids: &[u8]) -> Vec<Routes<u8, u8>> {
         ids.iter()

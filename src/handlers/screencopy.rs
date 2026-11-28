@@ -30,6 +30,11 @@
 //! supply buffer damage; wlr copy-with-damage waits for a scene change. Capture
 //! images and their bounded damage history are shared across matching requests.
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
 mod cache;
 pub use cache::{CaptureCache, CaptureHistory};
 
@@ -118,11 +123,75 @@ pub struct PendingCapture {
     pub origin: Point<i32, Logical>,
     /// Physical size of the destination buffer.
     pub size: Size<i32, Physical>,
+    file_slot: Option<EncoderSlot>,
     geometry: CaptureGeometry,
     history: Option<CaptureHistory>,
 }
 
+type EncoderSlot = Arc<Mutex<crate::png::Encoder>>;
+
+/// Each output owns its waiters, in request order. Servicing a head leaves
+/// every other head's queue in place, including unchanged damage waiters.
+#[derive(Default)]
+pub struct PendingCaptures {
+    by_output: HashMap<Output, Vec<PendingCapture>>,
+    file_slots: [EncoderSlot; 4],
+}
+
+impl PendingCaptures {
+    pub(crate) fn push(&mut self, mut capture: PendingCapture) {
+        // The event loop is the sole producer. Each pending or running PNG
+        // owns one clone until failure, cancellation, or encoder completion.
+        if matches!(capture.frame, CaptureFrame::File { .. }) {
+            let Some(slot) = self
+                .file_slots
+                .iter()
+                .find(|slot| Arc::strong_count(slot) == 1)
+            else {
+                capture.frame.fail(CaptureFailureReason::Unknown);
+                return;
+            };
+            capture.file_slot = Some(Arc::clone(slot));
+        }
+        self.by_output
+            .entry(capture.output.clone())
+            .or_default()
+            .push(capture);
+    }
+
+    pub(crate) fn for_output(&self, output: &Output) -> &[PendingCapture] {
+        self.by_output.get(output).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&PendingCapture) -> bool) {
+        self.by_output.retain(|_, captures| {
+            captures.retain(&mut keep);
+            !captures.is_empty()
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_output.values().map(Vec::len).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_output.is_empty()
+    }
+}
+
 impl PendingCapture {
+    fn variant(&self) -> (i32, i32, i32, i32, bool) {
+        (
+            self.origin.x,
+            self.origin.y,
+            self.size.w,
+            self.size.h,
+            self.draw_cursor,
+        )
+    }
+
     pub fn new(
         output: Output,
         frame: CaptureFrame,
@@ -141,6 +210,7 @@ impl PendingCapture {
             draw_cursor,
             origin,
             size,
+            file_slot: None,
             geometry,
             history,
         }
@@ -148,6 +218,11 @@ impl PendingCapture {
 }
 
 impl MindeState {
+    pub(crate) fn enqueue_capture(&mut self, capture: PendingCapture) {
+        self.schedule_redraw_outputs(std::slice::from_ref(&capture.output));
+        self.pending_captures.push(capture);
+    }
+
     pub(crate) fn capture_output_available(&self, output: &Output) -> bool {
         !self.locked && self.output_enabled(output) && self.output_power_is_on(output)
     }
@@ -168,12 +243,24 @@ impl MindeState {
         reason: CaptureFailureReason,
     ) {
         self.capture_cache.clear(output);
-        let pending = std::mem::take(&mut self.pending_captures);
-        for capture in pending {
-            if output.is_none_or(|output| output == &capture.output) {
+        if let Some(output) = output {
+            for capture in self
+                .pending_captures
+                .by_output
+                .remove(output)
+                .into_iter()
+                .flatten()
+            {
                 capture.frame.fail(reason);
-            } else {
-                self.pending_captures.push(capture);
+            }
+        } else {
+            for capture in self
+                .pending_captures
+                .by_output
+                .drain()
+                .flat_map(|(_, frames)| frames)
+            {
+                capture.frame.fail(reason);
             }
         }
     }
@@ -193,16 +280,20 @@ impl MindeState {
 
     /// Called with the final layout after resize, hotplug or configuration.
     pub(crate) fn refresh_capture_constraints(&mut self) {
-        let pending = std::mem::take(&mut self.pending_captures);
-        for capture in pending {
-            if !self.capture_output_available(&capture.output) {
-                capture.frame.fail(CaptureFailureReason::Unknown);
-            } else if capture.geometry != capture_geometry(&capture.output) {
-                capture.frame.fail(CaptureFailureReason::BufferConstraints);
-            } else {
-                self.pending_captures.push(capture);
+        let mut pending = std::mem::take(&mut self.pending_captures);
+        pending.by_output.retain(|output, captures| {
+            let available = self.capture_output_available(output);
+            let geometry = capture_geometry(output);
+            for capture in captures.extract_if(.., |c| !available || c.geometry != geometry) {
+                capture.frame.fail(if available {
+                    CaptureFailureReason::BufferConstraints
+                } else {
+                    CaptureFailureReason::Unknown
+                });
             }
-        }
+            !captures.is_empty()
+        });
+        self.pending_captures = pending;
         let sessions = std::mem::take(&mut self.capture_sessions);
         for session in sessions {
             if let Some(constraints) = self.capture_constraints(&session.source()) {
@@ -302,9 +393,7 @@ impl ImageCopyCaptureHandler for MindeState {
             size,
         );
         capture.history = session.user_data().get::<CaptureHistory>().cloned();
-        self.pending_captures.push(capture);
-        // Captures are satisfied by the next composite; make sure one runs.
-        self.schedule_redraw();
+        self.enqueue_capture(capture);
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
@@ -323,150 +412,223 @@ impl ImageCopyCaptureHandler for MindeState {
 // Scene assembly + buffer rendering
 // ---------------------------------------------------------------------------
 
-/// Builds the render-element list for one output: cursor, message overlay,
-/// positioned overlays, upper layer surfaces, focus border, windows
-/// (front-to-back), then lower layer surfaces. The single scene assembly
-/// shared by the on-screen backends (`udev`, `winit`) and the capture
-/// paths, so they cannot drift apart. Renderer-generic.
-///
-/// `border_buffers` should be persistent per output for on-screen use (stable
-/// element ids keep damage tracking incremental); each cached capture scene
-/// retains its own buffers for the same reason.
-/// The returned list borrows nothing: the layer-map guard is released before
-/// returning, so callers may open their own afterwards.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn output_scene_elements<R>(
-    renderer: &mut R,
-    output: &Output,
+/// Space positions the window geometry (which may be inset from its
+/// surface origin) at the mapped location. Both are live before refresh.
+pub(crate) fn window_render_origin<E: smithay::desktop::space::SpaceElement + PartialEq>(
+    space: &Space<E>,
+    window: &E,
     output_geo: Rectangle<i32, Logical>,
-    origin: Point<i32, Logical>,
+    base: Point<i32, Logical>,
     scale: Scale<f64>,
-    space: &Space<Window>,
-    cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
-    message: Option<&MessageState>,
-    overlays: &[(Point<i32, Logical>, MessageState)],
-    focus: Option<Rectangle<i32, Logical>>,
-    border_color: [f32; 4],
-    appearance: &crate::render::Appearance,
-    border_buffers: &mut BorderBuffers,
-) -> Vec<MindeRenderElements<R>>
-where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Send + Clone + 'static,
-{
-    // Every element is positioned relative to the output origin; shifting that
-    // origin by the capture `origin` slides the whole scene so a sub-rectangle
-    // (wlr region capture) lands at the top-left of the destination buffer.
-    // Full-output captures pass `(0, 0)` and are unaffected.
-    let base = output_geo.loc + origin;
-    let mut all: Vec<MindeRenderElements<R>> = Vec::new();
+) -> Option<Point<i32, Physical>> {
+    let loc = space.element_location(window)?;
+    let geometry = window.geometry();
+    Rectangle::new(loc, geometry.size)
+        .overlaps(output_geo)
+        .then(|| (loc - geometry.loc - base).to_physical_precise_round(scale))
+}
 
-    // Cursor at the current pointer location (only when this capture asked
-    // for cursors and the pointer is over this output).
-    if let Some((cursor_state, pointer_location)) = cursor
-        && output_geo.to_f64().contains(pointer_location)
+/// The desktop state common to display and capture within one output pass.
+/// Region captures use the same stacking and eligibility rules, translating
+/// logical positions before rounding them to the destination's pixel grid.
+pub(crate) struct OutputScene<'a> {
+    pub output: &'a Output,
+    pub output_geo: Rectangle<i32, Logical>,
+    pub scale: Scale<f64>,
+    pub fullscreen: bool,
+    pub space: &'a Space<Window>,
+    pub message: Option<&'a MessageState>,
+    pub overlays: &'a [(Point<i32, Logical>, MessageState)],
+    pub focus: Option<Rectangle<i32, Logical>>,
+    pub border_color: [f32; 4],
+    pub appearance: &'a crate::render::Appearance,
+}
+
+/// Front-to-back, with the whole cursor tree (possibly empty) in a prefix.
+pub(crate) struct SceneElements<E> {
+    all: Vec<E>,
+    cursor_end: usize,
+}
+
+impl<E> SceneElements<E> {
+    pub(crate) fn view(&self, cursor: bool) -> &[E] {
+        &self.all[if cursor { 0 } else { self.cursor_end }..]
+    }
+
+    fn for_capture(&self, origin: Point<i32, Logical>, cursor: bool) -> Option<&[E]> {
+        (origin == (0, 0).into()).then(|| self.view(cursor))
+    }
+}
+
+/// Smithay rounds the popup origin separately from the surface tree edges.
+/// Allow a pixel on each side of the unrounded tree bounds. The supplied
+/// root location already includes the compositor's own physical rounding.
+fn intersects_capture(
+    size: Size<i32, Physical>,
+    root: Point<i32, Physical>,
+    bounds: Rectangle<i32, Logical>,
+    scale: Scale<f64>,
+) -> bool {
+    let left = f64::from(root.x) + f64::from(bounds.loc.x) * scale.x;
+    let top = f64::from(root.y) + f64::from(bounds.loc.y) * scale.y;
+    let right = left + f64::from(bounds.size.w) * scale.x;
+    let bottom = top + f64::from(bounds.size.h) * scale.y;
+    let intersects = left - 1.0 < f64::from(size.w)
+        && top - 1.0 < f64::from(size.h)
+        && right + 1.0 > 0.0
+        && bottom + 1.0 > 0.0;
+    tracing::trace!(target: "minde::capture_region", intersects, "surface tree");
+    intersects
+}
+
+impl OutputScene<'_> {
+    pub(crate) fn elements<R>(
+        &self,
+        renderer: &mut R,
+        region: Option<(Point<i32, Logical>, Size<i32, Physical>)>,
+        cursor: Option<(&mut CursorState, Point<f64, Logical>)>,
+        border_buffers: &mut BorderBuffers,
+    ) -> SceneElements<MindeRenderElements<R>>
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
     {
-        let hotspot = cursor_state.hotspot();
-        let cursor_pos = pointer_location - base.to_f64();
-        let cursor_phys = (cursor_pos - hotspot.to_f64())
-            .to_physical(scale)
-            .to_i32_round();
-        all.extend(cursor_state.render_elements(renderer, cursor_phys, scale));
-    }
+        let _assembly = crate::timing::Measurement::start(crate::timing::Probe::SceneAssembly);
+        let scale = self.scale;
+        let output_geo = self.output_geo;
+        let origin = region.map_or((0, 0).into(), |(origin, _)| origin);
+        // Every element is positioned relative to the output origin; shifting that
+        // origin by the capture `origin` slides the whole scene so a sub-rectangle
+        // (wlr region capture) lands at the top-left of the destination buffer.
+        // Full-output captures pass `(0, 0)` and are unaffected.
+        let base = output_geo.loc + origin;
+        let mut all: Vec<MindeRenderElements<R>> = Vec::new();
 
-    // Centered message overlay.
-    if let Some(msg) = message {
-        let msg = msg.prepare(
-            appearance.message,
-            scale,
-            (output_geo.size.w, output_geo.size.h),
-        );
-        let center = Point::<i32, Logical>::from((
-            (output_geo.size.w - msg.size.0) / 2,
-            (output_geo.size.h - msg.size.1) / 2,
-        ));
-        if let Some(elem) = crate::render::overlay_element(renderer, &msg, center - origin, scale) {
-            all.push(elem);
+        // Cursor at the current pointer location (only when this capture asked
+        // for cursors and the pointer is over this output).
+        if let Some((cursor_state, pointer_location)) = cursor
+            && output_geo.to_f64().contains(pointer_location)
+        {
+            let hotspot = cursor_state.hotspot();
+            let cursor_pos = pointer_location - base.to_f64();
+            let cursor_phys = (cursor_pos - hotspot.to_f64())
+                .to_physical(scale)
+                .to_i32_round();
+            cursor_state.append_elements(&mut all, renderer, cursor_phys, scale);
         }
-    }
 
-    // Positioned overlays landing on this output.
-    for (loc, msg) in overlays.iter().filter(|(l, _)| output_geo.contains(*l)) {
-        let msg = msg.prepare(
-            appearance.message,
-            scale,
-            (output_geo.size.w, output_geo.size.h),
-        );
-        if let Some(elem) = crate::render::overlay_element(renderer, &msg, *loc - base, scale) {
-            all.push(elem);
+        let cursor_end = all.len();
+
+        // Centered message overlay.
+        if let Some(msg) = self.message {
+            let msg = msg.prepare(
+                self.appearance.message,
+                scale,
+                (output_geo.size.w, output_geo.size.h),
+            );
+            let center = Point::<i32, Logical>::from((
+                (output_geo.size.w - msg.size.0) / 2,
+                (output_geo.size.h - msg.size.1) / 2,
+            ));
+            if let Some(elem) =
+                crate::render::overlay_element(renderer, &msg, center - origin, scale)
+            {
+                all.push(elem);
+            }
         }
-    }
 
-    // Front-to-back order matches hit-testing: higher levels first, newest
-    // mapping first within each level. Borrowed iteration avoids partitions
-    // and temporary element lists on every frame and capture.
-    let fullscreen = crate::state::output_has_fullscreen(space, output_geo);
-    let layer_map = layer_map_for_output(output);
-    let append_layers = |lower: bool, renderer: &mut R, out: &mut Vec<MindeRenderElements<R>>| {
-        let levels = if lower {
-            [WlrLayer::Bottom, WlrLayer::Background]
-        } else {
-            [WlrLayer::Overlay, WlrLayer::Top]
+        // Positioned overlays landing on this output.
+        for (loc, msg) in self
+            .overlays
+            .iter()
+            .filter(|(l, _)| output_geo.contains(*l))
+        {
+            let msg = msg.prepare(
+                self.appearance.message,
+                scale,
+                (output_geo.size.w, output_geo.size.h),
+            );
+            if let Some(elem) = crate::render::overlay_element(renderer, &msg, *loc - base, scale) {
+                all.push(elem);
+            }
+        }
+
+        // Front-to-back order matches hit-testing: higher levels first, newest
+        // mapping first within each level. Borrowed iteration avoids partitions
+        // and temporary element lists on every frame and capture.
+        let layer_map = layer_map_for_output(self.output);
+        let append_layers = |lower: bool,
+                             renderer: &mut R,
+                             out: &mut Vec<MindeRenderElements<R>>| {
+            let levels = if lower {
+                [WlrLayer::Bottom, WlrLayer::Background]
+            } else {
+                [WlrLayer::Overlay, WlrLayer::Top]
+            };
+            for level in levels {
+                if self.fullscreen && level == WlrLayer::Top {
+                    continue;
+                }
+                for surface in layer_map.layers_on(level).rev() {
+                    let loc = layer_map
+                        .layer_geometry(surface)
+                        .map(|geo| geo.loc)
+                        .unwrap_or_default()
+                        - origin;
+                    let physical = loc.to_physical_precise_round(scale);
+                    if let Some((_, size)) = region
+                        && !intersects_capture(size, physical, surface.bbox_with_popups(), scale)
+                    {
+                        continue;
+                    }
+                    out.extend(AsRenderElements::<R>::render_elements::<
+                        MindeRenderElements<R>,
+                    >(
+                        surface, renderer, physical, scale, 1.0
+                    ));
+                }
+            }
         };
-        for level in levels {
-            if fullscreen && level == WlrLayer::Top {
+        append_layers(false, renderer, &mut all);
+
+        // Focus border around the selected frame.
+        if let Some(geo) = self.focus
+            && !self.fullscreen
+            && geo.overlaps(output_geo)
+        {
+            let mut local = geo;
+            local.loc -= base;
+            border_buffers.append_elements(
+                &mut all,
+                local,
+                scale,
+                self.border_color,
+                self.appearance.border_width,
+            );
+        }
+
+        // Window surfaces, front-to-back (space yields back-to-front).
+        for window in self.space.elements().rev() {
+            let Some(phys_loc) = window_render_origin(self.space, window, output_geo, base, scale)
+            else {
+                continue;
+            };
+            // The X11 bbox describes only the root buffer, so keep its tree.
+            if let Some((_, size)) = region
+                && window.is_wayland()
+                && !intersects_capture(size, phys_loc, window.bbox_with_popups(), scale)
+            {
                 continue;
             }
-            for surface in layer_map.layers_on(level).rev() {
-                let loc = layer_map
-                    .layer_geometry(surface)
-                    .map(|geo| geo.loc)
-                    .unwrap_or_default()
-                    - origin;
-                out.extend(AsRenderElements::<R>::render_elements::<
-                    MindeRenderElements<R>,
-                >(
-                    surface,
-                    renderer,
-                    loc.to_physical_precise_round(scale),
-                    scale,
-                    1.0,
-                ));
-            }
+            all.extend(AsRenderElements::<R>::render_elements(
+                window, renderer, phys_loc, scale, 1.0,
+            ));
         }
-    };
-    append_layers(false, renderer, &mut all);
-
-    // Focus border around the selected frame.
-    if let Some(geo) = focus
-        && !fullscreen
-        && geo.overlaps(output_geo)
-    {
-        let mut local = geo;
-        local.loc -= base;
-        all.extend(border_buffers.elements(local, scale, border_color, appearance.border_width));
+        // Background/bottom layers under everything.
+        append_layers(true, renderer, &mut all);
+        tracing::trace!(target: "minde::capture_region", ?origin, elements = all.len(), "assembled");
+        SceneElements { all, cursor_end }
     }
-
-    // Window surfaces, front-to-back (space yields back-to-front).
-    for window in space.elements().rev() {
-        let Some(loc) = space.element_location(window) else {
-            continue;
-        };
-        if !space
-            .element_geometry(window)
-            .map(|g| g.overlaps(output_geo))
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let phys_loc = (loc - window.geometry().loc - base).to_physical_precise_round(scale);
-        all.extend(AsRenderElements::<R>::render_elements(
-            window, renderer, phys_loc, scale, 1.0,
-        ));
-    }
-    // Background/bottom layers under everything.
-    append_layers(true, renderer, &mut all);
-    all
 }
 
 /// Protocol-independent result of copying a capture image.
@@ -476,26 +638,50 @@ pub enum FillOutcome {
     RenderFailed,
 }
 
+/// Retain request order within each scene and first-seen order between scenes.
+fn capture_groups(
+    mut captures: Vec<PendingCapture>,
+    geometry: CaptureGeometry,
+) -> Vec<Vec<PendingCapture>> {
+    for capture in captures.extract_if(.., |capture| capture.geometry != geometry) {
+        capture.frame.fail(CaptureFailureReason::BufferConstraints);
+    }
+    let Some(first) = captures.first() else {
+        return Vec::new();
+    };
+    let first_variant = first.variant();
+    if captures[1..]
+        .iter()
+        .all(|capture| capture.variant() == first_variant)
+    {
+        // A single recorder (or multiple matching clients) can reuse the queue.
+        return vec![captures];
+    }
+    let mut indices = HashMap::new();
+    let mut groups: Vec<Vec<PendingCapture>> = Vec::new();
+    for capture in captures {
+        let index = *indices.entry(capture.variant()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(capture);
+    }
+    groups
+}
+
 /// Update each distinct capture scene once, then fan it out to its clients.
 /// Source damage and client buffer repair are independent: a fresh buffer
 /// still needs all pixels even when the scene itself has not changed.
 #[allow(clippy::too_many_arguments)]
-pub fn satisfy_output_captures<R>(
+pub(crate) fn satisfy_output_captures<R>(
     renderer: &mut R,
-    output: &Output,
-    output_geo: Rectangle<i32, Logical>,
-    scale: Scale<f64>,
+    desktop: &OutputScene<'_>,
+    display: &SceneElements<MindeRenderElements<R>>,
     time: Time<Monotonic>,
-    pending: &mut Vec<PendingCapture>,
+    pending: &mut PendingCaptures,
     cache: &mut CaptureCache,
-    space: &Space<Window>,
     cursor_state: &mut CursorState,
     pointer_location: Point<f64, Logical>,
-    message: Option<&MessageState>,
-    overlays: &[(Point<i32, Logical>, MessageState)],
-    focus: Option<Rectangle<i32, Logical>>,
-    border_color: [f32; 4],
-    appearance: &crate::render::Appearance,
 ) where
     R: Renderer
         + ImportAll
@@ -507,51 +693,44 @@ pub fn satisfy_output_captures<R>(
     R::TextureId: Send + Clone + 'static,
     R::Error: Send + Sync + 'static,
 {
-    let (mine, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|c| &c.output == output);
-    *pending = rest;
-    let mut groups: Vec<(cache::Key, Vec<PendingCapture>)> = Vec::new();
-    for capture in mine {
-        if capture.geometry != capture_geometry(output) {
-            capture.frame.fail(CaptureFailureReason::BufferConstraints);
-            continue;
-        }
+    let output = desktop.output;
+    let Some(mine) = pending.by_output.remove(output) else {
+        return;
+    };
+    let geometry = capture_geometry(output);
+    let context = renderer.context_id().erased();
+    let groups = capture_groups(mine, geometry);
+    if groups.is_empty() {
+        return;
+    }
+    for captures in groups {
+        let first = &captures[0];
         let key = cache::Key {
             output: output.clone(),
-            geometry: capture.geometry,
-            output_geo,
-            origin: capture.origin,
-            size: capture.size,
-            cursor: capture.draw_cursor,
-            context: renderer.context_id().erased(),
+            geometry,
+            output_geo: desktop.output_geo,
+            origin: first.origin,
+            size: first.size,
+            cursor: first.draw_cursor,
+            context: context.clone(),
         };
-        if let Some((_, frames)) = groups.iter_mut().find(|(existing, _)| existing == &key) {
-            frames.push(capture);
-        } else {
-            groups.push((key, vec![capture]));
-        }
-    }
-    for (key, captures) in groups {
-        let mut scene = cache.take(key, scale);
-        let cursor = scene
-            .key
-            .cursor
-            .then_some((&mut *cursor_state, pointer_location));
-        let elements = output_scene_elements(
-            renderer,
-            output,
-            output_geo,
-            scene.key.origin,
-            scale,
-            space,
-            cursor,
-            message,
-            overlays,
-            focus,
-            border_color,
-            appearance,
-            &mut scene.borders,
-        );
-        if let Err(err) = scene.render(renderer, &elements, appearance.background) {
+        let mut scene = cache.take(key, desktop.scale);
+        let region;
+        let elements = match display.for_capture(first.origin, first.draw_cursor) {
+            Some(elements) => elements,
+            None => {
+                region = desktop.elements(
+                    renderer,
+                    Some((first.origin, first.size)),
+                    first
+                        .draw_cursor
+                        .then_some((&mut *cursor_state, pointer_location)),
+                    &mut scene.borders,
+                );
+                region.view(first.draw_cursor)
+            }
+        };
+        if let Err(err) = scene.render(renderer, elements, desktop.appearance.background) {
             tracing::warn!(%err, "screencopy: scene render failed");
             for capture in captures {
                 capture.frame.fail(CaptureFailureReason::Unknown);
@@ -559,26 +738,32 @@ pub fn satisfy_output_captures<R>(
             continue; // Never reuse a partially rendered image/damage history.
         }
         for capture in captures {
-            let damage = scene.changed_since(capture.history.as_ref());
+            let damage = match &capture.frame {
+                CaptureFrame::File { .. } => Vec::new(),
+                _ => scene.changed_since(capture.history.as_ref()),
+            };
             // After a session's first frame the ext protocol lets a capture
             // wait for new content, like a damage-aware wlr copy. Completing
             // it at once would make a recorder request, and this output
             // render, at its own rate on a static screen. A buffer the
             // client marked as damaged still needs its repair now.
-            let waits_for_content = match &capture.frame {
-                CaptureFrame::Wlr(frame) => frame.with_damage,
-                CaptureFrame::Ext(frame) => frame.damage().is_empty(),
-                CaptureFrame::File { .. } => false,
+            let (client_damage, waits) = match &capture.frame {
+                CaptureFrame::Ext(frame) => {
+                    let repair = frame.damage();
+                    let waits = repair.is_empty();
+                    (repair, waits)
+                }
+                CaptureFrame::Wlr(frame) => (Vec::new(), frame.with_damage),
+                CaptureFrame::File { .. } => (Vec::new(), false),
             };
-            if damage.is_empty() && waits_for_content {
+            if damage.is_empty() && waits {
                 pending.push(capture);
-                continue; // Reconsider on the next scene change, without a polling timer.
+                continue;
             }
             match capture.frame {
                 CaptureFrame::Ext(frame) => {
-                    let mut repair = damage.clone();
-                    repair.extend(frame.damage());
-                    match scene.copy(renderer, &frame.buffer(), &repair) {
+                    let repair = damage.iter().copied().chain(client_damage);
+                    match scene.copy(renderer, &frame.buffer(), repair) {
                         FillOutcome::Ok(_) => {
                             scene.delivered(capture.history.as_ref());
                             frame.success(Transform::Normal, damage, time);
@@ -594,7 +779,7 @@ pub fn satisfy_output_captures<R>(
                     // must receive the whole image, but shared CPU pixels need
                     // GPU readback only for the newly damaged source region.
                     let full = Rectangle::from_size((capture.size.w, capture.size.h).into());
-                    let outcome = match scene.copy(renderer, &frame.buffer, &[full]) {
+                    let outcome = match scene.copy(renderer, &frame.buffer, [full]) {
                         FillOutcome::Ok(_) => {
                             scene.delivered(capture.history.as_ref());
                             FillOutcome::Ok(damage)
@@ -607,11 +792,14 @@ pub fn satisfy_output_captures<R>(
                     use crate::automation_dnd::{
                         AutomationOperation, AutomationStatus, record_and_publish,
                     };
-                    match scene.rgba(renderer) {
+                    match scene.snapshot_bgra(renderer) {
                         Ok(pixels) => {
                             let size = capture.size;
-                            std::thread::spawn(move || {
-                                let status = match destination.write_rgba(
+                            let spawned = std::thread::Builder::new().name("minde-png".into()).spawn(move || {
+                                let slot = capture.file_slot.expect("queued file capture has an encoder");
+                                let mut encoder = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                let status = match destination.write_bgra(
+                                    &mut encoder,
                                     size.w as u32,
                                     size.h as u32,
                                     &pixels,
@@ -622,8 +810,18 @@ pub fn satisfy_output_captures<R>(
                                         AutomationStatus::Failed
                                     }
                                 };
+                                drop(encoder);
+                                drop(slot);
                                 record_and_publish(token, AutomationOperation::Screenshot, status);
                             });
+                            if let Err(error) = spawned {
+                                tracing::warn!(%error, "wm-screenshot encoder unavailable");
+                                record_and_publish(
+                                    token,
+                                    AutomationOperation::Screenshot,
+                                    AutomationStatus::Failed,
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(%err, "wm-screenshot readback failed");
@@ -638,5 +836,223 @@ pub fn satisfy_output_captures<R>(
             }
         }
         cache.put(scene);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::{
+        output::{PhysicalProperties, Subpixel},
+        reexports::{
+            calloop::{EventLoop, ping::make_ping},
+            wayland_server::Display,
+        },
+    };
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    #[test]
+    fn fractional_capture_culling_contains_separately_rounded_popup_edges() {
+        // Compare the conservative reject test with the renderer's actual
+        // two rounding steps, including negative and half-pixel offsets.
+        let crop: Size<i32, Physical> = (64, 64).into();
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0].map(Scale::from) {
+            for root in [-200, -100, -40, 0, 40, 100, 200] {
+                for popup in -40..=40 {
+                    for child in -2..=2 {
+                        let origin = root + (f64::from(popup) * scale.x).round() as i32;
+                        let start = (f64::from(origin) + f64::from(child) * scale.x).round() as i32;
+                        let end =
+                            (f64::from(origin) + f64::from(child + 40) * scale.x).round() as i32;
+                        let keep = intersects_capture(
+                            crop,
+                            (root, 0).into(),
+                            Rectangle::new((popup + child, 0).into(), (40, 40).into()),
+                            scale,
+                        );
+                        assert!(keep || start >= crop.w || end <= 0);
+                        if start >= crop.w + 2 || end <= -2 {
+                            assert!(!keep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "GPU-free interleaved desktop scene traversal benchmark"]
+    fn measure_shared_scene_assembly() {
+        use std::{hint::black_box, time::Instant};
+        let (space, [output]) = crate::space_bench::scene::<1>(128);
+        let geo = space.output_geometry(&output).unwrap();
+        // Use the real Smithay Space walk and live window origin lookup.
+        // A located point stands in for each imported surface element.
+        let assemble = |cursor: bool| {
+            let mut all: Vec<Point<i32, Physical>> = Vec::new();
+            if cursor {
+                all.push((16, 24).into());
+            }
+            let cursor_end = all.len();
+            all.extend(
+                space
+                    .elements()
+                    .rev()
+                    .filter_map(|w| window_render_origin(&space, w, geo, geo.loc, 1.5.into())),
+            );
+            SceneElements { all, cursor_end }
+        };
+        for (case, captures) in [
+            ("display", &[][..]),
+            ("one recorder", &[false][..]),
+            // Identical recorders already share one capture key.
+            ("two matching", &[false][..]),
+            ("opposite cursor", &[false, true][..]),
+        ] {
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut visits = [0; 2];
+            for round in 0..11 {
+                for variant in [round % 2, 1 - round % 2] {
+                    let mut assemblies = 0;
+                    let start = Instant::now();
+                    for _ in 0..1000 {
+                        let display = assemble(variant == 1 && captures.contains(&true));
+                        assemblies += 1;
+                        black_box(display.view(false));
+                        for &cursor in captures {
+                            if variant == 0 {
+                                black_box(assemble(cursor));
+                                assemblies += 1;
+                            } else {
+                                black_box(display.for_capture((0, 0).into(), cursor).unwrap());
+                            }
+                        }
+                    }
+                    visits[variant] = assemblies / 1000;
+                    samples[variant].push(start.elapsed().as_nanos() / 1000);
+                }
+            }
+            assert_eq!(visits, [1 + captures.len(), 1]);
+            for sample in &mut samples {
+                sample.sort_unstable();
+            }
+            eprintln!(
+                "scene {case}: {} -> {} assemblies, {} -> {} ns/frame (128 windows, median of 11 alternating rounds)",
+                visits[0], visits[1], samples[0][5], samples[1][5]
+            );
+        }
+    }
+
+    #[test]
+    fn nested_cursor_motion_wakes_only_a_cursor_consumer() {
+        if !crate::isolated_test::in_child(
+            "handlers::screencopy::tests::nested_cursor_motion_wakes_only_a_cursor_consumer",
+        ) {
+            return;
+        }
+        crate::guile::boot();
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let mut state = MindeState::new(&mut event_loop, Display::new().unwrap()).unwrap();
+        let output = Output::new(
+            "nested".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: "test".into(),
+                serial_number: "test".into(),
+            },
+        );
+        let destination = crate::screenshot::Destination::prepare(
+            &crate::screenshot::directory().unwrap().join("cursor.png"),
+        )
+        .unwrap();
+        let capture = |draw_cursor| {
+            PendingCapture::new(
+                output.clone(),
+                CaptureFrame::File {
+                    destination: destination.clone(),
+                    token: 1,
+                },
+                draw_cursor,
+                (0, 0).into(),
+                (8, 8).into(),
+            )
+        };
+        // Queued captures reserve their encoder before framebuffer readback.
+        // A worker holding the slot still counts after removal from the queue.
+        let mut pending = PendingCaptures::default();
+        for _ in 0..5 {
+            pending.push(capture(false));
+        }
+        assert_eq!(pending.len(), 4);
+        let running = pending
+            .by_output
+            .get_mut(&output)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .file_slot;
+        pending.push(capture(false));
+        assert_eq!(pending.len(), 3);
+        drop(running);
+        pending.push(capture(false));
+        assert_eq!(pending.len(), 4);
+        let wakes = Rc::new(Cell::new(0));
+        let observed = wakes.clone();
+        let (ping, source) = make_ping().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, move |_, _, _| observed.set(observed.get() + 1))
+            .unwrap();
+        state.winit_redraw_ping = Some((output.clone(), ping));
+        let points = [(0., 0.).into(), (1., 1.).into()];
+        for _ in 0..1000 {
+            state.schedule_redraw_at(&points);
+        }
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 0);
+        // Run the actual enqueue path against two unrelated head identities.
+        // An all-head wake here would ping the observed nested output.
+        for name in ["other-1", "other-2"] {
+            let other = Output::new(name.into(), output.physical_properties());
+            state.enqueue_capture(PendingCapture::new(
+                other,
+                CaptureFrame::File {
+                    destination: destination.clone(),
+                    token: 2,
+                },
+                true,
+                (0, 0).into(),
+                (8, 8).into(),
+            ));
+        }
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(
+            wakes.get(),
+            0,
+            "neither captures nor cursor motion wake another head"
+        );
+        state.enqueue_capture(capture(false));
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 1, "initial capture always wakes the output");
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 1, "a cursor-excluding waiter can stay asleep");
+        state.enqueue_capture(capture(true));
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 3);
+        state.pending_captures.retain(|_| false);
+        state.locked = true;
+        state.schedule_redraw_at(&points);
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 4);
+        state.locked = false;
+        state.schedule_redraw();
+        event_loop.dispatch(Duration::ZERO, &mut state).unwrap();
+        assert_eq!(wakes.get(), 5, "desktop damage still wakes winit");
     }
 }

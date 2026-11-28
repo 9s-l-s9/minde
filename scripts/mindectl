@@ -2,6 +2,72 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
 
+# Locate sibling executables and Scheme modules without forking dirname.
+case $0 in
+    /*) script_dir=${0%/*} ;;
+    */*) script_dir=$PWD/${0%/*} ;;
+    *) script_dir=$PWD ;;
+esac
+[ -n "$script_dir" ] || script_dir=/
+
+native_command() {
+    case ${1:-} in
+        eval|capabilities|help|search|request|call|wait|events-since|watch|batch|a11y|browser|surfaces)
+            return 0 ;;
+        query)
+            case ${2:-} in
+                desktop|windows) return 0 ;;
+                state) [ "$#" -eq 3 ] && [ "$3" = --json ] ;;
+                *) return 1 ;;
+            esac ;;
+        subscribe) [ "$#" -eq 2 ] && [ "$2" = --events ] ;;
+        *) return 1 ;;
+    esac
+}
+
+reject_target_options() {
+    target_command=$1
+    if [ "$target_command" = surfaces ]; then shift; else shift 3; fi
+    seen_window=false
+    for arg do
+        case $arg in
+            --ipc-socket|--ipc-socket=*) option=--ipc-socket ;;
+            --window|--window=*)
+                if [ "$target_command" = surfaces ] && [ "$seen_window" = false ]; then
+                    seen_window=true
+                    continue
+                fi
+                option=--window ;;
+            *) continue ;;
+        esac
+        echo "mindectl: provide $option only once" >&2
+        exit 2
+    done
+}
+
+case ${1:-} in
+    a11y|browser)
+        case ${2:-} in
+            -h|--help|broker) ;;
+            *) if [ "$#" -ge 3 ]; then reject_target_options "$@"; fi ;;
+        esac ;;
+    surfaces) reject_target_options "$@" ;;
+esac
+
+case ${0##*/} in
+    mindectl-guile) ;;
+    *)
+        if [ -z "${MINDE_NO_NATIVE_CTL+x}${MINDE_GUILE+x}" ] && native_command "$@"; then
+            for native in "$script_dir/mindectl-ipc" \
+                          "$script_dir/../target/release/mindectl-ipc" \
+                          "$script_dir/../target/debug/mindectl-ipc"; do
+                if [ -f "$native" ] && [ -x "$native" ]; then
+                    exec "$native" "$@"
+                fi
+            done
+        fi ;;
+esac
+
 # The Guix package pins this to its guile store path (guix.scm rewrites the
 # line); developers can point it elsewhere with MINDE_GUILE.
 GUILE=${MINDE_GUILE:-guile}
@@ -28,11 +94,14 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl search QUERY [--scheme|--json]
        mindectl query desktop|windows [--scheme|--json]
        mindectl request [--scheme|--json]
-       mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--scheme|--json]
+       mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
-       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select WINDOW-ID [OPTIONS]
+       mindectl batch
+       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
+       mindectl browser OP WINDOW-ID [OPTIONS]
+       mindectl surfaces [WINDOW-ID] [--json]
        mindectl repl
        mindectl check-config FILE [--live] [--scheme|--json]
        mindectl query state --json
@@ -50,7 +119,6 @@ EOF
 }
 
 client_modules() {
-    script_dir=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd)
     if [ -f "$script_dir/../scheme/minde/control-client.scm" ]; then
         modules=$script_dir/../scheme
     elif [ -f "$script_dir/../share/minde/scheme/minde/control-client.scm" ]; then
@@ -202,9 +270,13 @@ case "$command" in
     eval|capabilities|help|search|request|call|wait|events-since|watch|repl|check-config|--machine|--scheme|--json)
         control_client "$@"
         ;;
+    batch)
+        echo "mindectl: batch requires mindectl-ipc" >&2
+        exit 1
+        ;;
     a11y)
         shift
-        helper=$(dirname -- "$0")/minde-a11y
+        helper=$script_dir/minde-a11y
         case ${1:-} in
             -h|--help)
                 cat <<'A11Y_HELP'
@@ -218,6 +290,7 @@ invoke --action NAME   Perform an advertised action by its exact name.
 click                  Activate a button or another clickable widget.
 set-text --value TEXT  Replace an editable field's contents.
 select --value NAME    Choose a named entry in a selection widget.
+batch                  Run multiple operations against one window.
 
 Use --role ROLE and/or --name NAME to identify a widget. Limit the search to
 a subtree with --within-role ROLE and/or --within-name NAME. Use --depth N
@@ -230,40 +303,25 @@ A11Y_HELP
         op=$1
         id=$2
         shift 2
-        case "$op" in tree|find|inspect|focus|invoke|click|set-text|select) ;; *) usage >&2; exit 2 ;; esac
+        case "$op" in tree|find|inspect|focus|invoke|click|set-text|select|batch) ;; *) usage >&2; exit 2 ;; esac
         case "$id" in ''|*[!0-9]*) echo "mindectl: expected a numeric window ID" >&2; exit 2 ;; esac
-        # Keep user arguments in the shell: Guile execl transliterates them in
-        # the C locale. Emit the UTF-8 title followed by a newline and PID
-        # so even trailing newlines in the title survive command substitution.
-        client_modules
-        identity=$("$GUILE" -q --no-auto-compile -L "$modules" -c '
-          (use-modules (ice-9 match) (minde control-client))
-          (match (cdr (command-line))
-            ((path id)
-             (let* ((id (string->number id))
-                    (query `(if (wm-session-locked?) (quote locked)
-                                (let ((title (wm-window-title ,id)))
-                                  (and title (list (wm-window-pid ,id) (car title))))))
-                    (reply (ipc-request path (call-with-output-string
-                                               (lambda (port) (write query port))))))
-               (match reply
-                   (((quote error) _ ...) (exit (emit-reply reply (quote raw))))
-                   (((quote ok) ((? integer? pid) (? string? title)))
-                    (set-port-encoding! (current-output-port) "UTF-8")
-                    (display title)
-                    (newline)
-                    (display pid))
-                   (((quote ok) (quote locked))
-                    (display "mindectl: session is locked\n" (current-error-port))
-                    (exit 1))
-                   (_
-                    (display "mindectl: cannot resolve window identity (unknown window, PID unavailable, or incompatible compositor)\n" (current-error-port))
-                    (exit 1))))))' "$socket_path" "$id")
-        newline='
-'
-        pid=${identity##*"$newline"}
-        title=${identity%"$newline"*}
-        exec "$helper" "$op" "$@" "--pid=$pid" "--title=$title"
+        exec "$helper" "$op" --window "$id" --ipc-socket "$socket_path" "$@"
+        ;;
+    browser)
+        shift
+        case ${1:-} in
+            -h|--help|broker) exec "$script_dir/minde-browser" "$@" ;;
+        esac
+        [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+        op=$1
+        id=$2
+        shift 2
+        case "$id" in ''|*[!0-9]*) echo "mindectl: expected a numeric window ID" >&2; exit 2 ;; esac
+        exec "$script_dir/minde-browser" "$op" --window "$id" --ipc-socket "$socket_path" "$@"
+        ;;
+    surfaces)
+        shift
+        exec "$script_dir/minde-browser" surfaces --ipc-socket "$socket_path" "$@"
         ;;
     query)
         if [ "${2:-}" = desktop ] || [ "${2:-}" = windows ]; then
@@ -313,7 +371,7 @@ A11Y_HELP
                     exit 1
                 }
                 exec "$GUILE" -q --no-auto-compile -c "$client_prelude"'
-                  (use-modules (ice-9 rdelim))
+                  (use-modules (ice-9 binary-ports) (ice-9 textual-ports) (rnrs bytevectors))
                   (let* ((args (cdr (member "--" (command-line))))
                          (ipc-path (car args))
                          (events-path (cadr args))
@@ -321,46 +379,85 @@ A11Y_HELP
                          (events (and (unix-socket? events-path)
                                       (false-if-exception
                                        (connect-private events-path))))
-                         (interval (if events 2 1)))
+                         (event-buffer (and events (make-bytevector 8192)))
+                         (interval (if events 2 1))
+                         (next-poll 0)
+                         (last-file #f)
+                         (last-bytes #f))
+                    (define (microseconds)
+                      (quotient (* (get-internal-real-time) 1000000)
+                                internal-time-units-per-second))
+                    (define (same-file? current previous)
+                      (and previous
+                           (= (stat:dev current) (stat:dev previous))
+                           (= (stat:ino current) (stat:ino previous))
+                           (= (stat:size current) (stat:size previous))
+                           (= (stat:mtime current) (stat:mtime previous))
+                           (= (stat:mtimensec current) (stat:mtimensec previous))
+                           (= (stat:ctime current) (stat:ctime previous))
+                           (= (stat:ctimensec current) (stat:ctimensec previous))))
                     (define (current-status)
                       (false-if-exception
                        (call-with-input-file status-path
                          (lambda (port)
-                           (let ((text (read-string port)))
-                             (and (string? text)
-                                  (not (string-null? text))
-                                  (string-trim-right text #\newline)))))))
+                           (let* ((opened (stat port))
+                                  (bytes (get-bytevector-all port)))
+                             ;; A rename may race the path stat. Remember the
+                             ;; file we actually read, even if it was empty.
+                             (set! last-file opened)
+                             (and (bytevector? bytes)
+                                  (not (and last-bytes (bytevector=? bytes last-bytes)))
+                                  (let ((text (call-with-input-bytevector bytes
+                                                (lambda (input)
+                                                  (set-port-encoding! input "UTF-8")
+                                                  (set-port-conversion-strategy!
+                                                   input (port-conversion-strategy port))
+                                                  (get-string-all input)))))
+                                    (set! last-bytes bytes)
+                                    (and (string? text)
+                                         (not (string-null? text))
+                                         (string-trim-right text #\newline)))))))))
                     (define (emit-if-changed last)
                       (let ((current (current-status)))
                         (if (and current (not (equal? current last)))
                             (begin (display current) (newline) (force-output)
                                    current)
                             last)))
+                    (define (poll-status last)
+                      (set! next-poll (+ (microseconds) (* interval 1000000)))
+                      (emit-if-changed last))
                     ;; An event line arrives from the sync path, but the
                     ;; compositor writes status.json from a deferred timer
-                    ;; a moment later; reading at once would re-emit the
-                    ;; previous document and leave the real change to the
-                    ;; safety poll.  Give the write up to 300 ms to land.
+                    ;; a moment later. Give the write up to 300 ms to land
+                    ;; and re-read only when the file metadata changes.
                     (define (emit-after-event last)
                       (let retry ((left 12))
-                        (let ((now (emit-if-changed last)))
+                        (let ((now (if (>= (microseconds) next-poll)
+                                       (poll-status last)
+                                       (let ((current (false-if-exception (stat status-path))))
+                                         (if (and current (not (same-file? current last-file)))
+                                             (emit-if-changed last)
+                                             last)))))
                           (if (or (not (eq? now last)) (zero? left))
                               now
                               (begin (usleep 25000) (retry (- left 1)))))))
-                    (let loop ((last (emit-if-changed #f)))
+                    (set-port-encoding! (current-output-port) "UTF-8")
+                    (let loop ((last (poll-status #f)))
                       (when (unix-socket? ipc-path)
                         (if events
-                            (let ((ready (car (select (list events) (quote ())
-                                                      (quote ()) interval))))
-                              (when (and (pair? ready)
-                                         (eof-object? (read-line events)))
-                                (exit 0))
-                              (loop (if (pair? ready)
-                                        (emit-after-event last)
-                                        (emit-if-changed last))))
+                            (let* ((remaining (max 0 (- next-poll (microseconds))))
+                                   (ready (car (select (list events) (quote ()) (quote ())
+                                                       (quotient remaining 1000000)
+                                                       (modulo remaining 1000000)))))
+                              (if (pair? ready)
+                                  ;; Wakeup bytes need no decoding. Read one
+                                  ;; bounded batch so floods cannot delay polls.
+                                  (unless (zero? (recv! events event-buffer))
+                                    (loop (emit-after-event last)))
+                                  (loop (poll-status last))))
                             (begin
                               (sleep interval)
-                              (loop (emit-if-changed last))))))))' \
+                              (loop (emit-if-changed last)))))))' \
                     -- "$socket_path" "$events_socket_path" "$status_path"
                 ;;
             *)

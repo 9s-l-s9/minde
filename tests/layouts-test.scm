@@ -34,7 +34,7 @@
 (when (file-exists? %layouts-file) (delete-file %layouts-file))
 
 (use-modules (minde compositor frames))
-(use-modules (minde layouts))
+(use-modules (minde layouts) (minde compositor model))
 
 ;; ---------------------------------------------------------------------
 ;; Tiny assertion helpers
@@ -137,6 +137,29 @@
 (check "user snapshots can be updated by reloading"
        (layout-spec "old-user") '(vsplit 1/2 leaf leaf))
 
+;; Loading merges like registering each entry in turn: untouched names keep
+;; their place, reloaded names move to the end in order of their last
+;; occurrence with its spec, configuration names are skipped, and the
+;; revision advances once per registered entry.
+(let ((before (layout-names))
+      (revision (@@ (minde compositor revision) %revision)))
+  (write-versioned-datum-file %layouts-file 'minde-layouts 1
+                             '(("dup" . leaf) ("full" . leaf) ("old-user" . leaf)
+                               ("dup" vsplit 1/2 leaf leaf) ("new" . leaf)))
+  (load-layouts!)
+  (check "bulk load keeps untouched names first, then last occurrences"
+         (layout-names)
+         (append (remove (lambda (name) (member name '("dup" "old-user" "new"))) before)
+                 '("old-user" "dup" "new")))
+  (check "bulk load keeps the last occurrence's spec"
+         (layout-spec "dup") '(vsplit 1/2 leaf leaf))
+  (check "bulk load leaves configuration presets alone"
+         (layout-spec "full") '(hsplit 1/2 leaf leaf))
+  (check "bulk load advances the revision once per registration"
+         (- (@@ (minde compositor revision) %revision) revision) 4))
+(write-versioned-datum-file %layouts-file 'minde-layouts 1
+                           '(("old-user" vsplit 1/2 leaf leaf)))
+
 ;; A configuration preset replaces a saved layout of its name on every
 ;; load, so saving under that name must not report success.
 (check "saving under a configuration preset is refused" (save-layout! "full") #f)
@@ -147,6 +170,34 @@
 (check "a refused save leaves the file untouched"
        (read-versioned-datum-file %layouts-file 'minde-layouts 1)
        '(("old-user" vsplit 1/2 leaf leaf)))
+
+(let* ((shared (list 'vsplit 1/2 'leaf 'leaf))
+       (spec (list 'hsplit 1/2 shared shared)))
+  (check-true "layout validation accepts a shared subtree" (valid-layout-spec? spec))
+  (apply-layout-spec! spec)
+  (let ((fs (frame-leaves (current-tree))))
+    (check "shared specs build independent frame records"
+           (length (delete-duplicates fs eq?)) 4))
+  (set-car! (cddr shared) spec)
+  (check "layout validation rejects a child cycle" (valid-layout-spec? spec) #f))
+(let ((cyclic-spine (list 'hsplit 1/2 'leaf 'leaf)))
+  (set-cdr! (last-pair cyclic-spine) cyclic-spine)
+  (check "layout validation rejects a cdr cycle" (valid-layout-spec? cyclic-spine) #f))
+
+(update-output-geometry! -11 13 101 79)
+(apply-layout-spec! '(hsplit 1/2 leaf (vsplit 1/2 leaf leaf)))
+(check "dump uses the exact rounded widths and heights on an offset head"
+       (dump-layout-spec) '(hsplit 50/101 leaf (vsplit 40/79 leaf leaf)))
+
+(apply-layout-spec! 'leaf)
+(set-frame-window-ids! (current-frame) '(1 2 1 1 3 4))
+(set-frame-current-window! (current-frame) 4)
+(apply-layout-spec! '(hsplit 1/2 leaf leaf))
+(check "redistribution keeps first occurrences on each leaf and preserves mirrored IDs"
+       (cdr (dump-frames)) '(((4 2 1) (1 3)) (4 1) 0))
+(restore-frames! '((hsplit 1/2 leaf leaf) ((91 4 4)) (91) 8))
+(check "restore preserves duplicate live orphans, pads missing stacks and clamps selection"
+       (cdr (dump-frames)) '(((4 4 2 1 1 3) ()) (4 #f) 1))
 
 (delete-file %layouts-file)
 

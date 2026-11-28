@@ -7,7 +7,7 @@ use smithay::{
         PointerMotionEvent, ProximityState, TabletToolAxisEvent, TabletToolButtonEvent,
         TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState, TouchEvent,
     },
-    desktop::{Window, WindowSurfaceType, layer_map_for_output},
+    desktop::Window,
     input::{
         keyboard::{FilterResult, keysyms as xkb},
         pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
@@ -18,6 +18,8 @@ use smithay::{
     wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::state::{SurfaceHit, SurfaceOwner};
 
 type SurfaceTarget = Option<(WlSurface, Point<f64, Logical>)>;
 
@@ -303,6 +305,7 @@ impl MindeState {
                 if self.locked {
                     self.enforce_lock_focus();
                 }
+                let mut input_group = 0;
                 let intercepted = keyboard.input::<(), _>(
                     self,
                     key_code,
@@ -310,6 +313,7 @@ impl MindeState {
                     serial,
                     time,
                     |data, mods, keysym_handle| {
+                        input_group = mods.serialized.layout_effective;
                         if key_state == KeyState::Released {
                             if data.key_repeat.as_ref().is_some_and(|(c, _)| *c == key_code.raw()) {
                                 data.cancel_key_repeat();
@@ -389,17 +393,8 @@ impl MindeState {
                                 return FilterResult::Forward;
                             }
 
-                            // xkbcommon's name ("t", "Return"), not the
-                            // xkeysym constant name ("XK_t") from `.name()`.
-                            let name = smithay::input::keyboard::xkb::keysym_get_name(keysym);
-                            // The text this key produces under the active
-                            // keymap (empty for Return/Backspace/etc.) --
-                            // what the native input prompt inserts.
-                            let mut utf8 = smithay::input::keyboard::xkb::keysym_to_utf8(keysym);
-                            utf8.retain(|c| !c.is_control());
-                            let consumed =
-                                guile::handle_key(mods_bitmask(mods), keysym.raw(), &name, &utf8);
-                            if consumed {
+                            let m = mods_bitmask(mods);
+                            if let Some((n, u)) = guile::handle_key_press(m, keysym) {
                                 // Compositor-side auto-repeat: consumed keys
                                 // never come back from libinput as repeats,
                                 // so while a prompt/mode asked for repeat
@@ -407,13 +402,11 @@ impl MindeState {
                                 // from a timer until the key is released.
                                 if data.key_repeat_enabled && data.keyboard_repeat.rate > 0 {
                                     let code = key_code.raw();
-                                    let (m, k) = (mods_bitmask(mods), keysym.raw());
+                                    let k = keysym.raw();
                                     let timer =
                                         smithay::reexports::calloop::timer::Timer::from_duration(
                                             std::time::Duration::from_millis(data.keyboard_repeat.delay as u64),
                                         );
-                                    let n = name.clone();
-                                    let u = utf8.clone();
                                     let token =
                                         data.handle.insert_source(timer, move |_, _, state| {
                                             use smithay::reexports::calloop::timer::TimeoutAction;
@@ -450,10 +443,10 @@ impl MindeState {
                     self.keyboard_presses
                         .press(key_code.raw(), intercepted.is_none());
                 }
-                // XKB group toggles (grp:* options) change the layout
-                // inside xkbcommon; notice them for (wm-keyboard-layouts)
-                // and handle-keyboard-layout-changed!.
-                if key_state == KeyState::Pressed {
+                // The filter already received the effective XKB group.
+                // Re-read the live state on a change because key policy
+                // can switch the layout from inside that filter.
+                if self.keyboard_layout_group_changed(input_group) {
                     self.refresh_keyboard_layouts();
                 }
             }
@@ -468,11 +461,12 @@ impl MindeState {
                 );
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
-                let Some(proposed) = self.absolute_input_position(&event) else {
+                let device_id = event.device().id();
+                let Some(proposed) = self.absolute_input_position_for(&device_id, &event) else {
                     return;
                 };
                 self.pointer_absolute_motion(
-                    AbsolutePointerSource::Device(event.device().id()),
+                    AbsolutePointerSource::Device(device_id),
                     proposed,
                     event.time_msec(),
                     event.time(),
@@ -531,12 +525,12 @@ impl MindeState {
                     return;
                 };
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(location);
+                let hit = self.surface_hit(location);
 
                 // Tap-to-focus: a touch-down on an unfocused toplevel raises
                 // and focuses it, mirroring click-to-focus in the
                 // PointerButton arm.
-                self.focus_surface_under(location, serial);
+                self.focus_surface_under(location, serial, Some(hit.as_ref()));
 
                 let event = DownEvent {
                     slot: event.slot(),
@@ -545,7 +539,7 @@ impl MindeState {
                     time: event.time_msec(),
                 };
                 self.touch_contacts.down(&event);
-                touch.down(self, under, &event);
+                touch.down(self, hit.map(|hit| hit.target), &event);
             }
             InputEvent::TouchMotion { event, .. } => {
                 let Some(touch) = self.seat.get_touch() else {
@@ -554,13 +548,18 @@ impl MindeState {
                 let Some(location) = self.absolute_input_position(&event) else {
                     return;
                 };
-                let under = self.surface_under(location);
                 let event = TouchMotionEvent {
                     slot: event.slot(),
                     location,
                     time: event.time_msec(),
                 };
                 if self.touch_contacts.motion(&event) {
+                    // The default grab uses the original down target and origin.
+                    // Other grabs, including touch DnD, need the moving target.
+                    let under = touch
+                        .is_grabbed()
+                        .then(|| self.surface_under(location))
+                        .flatten();
                     touch.motion(self, under, &event);
                 }
             }
@@ -811,6 +810,17 @@ impl MindeState {
         button_state: ButtonState,
         time_msec: u32,
     ) {
+        self.pointer_button_event_with_hit(source, button, button_state, time_msec, None);
+    }
+
+    fn pointer_button_event_with_hit(
+        &mut self,
+        source: PointerButtonSource,
+        button: u32,
+        button_state: ButtonState,
+        time_msec: u32,
+        hit: Option<Option<&SurfaceHit>>,
+    ) {
         if self.locked
             && button_state == ButtonState::Pressed
             && !matches!(source, PointerButtonSource::Device(_))
@@ -831,7 +841,8 @@ impl MindeState {
 
         if ButtonState::Pressed == button_state
             && !pointer.is_grabbed()
-            && let Some(window) = self.focus_surface_under(pointer.current_location(), serial)
+            && let Some((id, window)) =
+                self.focus_surface_under(pointer.current_location(), serial, hit)
         {
             // Super+drag on a floating window: left = move,
             // right = resize from the bottom-right corner.
@@ -839,43 +850,37 @@ impl MindeState {
             // the press is still forwarded through
             // pointer.button below so current_pressed()
             // tracks the drag button.
-            let floating = self
-                .id_for_window(&window)
-                .map(|id| self.floating_ids.contains(&id))
-                .unwrap_or(false);
-            if floating
+            if self.floating_ids.contains(&id)
+                && !self.locked
+                && !pointer.is_grabbed()
                 && keyboard.modifier_state().logo
                 && (button == BTN_LEFT || button == BTN_RIGHT)
+                && let Some(rect) = self.space.element_geometry(&window)
             {
                 let start_data = smithay::input::pointer::GrabStartData {
                     focus: None,
                     button,
                     location: pointer.current_location(),
                 };
-                self.space.raise_element(&window, true);
+                self.raise_window_for_drag(&window);
                 self.schedule_redraw();
-                if let Some(rect) = self.space.element_geometry(&window) {
-                    let id = self.id_for_window(&window);
-                    if button == BTN_LEFT {
-                        let grab = crate::grabs::MoveSurfaceGrab {
-                            start_data,
-                            window,
-                            initial_window_location: rect.loc,
-                        };
-                        pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
-                    } else {
-                        let grab = crate::grabs::ResizeSurfaceGrab::start(
-                            start_data,
-                            window,
-                            crate::grabs::ResizeEdge::BOTTOM_RIGHT,
-                            rect,
-                        );
-                        pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
-                    }
-                    if let Some(id) = id {
-                        self.begin_geometry_grab(id);
-                    }
+                if button == BTN_LEFT {
+                    let grab = crate::grabs::MoveSurfaceGrab {
+                        start_data,
+                        window,
+                        initial_window_location: rect.loc,
+                    };
+                    pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+                } else {
+                    let grab = crate::grabs::ResizeSurfaceGrab::start(
+                        start_data,
+                        window,
+                        crate::grabs::ResizeEdge::BOTTOM_RIGHT,
+                        rect,
+                    );
+                    pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
                 }
+                self.begin_geometry_grab(id);
                 pointer.button(
                     self,
                     &ButtonEvent {
@@ -930,24 +935,36 @@ impl MindeState {
         &self,
         event: &impl AbsolutePositionEvent<I>,
     ) -> Option<Point<f64, Logical>> {
-        self.absolute_inputs.position(
-            &self.space,
-            &event.device().id(),
-            event.position_transformed((1, 1).into()),
-        )
+        self.absolute_input_position_for(&event.device().id(), event)
+    }
+
+    /// Same, for callers that already hold the device id and reuse it, so
+    /// the id string is allocated once per event.
+    fn absolute_input_position_for<I: InputBackend>(
+        &self,
+        id: &str,
+        event: &impl AbsolutePositionEvent<I>,
+    ) -> Option<Point<f64, Logical>> {
+        self.absolute_inputs
+            .position(&self.space, id, event.position_transformed((1, 1).into()))
     }
 
     /// Clicks, taps and stylus tips share hit-testing and Scheme focus policy.
-    /// Return the actual window target for optional compositor move/resize.
+    /// Some(None) records a known miss.
     fn focus_surface_under(
         &mut self,
         location: Point<f64, Logical>,
         serial: smithay::utils::Serial,
-    ) -> Option<Window> {
+        hit: Option<Option<&SurfaceHit>>,
+    ) -> Option<(u64, Window)> {
         use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
 
         if self.locked {
-            if let Some(surface) = self.lock_root_at(location) {
+            let root = match hit {
+                Some(hit) => hit.and_then(|hit| self.lock_input_root(&hit.target.0)),
+                None => self.lock_root_at(location),
+            };
+            if let Some(surface) = root {
                 self.set_keyboard_focus(Some(surface), serial);
             }
             return None;
@@ -957,38 +974,33 @@ impl MindeState {
             self.set_keyboard_focus(Some(surface), serial);
             return None;
         }
-        let (surface, _) = self.surface_under(location)?;
-        let layer = self.space.outputs().find_map(|output| {
-            layer_map_for_output(output)
-                .layer_for_surface(&surface, WindowSurfaceType::ALL)
-                .cloned()
-        });
-        if let Some(layer) = layer {
-            let state = layer.cached_state();
-            if state.keyboard_interactivity == KeyboardInteractivity::OnDemand
-                || (state.keyboard_interactivity == KeyboardInteractivity::Exclusive
-                    && matches!(state.layer, Layer::Top | Layer::Overlay))
-            {
-                self.set_keyboard_focus(Some(layer.wl_surface().clone()), serial);
+        let computed;
+        let hit = match hit {
+            Some(hit) => hit?,
+            None => {
+                computed = self.surface_hit(location)?;
+                &computed
             }
-            return None;
+        };
+        match &hit.owner {
+            SurfaceOwner::Layer(layer) => {
+                let state = layer.cached_state();
+                if state.keyboard_interactivity == KeyboardInteractivity::OnDemand
+                    || (state.keyboard_interactivity == KeyboardInteractivity::Exclusive
+                        && matches!(state.layer, Layer::Top | Layer::Overlay))
+                {
+                    self.set_keyboard_focus(Some(layer.wl_surface().clone()), serial);
+                }
+                None
+            }
+            SurfaceOwner::Window(window) => {
+                let id = self.id_for_window(window)?;
+                // Scheme can synchronously move or remove the hit window.
+                guile::on_pointer_focus(id);
+                self.windows.get(&id).map(|window| (id, window.clone()))
+            }
+            SurfaceOwner::Lock => None,
         }
-        // Include subsurfaces and popups; never focus an occluded window
-        // solely because its bounding box contains the input position.
-        let window = self
-            .space
-            .elements()
-            .find(|window| {
-                let mut owns = false;
-                window.with_surfaces(|candidate, _| owns |= candidate == &surface);
-                owns
-            })
-            .cloned()?;
-        let id = self.id_for_window(&window)?;
-        // No references into compositor state may cross this callback:
-        // Scheme can apply layout and focus commands synchronously.
-        guile::on_pointer_focus(id);
-        Some(window)
     }
 
     /// Tablet tool axis (motion + pressure/tilt/distance/etc.). Transforms the
@@ -999,7 +1011,8 @@ impl MindeState {
     /// DeviceAdded, tool from proximity) for the tablet path; otherwise this is
     /// pure pointer emulation.
     fn on_tablet_tool_axis<I: InputBackend>(&mut self, event: &impl TabletToolAxisEvent<I>) {
-        let Some(location) = self.absolute_input_position(event) else {
+        let device_id = event.device().id();
+        let Some(location) = self.absolute_input_position_for(&device_id, event) else {
             return;
         };
         let tablet_seat = self.seat.tablet_seat();
@@ -1061,7 +1074,7 @@ impl MindeState {
                 // hover/enter-leave are delivered; constraints only ever apply
                 // to real pointer focus, which a stylus never grabs.
                 self.pointer_absolute_motion_with_target(
-                    AbsolutePointerSource::Tablet(event.device().id()),
+                    AbsolutePointerSource::Tablet(device_id),
                     location,
                     event.time_msec(),
                     event.time(),
@@ -1129,26 +1142,34 @@ impl MindeState {
                 // iff the press was emulated, even if awareness or the
                 // surface under the tool changes mid-stroke -- recomputing on
                 // tip-up could leave a stuck emulated button.
-                let aware = self
-                    .surface_under(self.pointer_location)
-                    .map(|(s, _)| self.client_is_tablet_aware(&s))
-                    .unwrap_or(false);
+                let location = self.pointer_location;
+                let hit = self.surface_hit(location);
+                let aware = hit
+                    .as_ref()
+                    .is_some_and(|hit| self.client_is_tablet_aware(&hit.target.0));
                 let route = tool_route(tool.is_some(), aware);
-                // Pointer emulation performs the same focus step in the
-                // button path; call the policy hook only once per tip-down.
+                // Pointer emulation performs the focus step in the button path.
                 if route == ToolRoute::Tablet {
-                    self.focus_surface_under(self.pointer_location, serial);
+                    self.focus_surface_under(location, serial, Some(hit.as_ref()));
                 }
                 if let Some(tool) = tool.as_ref() {
                     tool.tip_down(serial, event.time_msec());
                 }
                 self.stylus_tip_emulated = route == ToolRoute::Pointer;
                 if self.stylus_tip_emulated {
-                    self.pointer_button_event(
+                    // Tablet-only motion can move the visible cursor without
+                    // moving the wl_pointer. Reuse a hit only at its location.
+                    let pointer_hit = self
+                        .seat
+                        .get_pointer()
+                        .filter(|pointer| pointer.current_location() == location)
+                        .map(|_| hit.as_ref());
+                    self.pointer_button_event_with_hit(
                         PointerButtonSource::Tablet(event.device().id()),
                         BTN_LEFT,
                         ButtonState::Pressed,
                         event.time_msec(),
+                        pointer_hit,
                     );
                 }
             }

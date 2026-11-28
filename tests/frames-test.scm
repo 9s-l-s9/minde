@@ -67,6 +67,50 @@
   (format #t "FATAL - ~a~%" msg)
   (exit 1))
 
+;; A weak-key table can still retain a key when a cached value points back
+;; to it. Observe otherwise unreachable frames independently of the cache.
+(define (observe-discarded-leaves)
+  (let ((observed (make-weak-key-hash-table)))
+    (do ((n 0 (+ n 1))) ((= n 256) observed)
+      (let ((f (make-frame 0 0 10 10 '() #f)))
+        (frame-leaves f)
+        (hashq-set! observed f #t)))))
+(let ((observed (observe-discarded-leaves)))
+  (do ((n 0 (+ n 1))) ((= n 5)) (gc))
+  (check "discarded frame-leaves singletons can be collected"
+         (hash-fold (lambda (key value n) (+ n 1)) 0 observed) 0))
+
+(let ((a (make-frame 0 0 10 10 '(1) 1))
+      (b (make-frame 0 0 10 10 '(1) 1))
+      (table (make-hash-table)))
+  (hash-set! table a 'found)
+  (frame-leaves a)
+  (check-true "inspecting one frame preserves structural equality" (equal? a b))
+  (frame-leaves b)
+  (check-true "two inspected frames compare structurally equal"
+              (catch 'stack-overflow (lambda () (equal? a b)) (lambda _ #f)))
+  (check "inspected frames remain equal? hash keys" (hash-ref table b) 'found))
+
+(let ((geometry (@ (minde windows) window-geometry))
+      (focus-rect (@@ (minde compositor frames) wm-focus-rect))
+      (user (resolve-module '(guile-user))))
+  (check "missing optional geometry is silent"
+         (with-output-to-string (lambda () (geometry 1))) "")
+  (check "required fixed and variadic calls share the missing-name report"
+         (with-output-to-string
+           (lambda ()
+             (focus-rect 0 0 1 1)
+             ((@ (minde compositor rust) rust-call) 'wm-focus-rect 0 0 1 1)))
+         "minde: wm-focus-rect unbound, ignoring call\n")
+  (module-define! user 'wm-window-geometry (lambda (id) (list id)))
+  (check "fixed bridge retries after a miss" (geometry 71) '(71))
+  (module-define! user 'wm-window-geometry (lambda (id) (+ id 1)))
+  (check "fixed bridge observes replacement" (geometry 71) 72)
+  (module-define! user 'wm-window-geometry (lambda (id) (throw 'stub-error id)))
+  (check "fixed bridge propagates a primitive exception"
+         (catch 'stub-error (lambda () (geometry 71)) (lambda (_ id) id)) 71)
+  (module-define! user 'wm-window-geometry (lambda (_) #f)))
+
 ;; ---------------------------------------------------------------------
 ;; Set up a 1280x720 output, matching the stub.
 ;; ---------------------------------------------------------------------

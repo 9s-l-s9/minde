@@ -8,7 +8,14 @@ if [ "${1:-}" != --isolated ]; then
     trap 'rm -rf "$bus_runtime"' EXIT
     unset DISPLAY WAYLAND_DISPLAY AT_SPI_BUS_ADDRESS
     export XDG_RUNTIME_DIR="$bus_runtime"
-    dbus-run-session -- sh tests/a11y-e2e.sh --isolated
+    # The development manifest has no interpreter. Add it to the GTK3 fixture's test shell
+    # when the caller provided GTK bindings without one.
+    if command -v guix >/dev/null && ! python3 -c 'import gi' 2>/dev/null; then
+        dbus-run-session -- guix shell -m manifest.scm python python-pygobject \
+            gtk+@3 at-spi2-core dbus gobject-introspection -- sh tests/a11y-e2e.sh --isolated
+    else
+        dbus-run-session -- sh tests/a11y-e2e.sh --isolated
+    fi
     exit $?
 fi
 . tests/lib/nested-compositor.sh
@@ -69,7 +76,18 @@ for backend in wayland x11; do
     done
     if [ -z "$ready" ]; then cat "$out/find.err" "$out/find.json" >&2; exit 1; fi
     jq -e '.ok and .result.role == "push-button" and .result.name == "Finish"' "$out/find.json"
-    a11y tree --depth 4 | jq -e . >/dev/null
+    helper() {
+        operation=$1
+        shift
+        LC_ALL=C timeout 18 scripts/minde-a11y "$operation" --window "$id" \
+            --ipc-socket "$XDG_RUNTIME_DIR/minde-ipc.sock" "$@"
+    }
+    helper tree --depth 4 >"$out/$backend-standalone.json"
+    a11y tree --depth 4 >"$out/$backend-mindectl.json"
+    cmp "$out/$backend-standalone.json" "$out/$backend-mindectl.json"
+    [ ! -e "$XDG_RUNTIME_DIR/minde/a11y.sock" ]
+    helper find --within-name Geräteeinstellungen --role push-button --name Duplicate \
+        | jq -e '.ok and .result.name == "Duplicate"' >/dev/null
     if a11y click --role push-button --name Missing >"$out/missing.json" 2>"$out/missing.err"; then
         echo "Missing button unexpectedly accepted" >&2; exit 1
     fi
@@ -78,8 +96,12 @@ for backend in wayland x11; do
         echo "Ambiguous button unexpectedly accepted" >&2; exit 1
     fi
     jq -e '.error == "ambiguous"' "$out/duplicate.json"
-    a11y select --role combo-box --name 'Model time units' --value hours
-    a11y set-text --role text --name Capacity --value 3
+    a11y batch >"$out/$backend-batch.json" <<'OPS'
+[{"op":"select","role":"combo-box","name":"Model time units","value":"hours"},
+ {"op":"set-text","role":"text","name":"Capacity","value":"3"},
+ {"op":"inspect","role":"text","name":"Capacity"}]
+OPS
+    jq -e '.ok and .results[0] and .results[1] and .results[2].text == "3"' "$out/$backend-batch.json"
     a11y focus --role push-button --name Finish
     a11y focus --role text --name Capacity
     a11y inspect --role text --name Capacity >"$out/field.json"

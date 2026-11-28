@@ -22,7 +22,7 @@ mod window;
 pub mod wlr_screencopy;
 mod xdg_decoration;
 mod xdg_shell;
-mod xwayland;
+pub(crate) mod xwayland;
 
 use crate::MindeState;
 use keyboard_focus::KeyboardFocusTarget;
@@ -54,12 +54,9 @@ impl MindeState {
             return;
         };
         let focus = focus.map(|surface| {
-            let x11 = self
-                .windows
-                .values()
-                .filter_map(|window| window.x11_surface())
-                .find(|window| window.wl_surface().as_ref() == Some(&surface))
-                .cloned();
+            let x11 = crate::state::window_for_surface(&surface)
+                .filter(|window| self.id_for_window(window).is_some())
+                .and_then(|window| window.x11_surface().cloned());
             KeyboardFocusTarget { surface, x11 }
         });
         keyboard.set_focus(self, focus, serial);

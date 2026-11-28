@@ -101,6 +101,38 @@
 (key "Return" "")
 (check "plain string items stand for themselves" %selected "two")
 
+
+;; Numbered selections are relative to the scrolled page.
+(define (open-paged-menu)
+  (select-from-menu (map (lambda (n) (cons (format #f "row ~a" n) n)) (iota 20))
+                    (lambda (v) (set! %selected v))
+                    #:prompt "rows:"
+                    #:on-abort (lambda () (set! %aborted (+ %aborted 1)))))
+
+(open-paged-menu)
+(key "Up" "")
+(check "backward wrapping scrolls to the last page" %shown
+       (string-join '("rows:" "  0 row 5" "  1 row 6" "  2 row 7"
+                      "  3 row 8" "  4 row 9" "  5 row 10" "  6 row 11"
+                      "  7 row 12" "  8 row 13" "  9 row 14" "    row 15"
+                      "    row 16" "    row 17" "    row 18" ">   row 19")
+                    "\n"))
+(key "3" "3")
+(check "digit on the last page selects its payload" %selected 8)
+
+(open-paged-menu)
+(key "Up" "")
+(key "Down" "")
+(check-true "forward wrapping returns to the first page" (shown-has? "> 0 row 0"))
+(check-true "remaining row count appears again" (shown-has? "  ... (5 more)"))
+(key "z" "z")
+(check "empty filtered view" %shown "rows: [z]\n  (no match)")
+(key "Up" "")
+(check "moving in an empty filtered view" %shown "rows: [z]\n  (no match)")
+(let ((before %aborted))
+  (key "Return" "")
+  (check "selecting an empty view aborts" %aborted (+ before 1)))
+
 (if (zero? %failures)
     (format #t "all tests passed~%")
     (begin (format #t "~a failure(s)~%" %failures)

@@ -1,5 +1,272 @@
 # Performance measurements
 
+## Native AT-SPI on desktop applications (2026-11-28)
+
+Median wall time in milliseconds for 11 successful invocations of each command.
+Each sample launched `target/debug/mindectl-ipc` in a private D-Bus session
+with nested minde on Xvfb. Timings include window validation, bus setup and
+reply transfer. Other host work ran during sampling.
+
+| Window | Nodes at depth 3 | Tree | Find | Inspect | Find + inspect batch |
+|---|---:|---:|---:|---:|---:|
+| Inkscape 1.4.3, SVG document | 542 | 514.34 | 432.58 | 245.08 | 401.84 |
+| GIMP 3.2.0, welcome dialog | 19 | 14.27 | 22.33 | 21.91 | 40.07 |
+| LibreOffice Writer 25.2.5.2, blank document | 32 | 19.21 | 17.13 | 15.52 | 28.80 |
+
+Inkscape's selector used the “Zoom with window size” checkbox at depth 4.
+GIMP and Writer used the “Close” button at depths 8 and 3 respectively.
+All three controls advertised and accepted the click action. The GIMP image
+stayed open after its welcome dialog closed. Qt Widgets Designer 6.9.2
+also returned a 67-node tree at depth 2.
+
+Inkscape initially returned `UnknownMethod` for `Cache.GetItems` on the
+accessibility bus. A depth-3 tree then needed 542 role queries and 543
+property reads. The application exported the cache on its private D-Bus
+socket. The client can now read that cache after checking the socket UID
+and application PID. For depth-limited reads it first tries a live walk
+of up to 63 nodes. This keeps a small dialog from paying to serialize all
+of the application's windows. Eager cache loading took 144 ms for the
+GIMP tree and 502 ms for Writer in the same fixture.
+
+## Native control measurements (Waves P1–P3)
+
+| Workload | Measured result |
+| --- | ---: |
+| AT-SPI2 cold-start measurements | 9.94 ms / 27.59 ms |
+| Native browser control vs. previous helper | 55.8× faster |
+| Native `surfaces` vs. previous helper | 35.9× faster |
+| Cached Scheme `capabilities` | 0.161 ms |
+| Cached Scheme `desktop-snapshot` | 0.164 ms |
+| Persistent IPC `batch` | 0.144–0.215 ms |
+
+Each cold AT-SPI2 invocation connects directly to the accessibility bus.
+The browser and surface measurements use the native client. The persistent
+batch reuses its compositor connection and measured 0.00% idle CPU.
+
+## Earlier integrated control and accessibility latency (2026-11-28)
+
+The public `scripts/mindectl` launcher drove a nested winit compositor on Xvfb
+and a native Wayland GTK3 fixture. The host was a Core i5-6300U running Linux
+7.0.14. The Guix shell supplied Guile 3.0.11, Python 3.12.12 and Rust 1.93.0.
+The binaries used the repository's dev profile (opt-level 1, dependencies 3).
+Process and socket traces taken outside the timed runs verified each route.
+
+Each cell gives **median / p95 wall-clock milliseconds** over 21 samples per
+arm. Two warmup rounds preceded sampling. Arm order rotated through all six
+permutations, with builds and tests finished. P95 is the 20th ordered sample.
+Speedups are ratios of medians.
+
+### Accessibility
+
+The pre-wave launcher and helper at `d445789` used Guile to resolve the window
+and started Python for each operation. The forced path in that comparison used
+`MINDE_NO_NATIVE_CTL=1 MINDE_A11Y_DAEMON=0 MINDE_A11Y_SNAPSHOT=0`. Its
+one-shot Python helper resolved the window directly. The native path used
+`mindectl-ipc` and the warm `minde-a11y --serve` process over `a11y.sock`.
+
+| Workload | Pre-wave Guile + one-shot | Forced one-shot | Native + daemon | Speedup vs pre-wave | Speedup vs forced |
+|---|---:|---:|---:|---:|---:|
+| Find, 23 nodes | 208.182 / 213.204 | 181.558 / 184.468 | 20.553 / 24.125 | 10.13× | 8.83× |
+| Find, 976 nodes | 551.500 / 584.848 | 510.741 / 600.986 | 111.065 / 115.821 | 4.97× | 4.60× |
+| Six form operations, 23 nodes | 1311.600 / 1343.914 | 1179.411 / 1348.907 | 113.580 / 132.674 | 11.55× | 10.38× |
+
+The small fixture was `tests/clients/a11y-gtk3.py`. The large fixture used 160
+nested widget groups and a final target button. Both node counts came from
+the live accessibility tree. The six operations found a button, selected a
+unit, set a field, inspected it, then focused the button and the field.
+Both one-shot arms ran six separate CLI invocations. The native arm
+sent all six operations in one `mindectl a11y batch` invocation.
+
+### Compositor control
+
+Guile and native timings include a fresh launcher process per command.
+Each persistent `mindectl batch` sample timed one newline-delimited JSON
+request and its full response after the process was warm. The screenshot
+action allocated a receipt and waited for completion. Each resulting file
+was checked for its PNG signature.
+
+| Workload | Guile | Native | Persistent batch | Native vs Guile | Batch vs Guile |
+|---|---:|---:|---:|---:|---:|
+| `eval "(+ 1 2)"` | 23.186 / 23.721 | 6.089 / 6.290 | 0.471 / 0.605 | 3.81× | 49.22× |
+| `query windows --json` | 25.061 / 25.778 | 6.500 / 7.346 | 0.887 / 0.995 | 3.86× | 28.24× |
+| `query desktop --json` | 25.862 / 27.046 | 7.029 / 7.471 | 1.473 / 1.586 | 3.68× | 17.55× |
+| `call screenshot … --wait --json` | 46.648 / 47.175 | 28.860 / 30.143 | 23.654 / 24.670 | 1.62× | 1.97× |
+
+### Phase 2 launcher and hot-path measurements
+
+The Guix package installs the native ELF as `bin/mindectl`, so native commands
+incur zero shell-wrapper overhead. To measure that launch path in the same dev
+profile as the checkout wrapper, each invocation ran `eval "(+ 1 2)"` against
+an idle nested compositor and checked the result. After two warmup rounds,
+21 samples per arm rotated through all six launch orders.
+
+| One-shot launch path | Median (ms) | P95 (ms) |
+|---|---:|---:|
+| Direct ELF (`target/debug/mindectl-ipc`) | 2.046 | 2.155 |
+| Checkout wrapper (`scripts/mindectl` → same ELF) | 6.114 | 7.110 |
+| Forced Guile (`MINDE_NO_NATIVE_CTL=1 scripts/mindectl`) | 23.222 | 23.832 |
+
+| Workload | Phase 2 result |
+|---|---|
+| Unicode keymap generation | Median lookup fell from 2,289 µs uncached to 0.6 µs on a hit. The 16-entry LRU is scoped to the seat keymap generation and retains no borrowed XKB handle. |
+| PNG screenshot encoding | The default pure-Rust encoder produced 49–155× smaller files and encoded faster than the stored-block path on the UI and solid frames at 1080p and 4K, with zero new crates. |
+| Event journal replay | Caching parsed journal entries made a 500-event `events-since` query 3.97× faster. |
+
+## End-to-end Rust and Scheme performance pass — 2026-11-27
+
+A multi-wave optimization pass on `perf/hillclimb` (from base `8de4887`)
+reduced allocation, redundant traversal, timer churn, and event-loop stalls
+across both the Rust/Smithay compositor and the Guile 3.0 policy/CLI stack,
+with no public API changes (`doc/generated/api-catalog.scm` and
+`doc/generated/keybindings.md` unchanged).
+
+### Canonical Scheme & nested benchmarks (interleaved 5-pair medians, `8de4887` → final)
+
+Compiled separately under Guix Guile 3.0.11 with `GUILE_AUTO_COMPILE=0` and
+alternating A/B run order under concurrent host load:
+
+| Workload | Baseline (`8de4887`) | Final (`perf/hillclimb`) | Speedup |
+| --- | ---: | ---: | ---: |
+| `tests/bench-sync-frames.scm` 12w (2,000 focus changes) | 26.60 µs | 12.30 µs | 2.16× |
+| `tests/bench-sync-frames.scm` 100w (2,000 focus changes) | 104.00 µs | 18.70 µs | 5.56× |
+| `tests/bench-sync-frames.scm` 12w `MINDE_BENCH_GAPS=1` | 30.50 µs | 13.30 µs | 2.29× |
+| `tests/bench-sync-frames.scm` 12w `MINDE_BENCH_STATUS=1` (tmpfs) | 834.70 µs | 359.90 µs | 2.32× |
+| `tests/bench-sync-frames.scm` 100w `MINDE_BENCH_STATUS=1` (tmpfs) | 1,016.10 µs | 387.60 µs | 2.62× |
+| `current-state-json` end-to-end (5,000 iterations) | 94.61 µs | 18.09 µs | 5.23× |
+| `tests/bench-status-json.scm` generic `json-value` (20,000 iterations) | 62.75 µs | 52.36 µs | 1.20× |
+| `tests/bench-key-dispatch.sh` (live nested, compiled) | 1.43–1.64 µs | 0.42–0.89 µs | ~2–3× |
+| `tests/bench-nested.sh` idle / powered-off CPU | <0.2% / <0.2% | 0.00% / 0.00% | 0 extra renders |
+
+Additional wave measurements (interleaved 5-pair medians against `8de4887` or
+immediately preceding commit, stubbed primitives or GPU-free Rust replays):
+
+- **Scheme policy, IPC, control & CLI**: suffixless `load-from-path` now loads
+  compiled `.go` bytecode for `ipc-reply`, `event-stream`, `api-introspect`,
+  and `keymaps/stumpwm`; `wm-handle-key` avoids rest-list consing and skips
+  remap formatting when no remaps apply (400k forwarded keys: 935 → 130 ms CPU);
+  zero-allocation placement planning (1,000w unchanged sync: 64.4 MB → 151.7 KB
+  heap, 8.8× CPU); weak-key `%frame-leaves-cache` GC leak eliminated (10,300 →
+  0 retained dead leaves after GC); O(N) bytevector window numbering (11.0×),
+  bottom-up `tree-spec` (91.6× on 128-leaf chain), set-based dynamic retiling
+  (9.3×), bulk head/group/restore/layout passes (3.4–15.4×), exact app-id rule
+  index (3.7× at 1,000 rules); single-port `control-json` (3.5× CPU, 17.7× less
+  heap at 1,000w); early-exit `window-group` (61×), sealed receipt reuse
+  (128×), indexed menu navigation (47×), `stat`-hinted `mindectl subscribe
+  --json` (49 → 2 file opens), fork-free `mindectl` wrapper (`eval` ~30.4 →
+  25.9 ms), string-fragment UTF-8 status writes (also fixing ASCII `?`
+  transliteration in the compositor), and fast IPC reply encoding (live nested
+  `(desktop-snapshot)` reply: 1,651 → 389.5 µs).
+- **CLI startup breakdown (`TODO.md`)**: `mindectl eval '(+ 1 2)'` spends ~19 ms
+  in Guile exec/boot-9, ~5 ms loading `control-client.go`, ~1 ms socket/exit,
+  and 0.24 ms inside the compositor (1–4% of total).
+- **Rust core, commits, input & FFI**: role-gated popup lookups on surface
+  commits (100 unrelated popups: 53,130 → 23.0 ns, 2 → 0 global searches);
+  shared commit placement/geometry snapshot (3 → 1 Space lookups);
+  constraint-first pointer-constraint checks (32 rects absent: 665 → 1.26 ns);
+  Overlay-before-fullscreen pointer hits (100w: 1,533 → 388 ns); per-output
+  layer arrangement (4 heads: 4 → 1 arrangements); cached keyboard-layout
+  snapshots (180 → 1.10 ns/press, 4,096 → 16 locks); static `WmCommand::name()`
+  (108.8 → 2.51 ns); keyed X11 lookup (100w: 631 → 30.4 ns) and cached X11 PIDs
+  (100 → 1 XRes queries); cached absolute-device output routing (1,000 → 1
+  scans, up to 9.5×); idle child reaper blocks when empty (4 → 0 wakeups/1.1s).
+- **Rust rendering, capture & stalls**: output-targeted capture wakes (3 heads,
+  1,000 requests: 1,000/1,000/1,000 → 1,000/1/0 renders); frame-callback output
+  snapshotting & short-circuiting (12w: 2.96 → 1.11 µs); fused DRM scanout and
+  presentation walks (6 → 3 surface visits); streaming PNG (4K: 484.5 → 286.2 ms)
+  with shared BGRA snapshot; tight SHM single-copy (1.6×); message rasterizer
+  (5.9–64×); zero-churn idle notifier (1,000 events, 8 listeners: 16,000 → 8
+  timer ops, 1,727 → 24.6 µs); explicit syncobj zero-timeout fence wait fast
+  path on `renderD128` (17,126 → 1,980 ns, 0 eventfds when ready); DPMS-off
+  parked-frame timer gate (60 → 0 timers/dark minute); async off-loop DRM
+  connector probing (4 × 50 ms delayed ports + 10-event burst: max event-loop
+  stall 205.4 → 5.9 ms).
+
+Limits: nested Xvfb suites do not exercise physical DRM/udev hardware, VT
+switching, or GPU scanout throughput. Hardware validation on the reference
+laptops (including hotplug, VT-switch probe cancellation, and `wf-recorder`
+timing histograms) remains required before release.
+
+## Wave 2B capture and redraw work — 2026-11-26
+
+The baseline is `a827770` on `perf/hillclimb`. GPU-free replays alternate
+the previous and current paths within the same process. The work counts
+below are per workload. Physical DRM presentation latency and DMA-BUF
+throughput require a hardware run.
+
+| Workload | Work counted | Before | After |
+| --- | --- | ---: | ---: |
+| Two opposite 16×12 updates at 3840×2160 | Source bytes read | 33,177,600 | 1,536 |
+| Two ext clients, one additional 7×5 repair | Destination bytes copied | 66,355,200 | 3,212 |
+| One recorder or two matching recorders | Desktop assemblies per display frame | 2 | 1 |
+| Simultaneous cursor-included and cursor-free captures | Desktop assemblies per display frame | 3 | 1 |
+| 64×64 nested crop at 1× and 1.5× | Eligible layer trees imported | 8 | 1 |
+| Nine SHM frames rotating through three warmed 4K targets | Target misses | 9 | 0 |
+| Same nine frames under the 128 MiB cache budget | CPU readback bytes | 298,598,400 | 298,598,400 |
+| 4,000 mixed redraw requests on eight heads | Output geometry reads | 24,553 | 7,857 |
+| Same requests, with identical 7,394 scheduled heads | Staging vector allocations and growths | 3,612 | 0 |
+| 10,000 undamaged frames, 25% dirtied during cooldown | Calloop timer registrations | 10,000 | 2,500 |
+| 1,000 lock redraws at 4K, one 16×12 change every other frame, valid buffer age one | Submitted pixels | 8,294,400,000 | 8,390,208 |
+| Same lock workload | Swaps | 1,000 | 500 |
+| Unchanged 32-mode connector | Mode and preference write calls | 33 | 0 |
+| Selecting a 48×48 cursor from 64 frames | Temporary decoded pixel bytes | 1,179,648 | 0 |
+
+The median CPU times below come from one serial run of the interleaved benchmarks.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Apply prepared 4K mappings and repair two destination buffers | 9,850,447 ns | 6,058 ns |
+| Traverse 128 modeled windows, display only | 7,804 ns | 7,846 ns |
+| Same traversal, one recorder | 15,558 ns | 7,668 ns |
+| Same traversal, two matching recorders | 15,275 ns | 7,689 ns |
+| Same traversal, opposite cursor choices | 23,446 ns | 7,706 ns |
+| 4,000 mixed scheduling requests, eight heads | 3,433.33 µs | 1,354.90 µs |
+| 10,000 cooldown decisions and timer registrations/removals | 1,241.04 µs | 381.81 µs |
+| One unchanged 32-mode scan, userspace mode updates | 1,977 ns | 432 ns |
+| Select a frame from an in-memory 64-frame cursor file | 543,806 ns | 530 ns |
+
+Scene timings use Smithay’s real Space positioning with a point standing
+in for each imported element. The capture timing covers CPU transfers
+from prepared mappings. The cursor timing excludes disk I/O and the
+subsequent construction of the selected render buffer.
+
+The sparse transfer uses two readbacks and five destination rectangles.
+Bounding-box transfer used one readback and two destination rectangles.
+The test compares every byte of both repaired images. New cache images
+start with a full read, and wlr destinations receive a full copy. Each
+damage set holds at most eight rectangles. Merging uses a 64-pixel
+allowance and collapses dense sets at seven-eighths coverage.
+
+Nested probes counted one assembly per redraw for each recorder configuration.
+A 64×64 crop included a popup and a colored subsurface outside the parent
+rectangle. At both scales, every pixel matched the corresponding full-output
+crop. Seven distant layer trees were culled before import.
+
+The pressure replay fits three GPU targets and one 4K CPU image. Alternating
+SHM clients therefore still need full CPU rehydration, while retaining
+targets avoids their reallocation and preserves source damage history.
+The cache accounts for its own image storage and retains the existing
+exception for a single oversized scene.
+
+Point-based redraws account for the remaining geometry reads. Per-render
+Space and popup maintenance is retained because independent Wayland and
+Xwayland events can change surface membership between output renders.
+Cropped captures use live popup and subsurface bounds. X11 surface trees
+and cursor trees remain eligible where conservative early bounds are
+unavailable.
+
+Run the GPU-free replays from the repository root.
+
+```sh
+guix shell -m manifest.scm -- sh -ec '
+  export LD_LIBRARY_PATH="$GUIX_ENVIRONMENT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  for test in benchmark_sparse_capture benchmark_capture_cache_pressure \
+              measure_shared_scene_assembly measure_wave_2b_scheduler measure_lock_damage \
+              benchmark_unchanged_connector_modes benchmark_cursor_selection; do
+    cargo test --locked --bin minde "$test" -- --ignored --nocapture --test-threads=1
+  done
+'
+```
+
 ## Shared screen-capture work — 2026-11-14
 
 The `capture-damage` regression first reproduced full 1280×800 damage on an

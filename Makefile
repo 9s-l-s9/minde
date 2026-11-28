@@ -70,8 +70,11 @@ check-control: compile-scheme
 	$(GUILE) tests/message-cli-test.scm
 	$(GUILE) tests/control-transport-test.scm
 	$(GUILE) tests/control-cli-test.scm
+	@if [ -z "$${MINDE_NO_NATIVE_CTL+x}$${MINDE_GUILE+x}" ] && \
+	    { [ -x scripts/mindectl-ipc ] || [ -x target/release/mindectl-ipc ] || [ -x target/debug/mindectl-ipc ]; }; then \
+		MINDE_NO_NATIVE_CTL=1 $(GUILE) tests/control-cli-test.scm; \
+	fi
 	$(GUILE) tests/control-agent-test.scm
-	PYTHONDONTWRITEBYTECODE=1 python3 tests/a11y-selector-test.py
 
 check-control-e2e:
 	sh tests/control-e2e.sh
@@ -91,7 +94,7 @@ check-static:
 	shellcheck -x check debug-tty.sh tests/*.sh tests/lib/*.sh \
 		scripts/capture-demos scripts/generate-docs scripts/generate-testing-reference \
 		scripts/generate-packaging-reference \
-		scripts/minde-cmd \
+		scripts/minde-cmd scripts/minde-a11y scripts/minde-browser \
 		scripts/minde-msg scripts/mindectl scripts/minde-agent \
 		scripts/create-release-archives scripts/check-guix-package \
 		scripts/ci scripts/ci-release scripts/ci-binary scripts/ci-binary-retention scripts/ci-bootstrap-guix \
