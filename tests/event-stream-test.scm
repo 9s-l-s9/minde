@@ -221,6 +221,24 @@
                (equal? (replayed-datums (events-since 0)) (list (parse-line line))))))
     (lambda () (print-options options))))
 
+(let ((options (read-options))
+      (payload (string (integer->char #x12) #\A)))
+  (dynamic-wind
+    (lambda () (read-enable 'r6rs-hex-escapes))
+    (lambda () (minde-mirror-event 'message (list payload)))
+    (lambda () (read-options options)))
+  (let* ((line (car %published))
+         (wire-datum (parse-line line)))
+    (check "fixture uses a different hex escape interpretation"
+           (not (equal? wire-datum (list 'message payload))))
+    (check "alternate hex escape did not seed an incompatible datum" (not (cached-event line)))
+    (set! %journal (list (list 1 line)))
+    (check "first replay uses the journal reader for alternate hex escapes"
+           (equal? (replayed-datums (events-since 0)) (list wire-datum)))
+    (check "later cache hit preserves the journal reader datum"
+           (and (equal? (cached-event line) wire-datum)
+                (equal? (replayed-datums (events-since 0)) (list wire-datum))))))
+
 (let ((title (string-copy "title before publication callback"))
       (publish wm-publish-event))
   (dynamic-wind

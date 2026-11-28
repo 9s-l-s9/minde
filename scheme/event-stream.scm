@@ -101,5 +101,6 @@ lock-suppressed event is a no-op."
       (when payload
         (let* ((datum (event-datum name payload))
                (line (write-event-line datum)))
+          ;; The replay cache verifies the wire datum before retaining it.
           (remember-hook-event! line datum)
           ((variable-ref %event-publisher) line))))))

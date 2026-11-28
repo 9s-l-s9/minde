@@ -6,6 +6,7 @@
   #:use-module (rnrs bytevectors)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
+  #:autoload (system foreign) (int long pointer->procedure make-c-struct parse-c-struct)
   #:export (control-client-main ipc-request read-one-datum build-control-expression
             emit-reply wait-for-action watch-desktop))
 
@@ -15,6 +16,28 @@
   (delay (module-ref (resolve-interface '(minde control-json)) 'control-json)))
 (define (milliseconds)
   (quotient (* (get-internal-real-time) 1000) internal-time-units-per-second))
+
+(define %clock-gettime
+  (delay (pointer->procedure int (dynamic-func "clock_gettime" (dynamic-link)) (list int '*))))
+
+(define (wait-deadline timeout-ms)
+  (let* ((local-now (milliseconds))
+         (native-deadline (getenv "MINDE_WAIT_DEADLINE_MS")))
+    (+ local-now
+       (if native-deadline
+           (let* ((deadline (string->number native-deadline 10))
+                  (timespec (list long long))
+                  (time (make-c-struct timespec '(0 0))))
+             (unless (and (exact-integer? deadline) (>= deadline 0))
+               (throw 'client-error "invalid MINDE_WAIT_DEADLINE_MS"))
+             ;; CLOCK_MONOTONIC is shared with the native process. Guile's
+             ;; internal real time starts at this process's initialization.
+             (unless (zero? ((force %clock-gettime) 1 time))
+               (error "cannot read CLOCK_MONOTONIC"))
+             (match (parse-c-struct time timespec)
+               ((seconds nanoseconds)
+                (min timeout-ms (- deadline (+ (* seconds 1000) (quotient nanoseconds 1000000)))))))
+           timeout-ms))))
 (define (read-one-datum text)
   (catch #t
     (lambda ()
@@ -283,47 +306,49 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
           (vector-set! wake 0 sock))
         (lambda _ (when sock (false-if-exception (close sock))))))))
 
-(define (await-event! wake path deadline delay)
+(define* (await-event! wake path deadline delay #:optional (event-delay delay))
   ;; The push socket is a wakeup hint; the journal/receipt remains authoritative.
   ;; A bounded safety check covers an event lost before accept or a custom
   ;; operation that changes state without publishing. Never read an unbounded
   ;; line: even a partial line may wake us, and floods are drained in batches.
-  (connect-event-wakeup! wake path deadline)
-  (let ((sock (vector-ref wake 0)))
-    (if (not sock)
-        (begin (usleep (* 1000 (max 0 (min delay (- deadline (milliseconds)))))) #f)
-        (catch #t
-          (lambda ()
-            (wait-ready sock #f (min deadline (+ (milliseconds) 2000)))
-            (let ((buffer (or (vector-ref wake 2)
-                              (let ((buffer (make-bytevector 8192)))
-                                (vector-set! wake 2 buffer)
-                                buffer))))
-              (let drain ((left 8) (seen? #f))
-                (let ((n (catch 'system-error
-                           (lambda () (recv! sock buffer))
-                           (lambda args (if (would-block? args) -1 (apply throw args))))))
-                  (cond ((negative? n) seen?)
-                        ((zero? n) (close-event-wakeup! wake) #f)
-                        ((= left 1) #t)
-                        (else (drain (- left 1) #t)))))))
-          (lambda (key . args)
-            (unless (and (eq? key 'transport-failure) (eq? (car args) 'timeout))
-              (close-event-wakeup! wake))
-            #f)))))
+  (let* ((now (milliseconds))
+         (next-poll (min deadline (+ now delay)))
+         (next-event-poll (min deadline (+ now event-delay))))
+    (connect-event-wakeup! wake path next-event-poll)
+    (let ((sock (vector-ref wake 0)))
+      (if (not sock)
+          (begin (usleep (* 1000 (max 0 (- next-poll (milliseconds))))) #f)
+          (catch #t
+            (lambda ()
+              (wait-ready sock #f next-event-poll)
+              (let ((buffer (or (vector-ref wake 2)
+                                (let ((buffer (make-bytevector 8192)))
+                                  (vector-set! wake 2 buffer)
+                                  buffer))))
+                (let drain ((left 8) (seen? #f))
+                  (let ((n (catch 'system-error
+                             (lambda () (recv! sock buffer))
+                             (lambda args (if (would-block? args) -1 (apply throw args))))))
+                    (cond ((negative? n) seen?)
+                          ((zero? n) (close-event-wakeup! wake) #f)
+                          ((= left 1) #t)
+                          (else (drain (- left 1) #t)))))))
+            (lambda (key . args)
+              (unless (and (eq? key 'transport-failure) (eq? (car args) 'timeout))
+                (close-event-wakeup! wake))
+              #f))))))
 
 (define* (wait-for-action path id #:key (session #f) (timeout-ms 10000))
   "Observe receipts using event wakeups, with bounded polling fallback.
 Expiry stops observation, never the action."
-  (let* ((deadline (+ (milliseconds) timeout-ms))
+  (let* ((deadline (wait-deadline timeout-ms))
          (wake (vector #f 0 #f))
          (expression (scheme-string `(action-status ,id ,@(if session (list #:session session) '())))))
     (dynamic-wind
-        (lambda () (connect-event-wakeup! wake path deadline))
+        (lambda () (connect-event-wakeup! wake path (min deadline (+ (milliseconds) 50))))
         (lambda ()
           (let loop ((delay 50))
-            (let* ((remaining (max 1 (- deadline (milliseconds))))
-                   (reply (ipc-request path expression #:timeout-ms (min 2000 remaining))))
+            (let ((reply (request-before-deadline path expression (min deadline (+ (milliseconds) 2000)) #t)))
               (cond
                ((eq? (car reply) 'error) reply)
                ((not (memq (assq-ref (cadr reply) 'status) '(ready pending))) reply)
@@ -426,7 +451,7 @@ Expiry stops observation, never the action."
   (if wait?
       (let ((wake (vector #f 0 #f)))
         (dynamic-wind
-          (lambda () (connect-event-wakeup! wake path deadline))
+          (lambda () (connect-event-wakeup! wake path (min deadline (+ (milliseconds) 50))))
           (lambda () (invoke wake))
           (lambda () (close-event-wakeup! wake))))
       (invoke #f)))
@@ -470,7 +495,7 @@ reconnection always obtains a fresh snapshot, never retries an action."
                    (else
                     (publish reply 'events)
                     (let ((event? (and (not (and count (>= (+ emitted 1) count)))
-                                       (await-event! wake path (+ (milliseconds) 2000) delay))))
+                                       (await-event! wake path (+ (milliseconds) 2000) delay 2000))))
                       (loop session (assq-ref (cadr reply) 'sequence) (+ emitted 1)
                             (if event? (max 1 interval-ms) (min 1000 (* 2 delay)))))))))))
         (lambda () (close-event-wakeup! wake)))))
@@ -619,7 +644,8 @@ reconnection always obtains a fresh snapshot, never retries an action."
                 (if (null? args) (repl path) (throw 'client-error "repl accepts no positional arguments")))
                (else
                 (let* ((wait? (option options "--wait" #f))
-                       (deadline (+ (milliseconds) (option options "--timeout-ms" (if wait? 10000 2000))))
+                       (timeout-ms (option options "--timeout-ms" (if wait? 10000 2000)))
+                       (deadline (if wait? (wait-deadline timeout-ms) (+ (milliseconds) timeout-ms)))
                        (reply
                         (cond
                          ((string=? command "call")
