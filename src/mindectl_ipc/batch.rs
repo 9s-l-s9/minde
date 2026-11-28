@@ -29,8 +29,8 @@
 //! the stdout bytes, then the stderr bytes. A frame truncated by end of input
 //! is a protocol error (message on stderr, exit 2).
 
-use super::cli;
 use super::output::Output;
+use super::{cli, transport};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStringExt;
@@ -50,11 +50,13 @@ pub fn run(arguments: &[OsString]) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let (mut input, mut output) = (stdin.lock(), stdout.lock());
-    let result = if framed {
-        run_framed(&mut input, &mut output)
-    } else {
-        run_ndjson(&mut input, &mut output)
-    };
+    let result = transport::with_batch_stream(|| {
+        if framed {
+            run_framed(&mut input, &mut output)
+        } else {
+            run_ndjson(&mut input, &mut output)
+        }
+    });
     match result {
         Ok(code) => code,
         Err(error) => {

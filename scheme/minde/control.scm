@@ -36,8 +36,15 @@
 (define %observed-geometry #f)
 (define %observed-lock #f)
 (define %observed-outputs #f)
+(define %observed-structure #f)
+(define %observed-layouts #f)
+(define %layout-facts '())
 (define %body #f)
-(define %redacted-windows #f)
+(define %window-metadata #f)
+(define %plain-windows #f)
+(define %plain-snapshot #f)
+(define %redacted-snapshot #f)
+(define %capabilities #f)
 (define %receipt-limit 256)
 (define %issued 0)
 (define %receipt-floor 0)
@@ -49,9 +56,15 @@
 This counter also detects a supported change followed by its inverse."
   (note-policy-change!))
 
+((@@ (minde compositor rust) define-rust-calls) #f
+ (native-geometry-revision (wm-geometry-revision))
+ (native-locked? (wm-session-locked?))
+ (native-outputs (wm-outputs))
+ (native-event-cursor (wm-event-cursor)))
+
 (define (groups)
   ;; Read the policy owner's records, never maintain another group mirror.
-  (module-ref (resolve-module '(minde groups)) '%groups))
+  (@@ (minde groups) %groups))
 
 (define (window-group id)
   (find (lambda (g) ((@@ (minde compositor frames) group-contains-id?) g id))
@@ -132,10 +145,7 @@ This counter also detects a supported change followed by its inverse."
                         (or floating? (any (lambda (x) (assq-ref x 'selected)) locations))))
          (geometry (and visible? (rust-call-if-bound 'wm-window-geometry id)))
          (floating-geometry (float-geometry id)))
-    (call-with-values (lambda () (window-metadata id))
-      (lambda (title app-id)
-        `((id . ,id) (group . ,name)
-          (title . ,(string-copy title)) (app-id . ,(string-copy app-id))
+    `((id . ,id) (group . ,name)
           (locations . ,(list->vector locations))
           (focused . ,(equal? id (focused-window-id)))
           (visible . ,(and visible? #t))
@@ -143,7 +153,7 @@ This counter also detects a supported change followed by its inverse."
           (fullscreen . ,(equal? id (fullscreen-window g)))
           (urgent . ,(and urgent (hashv-ref urgent id #f)))
           (geometry . ,(if geometry (list->vector geometry) 'null))
-          (float-geometry . ,(if floating-geometry (list->vector floating-geometry) 'null)))))))
+          (float-geometry . ,(if floating-geometry (list->vector floating-geometry) 'null)))))
 
 (define (group-facts g urgent)
   (let* ((name (string-copy (group-name g)))
@@ -167,7 +177,22 @@ This counter also detects a supported change followed by its inverse."
             (window-facts g name active? id (reverse! (hashv-ref locations id)) urgent))
           (sort (hash-map->list (lambda (id _) id) locations) <)))))
 
-(define (desktop-body outputs locked?)
+(define (layout-facts)
+  (let ((entries ((@@ (minde layouts) layout-entries))))
+    (unless (and %observed-layouts (equal? entries %observed-layouts))
+      (set! %layout-facts
+            (map (lambda (entry)
+                   `((name . ,(string-copy (car entry)))
+                     (scheme . ,(format #f "~s" (cdr entry)))))
+                 entries))
+      ;; Valid layout specs are finite trees. Observe copies so changing a
+      ;; spec or name in place also invalidates its rendered representation.
+      (set! %observed-layouts
+            (and (every (lambda (entry) (valid-layout-spec? (cdr entry))) entries)
+                 (copy-datum entries))))
+    %layout-facts))
+
+(define (desktop-body outputs locked? layouts)
   ;; Build owned facts. Copy policy strings here and use the owned native
   ;; output observation so a cached body never aliases live mutable state.
   (let* ((urgent-ids (urgent-windows))
@@ -175,11 +200,7 @@ This counter also detects a supported change followed by its inverse."
          (facts (begin
                   (when urgent
                     (for-each (lambda (id) (hashv-set! urgent id #t)) urgent-ids))
-                  (map (lambda (g) (group-facts g urgent)) (groups))))
-         (layouts (map (lambda (entry)
-                         `((name . ,(string-copy (car entry)))
-                           (scheme . ,(format #f "~s" (cdr entry)))))
-                       ((@@ (minde layouts) layout-entries)))))
+                  (map (lambda (g) (group-facts g urgent)) (groups)))))
     `((focused-group . ,(string-copy (current-group-name)))
       (focused-window . ,(or (focused-window-id) 'null))
       (focused-head . ,(current-head-id))
@@ -207,12 +228,28 @@ This counter also detects a supported change followed by its inverse."
         ((bytevector? value) (bytevector-copy value))
         (else value)))
 
+(define (cached-capabilities)
+  (let ((generation ((@@ (minde commands) command-generation))))
+    (unless (and %capabilities (= generation (car %capabilities)))
+      (set! %capabilities
+            (cons generation (copy-datum ((@@ (minde commands) build-capabilities))))))
+    (cdr %capabilities)))
+
+(module-set! (resolve-module '(minde commands)) '%read-capabilities
+             (lambda () (copy-datum (cached-capabilities))))
+
+(define (invalidate-desktop-body!)
+  (set! %body #f)
+  (set! %window-metadata #f)
+  (set! %plain-snapshot #f)
+  (set! %redacted-snapshot #f))
+
 (define (refresh-revision!)
   ;; Observe output metadata even if no Scheme synchronization took place.
   (let* ((policy (policy-revision))
-         (geometry (rust-call-if-bound 'wm-geometry-revision))
-         (locked? (and (rust-call-if-bound 'wm-session-locked?) #t))
-         (outputs (or (rust-call-if-bound 'wm-outputs) (heads))))
+         (geometry (native-geometry-revision))
+         (locked? (and (native-locked?) #t))
+         (outputs (or (native-outputs) (heads))))
     (unless (and (eqv? policy %observed-policy)
                  (eqv? geometry %observed-geometry)
                  (eq? locked? %observed-lock)
@@ -221,50 +258,145 @@ This counter also detects a supported change followed by its inverse."
       (set! %observed-geometry geometry)
       (set! %observed-lock locked?)
       (set! %observed-outputs (copy-datum outputs))
-      (set! %body #f)
-      (set! %redacted-windows #f)
+      (set! %observed-structure #f)
+      (invalidate-desktop-body!)
       (set! %revision (+ %revision 1)))))
 
-(define (cached-desktop-body)
-  ;; The caller has already refreshed observations in this phase.
-  (unless %body (set! %body (desktop-body %observed-outputs %observed-lock)))
-  %body)
+(define (desktop-structure layouts)
+  ;; Low-level frame operations can rebuild an inactive group's trees
+  ;; without syncing. Observe their raw facts before reusing a desktop body.
+  (define (float-facts id)
+    (cons id (float-geometry id)))
+  (define (tree-facts tree focus)
+    (if (frame-node? tree)
+        (list (frame-x tree) (frame-y tree) (frame-w tree) (frame-h tree)
+              (map float-facts (frame-window-ids tree))
+              (frame-current-window tree) (eq? focus tree))
+        (list (split-orientation tree) (split-ratio tree)
+              (tree-facts (split-child-a tree) focus)
+              (tree-facts (split-child-b tree) focus))))
+  (let ((active (current-group))
+        (frame (current-frame)))
+    (list
+     (current-head-id) (head-mode) (focused-window-id)
+     (urgent-windows) layouts
+     (map (lambda (g)
+            (let* ((active? (eq? g active))
+                   (focus (and active? frame)))
+              (list (group-name g) active? (group-float? g) (dynamic-group? g)
+                    (fullscreen-window g)
+                    (map float-facts (group-floats g))
+                    (loaded-head g) (tree-facts (loaded-tree g) focus)
+                    (hash-map->list (lambda (head saved)
+                                      (cons head (tree-facts (car saved) focus)))
+                                    (group-heads g)))))
+          (groups)))))
 
-(define (body-windows body redact?)
-  (let ((windows (assq-ref body 'windows)))
-    (if redact?
-        (begin
-          (unless %redacted-windows
-            (set! %redacted-windows
-                  (vector-map
-                   (lambda (window)
-                     (filter (lambda (field) (not (memq (car field) '(title app-id)))) window))
-                   windows)))
-          %redacted-windows)
-        windows)))
+(define (cached-desktop-body)
+  ;; The caller has refreshed revisions and the native geometry/lock/output
+  ;; observations. Policy focus is read by desktop-structure.
+  (let* ((layouts (layout-facts))
+         (structure (desktop-structure layouts)))
+    (unless (equal? structure %observed-structure)
+      (when %body (set! %revision (+ %revision 1)))
+      (set! %observed-structure (copy-datum structure))
+      (invalidate-desktop-body!))
+    ;; An older native bridge may offer live window geometry without an
+    ;; epoch that covers asynchronous client commits.
+    (when (and (not %observed-geometry) (rust-bound? 'wm-window-geometry))
+      (invalidate-desktop-body!))
+    (unless %body
+      (set! %body (desktop-body %observed-outputs %observed-lock layouts)))
+    %body))
+
+(define (plain-body-windows windows)
+  ;; XDG title and app-id requests change the live native values immediately.
+  ;; The policy revision and journal are updated only on the next commit.
+  (let ((metadata
+         (vector-map (lambda (window)
+                       (call-with-values
+                           (lambda () (window-metadata (assq-ref window 'id)))
+                         cons))
+                     windows)))
+    (unless (equal? metadata %window-metadata)
+      (set! %window-metadata (copy-datum metadata))
+      (set! %plain-windows
+            (vector-map (lambda (window title)
+                          (cons* (car window) (cadr window)
+                                 (cons 'title (car title)) (cons 'app-id (cdr title))
+                                 (cddr window)))
+                        windows %window-metadata))
+      (set! %plain-snapshot #f))
+    %plain-windows))
 
 (define (windows-snapshot)
   (refresh-revision!)
-  `((windows . ,(copy-datum (body-windows (cached-desktop-body) %observed-lock)))))
+  (let ((windows (assq-ref (cached-desktop-body) 'windows)))
+    `((windows . ,(copy-datum (if %observed-lock windows
+                                 (plain-body-windows windows)))))))
+
+(define (cached-desktop-snapshot redact?)
+  (refresh-revision!)
+  (let* ((body (cached-desktop-body))
+         (windows (and (not redact?) (not %observed-lock)
+                       (plain-body-windows (assq-ref body 'windows))))
+         (sequence (or (native-event-cursor) 0))
+         (cached (if windows %plain-snapshot %redacted-snapshot)))
+    ;; Session is fixed for the module lifetime. refresh-revision! clears both
+    ;; variants on policy, geometry, output or lock changes.
+    (if (and cached (= (car cached) sequence))
+        (cdr cached)
+        (let* ((snapshot
+                `((schema-version . 1) (session . ,%session) (revision . ,%revision)
+                  (event-sequence . ,sequence) (redacted . ,(not windows))
+                  ,@(if windows
+                        (map (lambda (entry)
+                               (if (eq? (car entry) 'windows)
+                                   (cons 'windows windows)
+                                   entry))
+                             body)
+                        body)))
+               (entry (cons sequence snapshot)))
+          (if windows
+              (set! %plain-snapshot entry)
+              (set! %redacted-snapshot entry))
+          snapshot))))
 
 (define* (desktop-snapshot #:key (redact? #f))
   "Returns schema-v1 desktop facts across all groups, a session epoch,
 revision, and event cursor. Objects are alists; collections are vectors.
 Null denotes unavailable information. Locking forces content redaction."
-  (refresh-revision!)
-  (let* ((body (cached-desktop-body))
-         (redact? (or redact? %observed-lock)))
-    (copy-datum
-     `((schema-version . 1) (session . ,%session) (revision . ,%revision)
-       (event-sequence . ,(or (rust-call-if-bound 'wm-event-cursor) 0))
-       (redacted . ,(and redact? #t))
-       ,@(if redact?
-             (map (lambda (entry)
-                    (if (eq? (car entry) 'windows)
-                        (cons 'windows (body-windows body #t))
-                        entry))
-                  body)
-             body)))))
+  (copy-datum (cached-desktop-snapshot redact?)))
+
+(define (make-ipc-cached-reader)
+  ;; Stream IPC can call these two read-only bindings directly. Keep their
+  ;; reply strings private and encode misses with the regular IPC envelope
+  ;; and its size/type limits. Follow live binding changes through ordinary
+  ;; evaluation.
+  (let* ((scope (resolve-module '(guile-user)))
+         (evaluate (module-ref scope 'minde-ipc-eval #f))
+         (encode (module-ref scope 'ipc-ok-reply-string #f))
+         (catalog #f)
+         (desktop #f))
+    (lambda* (capabilities? #:optional (has-reply? #f))
+      (and evaluate encode
+           (eq? evaluate (module-ref scope 'minde-ipc-eval #f))
+           (eq? encode (module-ref scope 'ipc-ok-reply-string #f))
+           (if capabilities?
+               (and (eq? capabilities (module-ref scope 'capabilities #f))
+                    (let ((datum (cached-capabilities)))
+                      (if (and catalog (eq? datum (car catalog)))
+                          (or has-reply? (cdr catalog))
+                          (begin
+                            (set! catalog (cons datum (encode datum)))
+                            (cdr catalog)))))
+               (and (eq? desktop-snapshot (module-ref scope 'desktop-snapshot #f))
+                    (let ((datum (cached-desktop-snapshot #f)))
+                      (if (and desktop (eq? datum (car desktop)))
+                          (or has-reply? (cdr desktop))
+                          (begin
+                            (set! desktop (cons datum (encode datum)))
+                            (cdr desktop))))))))))
 
 (define* (fail code #:optional (details '()))
   (throw 'control-error code details))
