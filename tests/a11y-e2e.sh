@@ -33,6 +33,11 @@ scripts/mindectl help "$tool" --json | jq -e '.windows == "mindectl query window
     and .start == "mindectl a11y tree WINDOW-ID --depth 4"' >/dev/null
 scripts/mindectl capabilities --json | jq -e --arg name "$tool" '.tools | any(.name == $name)' >/dev/null
 
+# Make a one-shot fallback observable even when its output would match the
+# daemon's. This also detects accidentally running the Guile launcher.
+printf '%s\n' '#!/bin/sh' 'exit 97' >"$out/fallback-helper"
+chmod +x "$out/fallback-helper"
+
 for backend in wayland x11; do
     if [ "$backend" = x11 ]; then
         number=$(timeout 30 scripts/mindectl eval '(caddr (wm-runtime-info))')
@@ -84,10 +89,16 @@ for backend in wayland x11; do
         sleep 0.05
     done
     [ -S "$XDG_RUNTIME_DIR/minde/a11y.sock" ]
-    helper tree --depth 4 >"$out/$backend-warm.json"
+    fallback_status=0
+    MINDE_A11Y_HELPER="$out/fallback-helper" MINDE_A11Y_DAEMON=0 a11y tree --depth 4 || fallback_status=$?
+    [ "$fallback_status" = 97 ]
+    warm_a11y() {
+        MINDE_A11Y_HELPER="$out/fallback-helper" a11y "$@"
+    }
+    warm_a11y tree --depth 4 >"$out/$backend-warm.json"
     cmp "$out/$backend-live.json" "$out/$backend-auto.json"
     cmp "$out/$backend-live.json" "$out/$backend-warm.json"
-    helper find --within-name Geräteeinstellungen --role push-button --name Duplicate \
+    warm_a11y find --within-name Geräteeinstellungen --role push-button --name Duplicate \
         | jq -e '.ok and .result.name == "Duplicate"' >/dev/null
     if a11y click --role push-button --name Missing >"$out/missing.json" 2>"$out/missing.err"; then
         echo "Missing button unexpectedly accepted" >&2; exit 1
@@ -97,7 +108,7 @@ for backend in wayland x11; do
         echo "Ambiguous button unexpectedly accepted" >&2; exit 1
     fi
     jq -e '.error == "ambiguous"' "$out/duplicate.json"
-    helper batch >"$out/$backend-batch.json" <<'OPS'
+    warm_a11y batch >"$out/$backend-batch.json" <<'OPS'
 [{"op":"select","role":"combo-box","name":"Model time units","value":"hours"},
  {"op":"set-text","role":"text","name":"Capacity","value":"3"},
  {"op":"inspect","role":"text","name":"Capacity"}]

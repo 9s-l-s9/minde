@@ -18,7 +18,8 @@ use super::fallback;
 use super::output::Output;
 use super::paths;
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -39,16 +40,19 @@ const OPERATIONS: [&[u8]; 9] = [
     b"batch",
 ];
 const READ_ONLY: [&[u8]; 3] = [b"tree", b"find", b"inspect"];
-const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 128;
-const PREFIX: &[u8] = b"MINDE-A11Y-";
+const BUS_MISMATCH: &[u8] = b"MINDE-A11Y-BUS-MISMATCH\n";
+const VERSION_MISMATCH: &[u8] = b"MINDE-A11Y-VERSION-MISMATCH\n";
 const VERSION: &[u8] = b"MINDE-A11Y-V1 ";
-const CONNECT_WAIT: Duration = Duration::from_millis(1000);
+const CONNECT_WAIT: Duration = Duration::from_secs(2);
 const USAGE: &str = "usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]\n";
 
 /// How the daemon exchange ended.
 enum Attempt {
     Done(i32),
+    /// Start the ordinary helper, which can warm up its own daemon.
+    Cold(Option<Vec<u8>>),
     /// Nothing was performed (or the operation is read-only): run directly.
     /// Carries stdin already consumed for `batch`.
     Direct(Option<Vec<u8>>),
@@ -93,8 +97,20 @@ pub fn run(arguments: &[OsString], out: &mut Output) -> i32 {
     ];
     argv.extend_from_slice(&arguments[2..]);
 
-    let mut stdin = None;
-    if std::env::var_os("MINDE_A11Y_DAEMON").is_none_or(|value| value != "0") {
+    let helper = || helper_path("MINDE_A11Y_HELPER", "minde-a11y");
+    // An explicit socket override is interpreted relative to the caller's
+    // cwd. The helper normalizes it before forwarding to its detached daemon.
+    if arguments[2..]
+        .iter()
+        .any(|a| a == "--ipc-socket" || a.as_bytes().starts_with(b"--ipc-socket="))
+    {
+        return run_helper(helper(), "minde-a11y", &argv, None, false, out);
+    }
+    let mut input = None;
+    if ["MINDE_A11Y_DAEMON", "MINDE_A11Y_SNAPSHOT"]
+        .iter()
+        .all(|name| std::env::var_os(name).is_none_or(|value| value != "0"))
+    {
         match through_daemon(&argv, operation, out) {
             Attempt::Done(code) => return code,
             Attempt::Lost => {
@@ -103,11 +119,13 @@ pub fn run(arguments: &[OsString], out: &mut Output) -> i32 {
                 );
                 return 3;
             }
-            Attempt::Direct(consumed) => stdin = consumed,
+            Attempt::Cold(stdin) => input = stdin,
+            Attempt::Direct(stdin) => {
+                return run_helper(helper(), "minde-a11y", &argv, stdin, true, out);
+            }
         }
     }
-    let helper = helper_path("MINDE_A11Y_HELPER", "minde-a11y");
-    run_helper(helper, "minde-a11y", &argv, stdin, out)
+    run_helper(helper(), "minde-a11y", &argv, input, false, out)
 }
 
 /// A helper script: the override variable, next to this executable, or
@@ -150,7 +168,14 @@ pub fn run_browser(arguments: &[OsString], out: &mut Output) -> Option<i32> {
         paths::ipc_socket().into_os_string(),
     ];
     argv.extend_from_slice(rest);
-    Some(run_helper(Some(helper), "minde-browser", &argv, None, out))
+    Some(run_helper(
+        Some(helper),
+        "minde-browser",
+        &argv,
+        None,
+        false,
+        out,
+    ))
 }
 
 fn run_helper(
@@ -158,6 +183,7 @@ fn run_helper(
     name: &str,
     argv: &[OsString],
     stdin: Option<Vec<u8>>,
+    one_shot: bool,
     out: &mut Output,
 ) -> i32 {
     let Some(helper) = helper else {
@@ -167,6 +193,9 @@ fn run_helper(
     };
     let mut command = Command::new(&helper);
     command.args(argv);
+    if one_shot {
+        command.env("MINDE_A11Y_DAEMON", "0");
+    }
     if !out.is_captured() && stdin.is_none() {
         let _ = out.flush();
         let error = command.exec();
@@ -272,19 +301,47 @@ fn read_stdin() -> io::Result<Vec<u8>> {
         .lock()
         .take(MAX_PAYLOAD as u64 + 1)
         .read_to_end(&mut data)?;
-    if data.len() > MAX_PAYLOAD {
-        return Err(io::Error::other("stdin exceeds 64 MiB"));
-    }
     Ok(data)
 }
 
-fn through_daemon(argv: &[OsString], operation: &[u8], out: &mut Output) -> Attempt {
-    let directory = paths::runtime_dir().join("minde");
-    if !paths::is_private_directory(&directory) {
-        return Attempt::Direct(None);
+/// Mirror the helper's 30 seconds of queueing plus 15 seconds per operation.
+/// Only top-level array separators count. The helper validates JSON itself.
+fn batch_read_timeout(input: &[u8]) -> Duration {
+    let input = input
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(input)
+        .trim_ascii();
+    let mut count = 1;
+    if let Some(body) = input.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"]")) {
+        let mut depth = 0_usize;
+        let mut quoted = false;
+        let mut escaped = false;
+        for &byte in body {
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quoted = false;
+                }
+            } else {
+                match byte {
+                    b'"' => quoted = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => count += 1,
+                    _ => {}
+                }
+            }
+        }
     }
-    let Ok(mut stream) = connect_bounded(&paths::a11y_socket()) else {
-        return Attempt::Direct(None);
+    Duration::from_secs(30 + 15 * count)
+}
+
+fn through_daemon(argv: &[OsString], operation: &[u8], out: &mut Output) -> Attempt {
+    let Some(socket) = paths::private_a11y_socket() else {
+        return Attempt::Cold(None);
     };
     let mut stdin = Vec::new();
     if operation == b"batch" && !out.is_captured() {
@@ -297,13 +354,51 @@ fn through_daemon(argv: &[OsString], operation: &[u8], out: &mut Output) -> Atte
             }
         }
     }
-    let consumed = || (operation == b"batch" && !out.is_captured()).then(|| stdin.clone());
     let joined = argv
         .iter()
         .map(|argument| argument.as_bytes())
         .collect::<Vec<_>>()
         .join(&0u8);
     let bus = std::env::var_os("AT_SPI_BUS_ADDRESS").unwrap_or_default();
+    // The helper reports oversize requests before dispatch, including when
+    // only the batch input fits but argv and the bus address would not.
+    let size_error = if stdin.len() > MAX_PAYLOAD {
+        Some(("invalid-batch", "batch input exceeds size limit"))
+    } else if joined.len() + stdin.len() + bus.len() > MAX_PAYLOAD {
+        Some(("invalid-request", "a11y message exceeds size limit"))
+    } else {
+        None
+    };
+    if let Some((code, message)) = size_error {
+        let json =
+            format!("{{\"ok\": false, \"error\": \"{code}\", \"message\": \"{message}\"}}\n");
+        out.stdout.extend_from_slice(json.as_bytes());
+        out.stderr
+            .extend_from_slice(format!("mindectl: {message}\n").as_bytes());
+        return Attempt::Done(1);
+    }
+    // json.loads also accepts UTF-16/32, whose ASCII syntax contains NULs.
+    // Let Python decode and time those batches before anything is dispatched.
+    if stdin.starts_with(b"\xff\xfe")
+        || stdin.starts_with(b"\xfe\xff")
+        || stdin.first() == Some(&0)
+        || stdin.get(1) == Some(&0)
+    {
+        return Attempt::Cold(Some(stdin));
+    }
+    // Read the batch first: a slow stdin producer must not occupy the daemon
+    // while it waits for the first request header.
+    let Ok(mut stream) = connect_bounded(&socket) else {
+        return Attempt::Cold((operation == b"batch").then_some(stdin));
+    };
+    let read_wait = batch_read_timeout(&stdin);
+    if stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .is_err()
+        || stream.set_read_timeout(Some(read_wait)).is_err()
+    {
+        return Attempt::Direct((operation == b"batch").then_some(stdin));
+    }
     let mut request = format!(
         "MINDE-A11Y-V1 {} {} {}\n",
         joined.len(),
@@ -314,56 +409,46 @@ fn through_daemon(argv: &[OsString], operation: &[u8], out: &mut Output) -> Atte
     request.extend_from_slice(bus.as_bytes());
     request.extend_from_slice(&joined);
     request.extend_from_slice(&stdin);
-    if stream.write_all(&request).is_err() {
-        return Attempt::Direct(consumed());
-    }
-    // Past this point the daemon may have acted.
-    let fallback_or_lost = |direct: bool| {
-        if direct && READ_ONLY.contains(&operation) {
-            Attempt::Direct(consumed())
+    let consumed = (operation == b"batch" && !out.is_captured()).then_some(stdin);
+    // Once writing starts, only the server's explicit pre-dispatch rejection
+    // is enough to retry a mutation.
+    let lost = || {
+        if READ_ONLY.contains(&operation) {
+            Attempt::Direct(None)
         } else {
             Attempt::Lost
         }
     };
-    let Some(header) = read_header(&mut stream) else {
-        return fallback_or_lost(true);
-    };
-    if header.starts_with(PREFIX) && !header.starts_with(VERSION) {
-        return Attempt::Direct(consumed());
+    if stream.write_all(&request).is_err() || stream.shutdown(Shutdown::Write).is_err() {
+        return lost();
     }
-    let Some((code, stdout_len, stderr_len)) = parse_header(&header) else {
-        return fallback_or_lost(true);
+    let mut reader = BufReader::new(stream);
+    let mut header = Vec::new();
+    if (&mut reader)
+        .take(MAX_HEADER as u64)
+        .read_until(b'\n', &mut header)
+        .is_err()
+    {
+        return lost();
+    }
+    if header == BUS_MISMATCH || header == VERSION_MISMATCH {
+        return Attempt::Direct(consumed);
+    }
+    let Some((code, stdout_len, stderr_len)) = header.strip_suffix(b"\n").and_then(parse_header)
+    else {
+        return lost();
     };
     let mut body = vec![0u8; stdout_len + stderr_len];
-    if stream.read_exact(&mut body).is_err() {
-        return fallback_or_lost(true);
+    if reader.read_exact(&mut body).is_err() {
+        return lost();
     }
     out.stdout.extend_from_slice(&body[..stdout_len]);
     out.stderr.extend_from_slice(&body[stdout_len..]);
     Attempt::Done(code)
 }
 
-/// The first line without its newline; None when it is missing or too long.
-/// Reads byte by byte so no body byte is consumed by accident.
-fn read_header(stream: &mut UnixStream) -> Option<Vec<u8>> {
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    while line.len() <= MAX_HEADER {
-        match stream.read(&mut byte) {
-            Ok(1) if byte[0] == b'\n' => return Some(line),
-            Ok(1) => line.push(byte[0]),
-            Ok(_) => break,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    // A short line that already names another protocol version is still a clean mismatch.
-    (line.starts_with(PREFIX) && !line.starts_with(VERSION) && line.len() <= MAX_HEADER)
-        .then_some(line)
-}
-
 fn number(text: &[u8]) -> Option<usize> {
-    if text.is_empty() || text.len() > 10 || !text.iter().all(u8::is_ascii_digit) {
+    if text.is_empty() || text.len() > 9 || !text.iter().all(u8::is_ascii_digit) {
         return None;
     }
     std::str::from_utf8(text).ok()?.parse().ok()
@@ -376,11 +461,38 @@ fn parse_header(line: &[u8]) -> Option<(i32, usize, usize)> {
     let code = number(fields.next()?)?;
     let stdout_len = number(fields.next()?)?;
     let stderr_len = number(fields.next()?)?;
-    if fields.next().is_some() || code > 255 {
+    if fields.next().is_some() {
         return None;
     }
-    if stdout_len > MAX_PAYLOAD || stderr_len > MAX_PAYLOAD {
+    if code + stdout_len + stderr_len > MAX_PAYLOAD {
         return None;
     }
-    Some((i32::try_from(code).ok()?, stdout_len, stderr_len))
+    // Python exits with this status; POSIX exposes its low eight bits.
+    Some((i32::from(code as u8), stdout_len, stderr_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_fields_follow_the_helper_limits() {
+        assert_eq!(parse_header(b"MINDE-A11Y-V1 257 3 4"), Some((1, 3, 4)));
+        assert!(parse_header(b"MINDE-A11Y-V1 0 16777216 0").is_some());
+        assert!(parse_header(b"MINDE-A11Y-V1 1 16777216 0").is_none());
+        assert!(parse_header(b"MINDE-A11Y-V1 0 0000000000 0").is_none());
+    }
+
+    #[test]
+    fn batch_deadlines_count_top_level_elements() {
+        for (batch, seconds) in [
+            (&b""[..], 45),
+            (b"[]", 45),
+            (b"{}", 45),
+            (br#"[{"op":"set-text","value":"a,\"{[b"}]"#, 45),
+            (br#" [[], "quoted,comma", {"nested":[4,5],"x":true}] "#, 75),
+        ] {
+            assert_eq!(batch_read_timeout(batch), Duration::from_secs(seconds));
+        }
+    }
 }

@@ -814,6 +814,31 @@ fn cases() -> Vec<Case> {
         case("call ok payload dotted", &ca(&["--request-id", "r", "--scheme"]), vec![r("(ok ((status . error) . 7))")])
             .expect(1, "(ok ((status . error) . 7))\n", ""),
         case("call unicode datum", &["call", "act", "((t . \"λ é\"))", "--request-id", "r", "--scheme"], vec![r(APPLIED)]),
+        // ---- call --wait (requests, exit code and both byte streams vs Guile)
+        case("call wait applied", &ca(&["--wait", "--scheme"]), vec![r(ALLOCATION), r(APPLIED)]),
+        case("call wait bad allocation", &ca(&["--wait", "--json"]), vec![r("(ok ((request-id . 8)))")])
+            .requests(&["(new-action-request)"]),
+        case("call wait invalid submission", &ca(&["--wait", "--request-id", "s:1"]), vec![r("(ok 7)")])
+            .expect(3, "", "mindectl: invalid-reply: invalid action receipt\nmindectl: request-id \"s:1\", session \"s\"\n"),
+        case("call wait invalid observation", &ca(&["--wait", "--request-id", "r", "--json"]),
+             vec![r(PENDING), r("(ok ((status . done) 7))")]),
+        case("call wait receipt overrides guards", &ca(&["--wait", "--scheme"]), vec![r(ALLOCATION),
+             r("(ok ((status . ready) (request-id . \"t:2\") (session . \"t\")))"), r(DONE)])
+            .requests(&["(new-action-request)", GUARDED_CALL, "(action-status \"t:2\" #:session \"t\")"]),
+        case("call wait infer session", &ca(&["--wait", "--request-id", "a:b:2"]), vec![r(PENDING), r(DONE)])
+            .requests(&["(perform-action! (quote focus-window!) (quote ((window . 42))) #:request-id \"a:b:2\")",
+                        "(action-status \"a:b:2\" #:session \"a:b\")"]),
+        case("call wait operation error", &ca(&["--wait", "--request-id", "s:1", "--scheme"]),
+             vec![r(PENDING), r(ERROR_WITH_TRACE)]),
+        case("call wait observation transport error", &ca(&["--wait", "--request-id", "s:1", "--backtrace"]),
+             vec![r(PENDING), close()]),
+        case("call wait status misses deadline", &ca(&["--wait", "--timeout-ms", "250", "--json"]),
+             vec![r(ALLOCATION), r(PENDING), step(Behavior::Delayed(400, DONE.as_bytes().to_vec()))]),
+        case("call wait observation can exceed two seconds", &ca(&["--wait", "--scheme"]),
+             vec![r(ALLOCATION), r(PENDING), step(Behavior::Delayed(2200, DONE.as_bytes().to_vec()))])
+            .expect(0, &format!("{DONE}\n"), ""),
+        case("call wait event deadline", &ca(&["--wait", "--timeout-ms", "250", "--scheme"]),
+             vec![r(ALLOCATION), r(PENDING), r(PENDING)]).events(),
         // ---- wait
         case("wait terminal", &["wait", "s:1", "--session", "s", "--scheme"], vec![r(DONE)])
             .expect(0, &format!("{DONE}\n"), "")
@@ -960,7 +985,7 @@ fn native(args: &[&str], steps: Vec<Step>, events: bool) -> Outcome {
 fn timeout_error_with_recovery(session: &str) -> String {
     let mut text = transport(
         "observation-timeout",
-        "wait deadline exceeded; action may still complete",
+        "Action observation deadline exceeded. The action may still complete.",
         true,
     );
     text = text.replace(
@@ -1085,7 +1110,7 @@ fn call_wait_submit_failure_is_reported_without_observation() {
 }
 
 #[test]
-fn call_wait_default_budget_is_ten_seconds_and_option_is_checked() {
+fn wait_option_only_applies_to_call() {
     let outcome = native(&["eval", "1", "--wait", "--scheme"], vec![], false);
     assert_eq!(outcome.status, 2);
     assert_eq!(outcome.stdout, validation("--wait does not apply to eval"));

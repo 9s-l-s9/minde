@@ -64,6 +64,16 @@ impl Datum {
         }
     }
 
+    /// A proper list of pairs with symbol keys, as used by IPC metadata and receipts.
+    pub fn is_symbol_alist(&self) -> bool {
+        self.as_list().is_some_and(|entries| {
+            entries.iter().all(|entry| match entry {
+                Datum::List(fields, _) => fields.first().and_then(Datum::as_sym).is_some(),
+                _ => false,
+            })
+        })
+    }
+
     pub fn as_sym(&self) -> Option<&str> {
         match self {
             Datum::Sym(name) => Some(name),

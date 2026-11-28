@@ -601,11 +601,11 @@ def failure(exc):
     return dict(ok=False, error=getattr(exc, "code", "browser-error"), message=str(exc))
 
 
-def surfaces(args, probe):
-    wid = str(args.window)
-    target = ["--window", wid, "--ipc-socket", str(args.ipc_socket)]
-    if args.ipc_socket.name == "minde-ipc.sock":
-        ctl = ["env", f"XDG_RUNTIME_DIR={args.ipc_socket.parent}", str(SIBLINGS / "mindectl")]
+def surfaces(window, ipc_socket, probe):
+    wid = str(window)
+    target = ["--window", wid, "--ipc-socket", str(ipc_socket)]
+    if ipc_socket.name == "minde-ipc.sock":
+        ctl = ["env", f"XDG_RUNTIME_DIR={ipc_socket.parent}", str(SIBLINGS / "mindectl")]
         native = os.access(SIBLINGS / "mindectl", os.X_OK)
     else:
         # mindectl derives its socket's basename. Its Scheme client also
@@ -620,7 +620,7 @@ def surfaces(args, probe):
         if modules:
             ctl.extend(["-L", str(modules)])
         ctl.extend(["-c", "(use-modules (minde control-client)) "
-                    "(exit (control-client-main (cdr (command-line))))", str(args.ipc_socket)])
+                    "(exit (control-client-main (cdr (command-line))))", str(ipc_socket)])
     rows = [dict(name="native", ready=native, command=ctl + ["eval", f"(wm-window-geometry {wid})", "--json"])]
     if probe["protocol"]:
         rows.append(dict(name=probe["protocol"], ready=probe["ready"],
@@ -639,9 +639,9 @@ def surfaces(args, probe):
     return rows
 
 
-def run(args):
+def run(args, window):
     def identity():
-        return a11y_engine()["resolve_identity"](args.window, str(args.ipc_socket), app_id=True)
+        return a11y_engine()["resolve_identity"](window, str(args.ipc_socket), app_id=True)
 
     target = identity()
     pid, title, app = target
@@ -654,7 +654,7 @@ def run(args):
             raise
         discovery_error = exc
     if args.op == "surfaces":
-        return dict(ok=True, result=surfaces(args, status(endpoint, app, discovery_error))), 0
+        return dict(ok=True, result=surfaces(window, args.ipc_socket, status(endpoint, app, discovery_error))), 0
     if args.op == "batch":
         data = sys.stdin.buffer.read(MAX_FRAME + 1)
         if len(data) > MAX_FRAME:
@@ -839,6 +839,31 @@ def broker(args):
                 os.waitpid(pid, 0)
 
 
+def all_surfaces(args):
+    # Request only IDs across all groups. Resolve each identity again at probe time.
+    expression = ("(if (wm-session-locked?) 'locked "
+                  "(map (lambda (window) (assq-ref window 'id)) "
+                  "(vector->list (assq-ref (desktop-snapshot) 'windows))))")
+    reply = a11y_engine()["ipc_reply"](args.ipc_socket, expression)
+    if reply == b"(ok locked)":
+        raise Failure("locked", "session is locked")
+    ids = re.fullmatch(rb"\(ok \(((?:[0-9]+(?: [0-9]+)*)?)\)\)", reply)
+    if not ids:
+        raise Failure("transport", "invalid window list reply from compositor", 3)
+    windows = []
+    for token in ids[1].split():
+        window = int(token)
+        try:
+            answer, _ = run(args, window)
+            windows.append(dict(window=window, surfaces=answer["result"]))
+        except Exception as exc:
+            if getattr(exc, "code", "") not in ("unknown-window", "denied-app"):
+                raise
+            # A vanished or restricted window must not hide the other windows.
+            windows.append(dict(window=window, **failure(exc)))
+    return dict(ok=True, result=windows), 0
+
+
 def main():
     if sys.argv[1:2] == ["broker"]:
         parser = argparse.ArgumentParser(description="Launch Chromium with a private debugging pipe")
@@ -860,15 +885,27 @@ def main():
                                      "estimates the viewport origin from frame dimensions. Docked "
                                      "panes can shift that origin. Use broker --help for pipe mode.")
     parser.add_argument("op", choices=OPS)
-    parser.add_argument("--window", required=True, type=int)
+    parser.add_argument("window_id", metavar="WINDOW-ID", nargs="?", type=int,
+                        help="target window ID (omit for surfaces to list all windows)")
+    parser.add_argument("--window", type=int, help="alternative to the positional window ID")
+    parser.add_argument("--json", action="store_true", help="emit surfaces as JSON (the default)")
     parser.add_argument("--ipc-socket", type=Path, default=runtime_dir() / "minde-ipc.sock")
     parser.add_argument("--selector", help="CSS selector, unique within the selected page")
     parser.add_argument("--expression", help="JavaScript expression for eval")
     parser.add_argument("--value", help="replacement text for fill")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
+    if args.window_id is not None:
+        if args.window is not None:
+            parser.error("provide the window ID only once")
+        args.window = args.window_id
+    if args.op != "surfaces":
+        if args.window is None:
+            parser.error("a window ID is required")
+        if args.json:
+            parser.error("--json applies only to surfaces")
     args.ipc_socket = args.ipc_socket.absolute()
     try:
-        answer, code = run(args)
+        answer, code = all_surfaces(args) if args.window is None else run(args, args.window)
     except Exception as exc:
         answer, code = failure(exc), getattr(exc, "status", 1)
     print(json.dumps(answer, allow_nan=False))

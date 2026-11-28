@@ -14,7 +14,12 @@ native_command() {
     case ${1:-} in
         eval|capabilities|help|search|request|call|wait|events-since|watch|batch|a11y)
             return 0 ;;
-        query) [ "${2:-}" = desktop ] || [ "${2:-}" = windows ] ;;
+        query)
+            case ${2:-} in
+                desktop|windows) return 0 ;;
+                state) [ "$#" -eq 3 ] && [ "$3" = --json ] ;;
+                *) return 1 ;;
+            esac ;;
         subscribe) [ "$#" -eq 2 ] && [ "$2" = --events ] ;;
         *) return 1 ;;
     esac
@@ -267,48 +272,13 @@ A11Y_HELP
         shift 2
         case "$op" in tree|find|inspect|focus|invoke|click|set-text|select|batch) ;; *) usage >&2; exit 2 ;; esac
         case "$id" in ''|*[!0-9]*) echo "mindectl: expected a numeric window ID" >&2; exit 2 ;; esac
-        if "$helper" --help 2>/dev/null | grep -Eq -- '(^|[[:space:]])--window([=[:space:]]|$)'; then
-            exec "$helper" "$op" --window "$id" --ipc-socket "$socket_path" "$@"
-        fi
-        if [ "$op" = batch ]; then
-            echo "mindectl: a11y batch requires a minde-a11y helper with window support" >&2
-            exit 1
-        fi
-        # Keep user arguments in the shell: Guile execl transliterates them in
-        # the C locale. Emit the UTF-8 title followed by a newline and PID
-        # so even trailing newlines in the title survive command substitution.
-        client_modules
-        identity=$("$GUILE" -q --no-auto-compile -L "$modules" -c '
-          (use-modules (ice-9 match) (minde control-client))
-          (match (cdr (command-line))
-            ((path id)
-             (let* ((id (string->number id))
-                    (query `(if (wm-session-locked?) (quote locked)
-                                (let ((title (wm-window-title ,id)))
-                                  (and title (list (wm-window-pid ,id) (car title))))))
-                    (reply (ipc-request path (call-with-output-string
-                                               (lambda (port) (write query port))))))
-               (match reply
-                   (((quote error) _ ...) (exit (emit-reply reply (quote raw))))
-                   (((quote ok) ((? integer? pid) (? string? title)))
-                    (set-port-encoding! (current-output-port) "UTF-8")
-                    (display title)
-                    (newline)
-                    (display pid))
-                   (((quote ok) (quote locked))
-                    (display "mindectl: session is locked\n" (current-error-port))
-                    (exit 1))
-                   (_
-                    (display "mindectl: cannot resolve window identity (unknown window, PID unavailable, or incompatible compositor)\n" (current-error-port))
-                    (exit 1))))))' "$socket_path" "$id")
-        newline='
-'
-        pid=${identity##*"$newline"}
-        title=${identity%"$newline"*}
-        exec "$helper" "$op" "$@" "--pid=$pid" "--title=$title"
+        exec "$helper" "$op" --window "$id" --ipc-socket "$socket_path" "$@"
         ;;
     browser)
         shift
+        case ${1:-} in
+            -h|--help|broker) exec "$script_dir/minde-browser" "$@" ;;
+        esac
         [ "$#" -ge 2 ] || { usage >&2; exit 2; }
         op=$1
         id=$2

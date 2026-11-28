@@ -109,6 +109,12 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
         ;; cargo's .cargo-checksum.json for those crates.
         (delete 'patch-source-shebangs)
         (delete 'patch-generated-file-shebangs)
+        (add-after 'unpack 'pin-python-helpers
+          (lambda _
+            ;; The launcher execs the helpers during check as well as after install.
+            (substitute* '("scripts/minde-a11y" "scripts/minde-browser")
+              (("^#!/usr/bin/env python3")
+               (string-append "#!" #$python "/bin/python3")))))
         (add-after 'unpack 'pin-keysym-library
           (lambda _
             ;; Standalone mindectl checks also need XKB, without relying on
@@ -168,6 +174,7 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                  "tests/control-test.scm"
                  "tests/control-client-test.scm"))
               (invoke "python3" "tests/a11y-selector-test.py")
+              (invoke "python3" "tests/browser-control-test.py")
               (invoke "guile" "--no-auto-compile" "-L" "scheme" "tests/control-agent-test.scm"))))
         (replace 'install
           (lambda* (#:key inputs #:allow-other-keys)
@@ -325,11 +332,9 @@ exec ~a/minde --tty \"$@\" > \"$LOGDIR/session.log\" 2>&1
                     (,(string-append #$(this-package-input "guile-json") "/lib/guile/3.0/site-ccache")))
                   `("MINDE_CURL" = (,(string-append #$(this-package-input "curl") "/bin/curl")))
                   `("PATH" prefix (,(string-append #$(this-package-input "coreutils") "/bin")))))
+              (install-file "scripts/minde-browser" bin)
+              (install-file "scripts/minde-a11y" bin)
               (let ((helper (string-append bin "/minde-a11y")))
-                (install-file "scripts/minde-a11y" bin)
-                (substitute* helper
-                  (("^#!/usr/bin/env python3")
-                   (string-append "#!" #$python "/bin/python3")))
                 (wrap-program helper
                   `("GUIX_PYTHONPATH" prefix
                     (,(string-append #$python-pygobject "/lib/python"

@@ -58,11 +58,19 @@ impl TransportError {
 
     /// The reply datum, exactly as the Scheme's `transport-error`.
     pub fn datum(&self) -> Datum {
+        Self::reply(
+            Datum::Sym(self.code.into()),
+            Datum::Str(self.message.into()),
+            self.sent,
+        )
+    }
+
+    pub fn reply(code: Datum, message: Datum, sent: bool) -> Datum {
         fn pair(key: &str, value: Datum) -> Datum {
             Datum::List(vec![Datum::Sym(key.into())], Some(Box::new(value)))
         }
         let sym = |name: &str| Datum::Sym(name.into());
-        let (outcome, started) = if self.sent {
+        let (outcome, started) = if sent {
             (sym("unknown"), sym("unknown"))
         } else {
             (sym("not-started"), Datum::Bool(false))
@@ -73,16 +81,16 @@ impl TransportError {
                 pair("outcome", outcome),
                 pair("execution-started?", started),
                 pair("execution-completed?", Datum::Bool(false)),
-                pair("effects-may-have-occurred?", Datum::Bool(self.sent)),
+                pair("effects-may-have-occurred?", Datum::Bool(sent)),
             ],
             None,
         );
         Datum::List(
             vec![
                 sym("error"),
-                sym(self.code),
+                code,
                 Datum::List(vec![], None),
-                Datum::Str(self.message.into()),
+                message,
                 Datum::Str(String::new()),
                 metadata,
             ],
@@ -91,7 +99,7 @@ impl TransportError {
     }
 }
 
-/// The wait deadline error shared by `wait` and `call --wait`.
+/// The standalone `wait` deadline error.
 pub const fn observation_timeout() -> TransportError {
     TransportError::new(
         "observation-timeout",
@@ -371,10 +379,7 @@ fn valid_envelope(reply: &Datum) -> bool {
     if !matches!(items[3], Datum::Str(_)) || !matches!(items[4], Datum::Str(_)) {
         return false;
     }
-    items.len() == 5
-        || matches!(&items[5], Datum::List(entries, None) if entries.iter().all(|entry| {
-            matches!(entry, Datum::List(parts, _) if matches!(parts.first(), Some(Datum::Sym(_))))
-        }))
+    items.len() == 5 || items[5].is_symbol_alist()
 }
 
 fn exchange(
@@ -416,8 +421,7 @@ fn exchange(
 }
 
 /// `ipc-request`: one bounded exchange with no replay of its own.
-pub fn request(path: &Path, expression: &str, timeout_ms: i64) -> Response {
-    let deadline = now_ms() + timeout_ms;
+pub fn request_until(path: &Path, expression: &str, deadline: i64) -> Response {
     let mut sent = false;
     let mut raw = None;
     if let Err(failure) = exchange(path, expression.as_bytes(), deadline, &mut sent, &mut raw) {
