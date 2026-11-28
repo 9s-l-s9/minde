@@ -301,3 +301,6 @@ execution; all other exceptions conservatively report possible side effects."
             (lambda _ #f))
           (ipc-error-reply-string safe-key safe-arguments details
                                   (ipc-format-backtrace stack) stage))))))
+
+;; Preserve the initialized evaluator identity before loading user policy.
+(define %builtin-ipc-eval minde-ipc-eval)

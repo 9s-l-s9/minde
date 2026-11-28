@@ -7,6 +7,7 @@ use std::io::BufRead;
 
 pub enum Frame {
     Message(Json),
+    Malformed { head: Vec<u8>, tail: Vec<u8> },
     Oversized { head: Vec<u8>, tail: Vec<u8> },
 }
 const PREVIEW: usize = 512;
@@ -40,7 +41,13 @@ pub fn read(r: &mut impl BufRead, limit: usize) -> Result<Frame> {
         if end.is_some() {
             return match previews {
                 Some((head, tail)) => Ok(Frame::Oversized { head, tail }),
-                None => Ok(Frame::Message(json::parse(&data)?)),
+                None => match json::parse(&data) {
+                    Ok(msg) => Ok(Frame::Message(msg)),
+                    Err(_) => Ok(Frame::Malformed {
+                        head: data[..data.len().min(PREVIEW)].to_vec(),
+                        tail: data[data.len().saturating_sub(PREVIEW)..].to_vec(),
+                    }),
+                },
             };
         }
     }

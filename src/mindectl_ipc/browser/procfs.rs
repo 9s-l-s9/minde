@@ -270,27 +270,7 @@ impl Endpoint {
     }
 }
 pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
-    let mut cred = libc::ucred {
-        uid: 0,
-        gid: 0,
-        pid: 0,
-    };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the kernel writes at most len bytes into cred.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    (rc == 0
-        && len as usize == size_of::<libc::ucred>()
-        && cred.uid == paths::effective_uid()
-        && cred.pid > 0)
-        .then_some(cred.pid)
+    paths::peer_pid(stream.as_raw_fd())
 }
 
 pub fn discover(pid: u32, app: &str) -> Result<Endpoint> {

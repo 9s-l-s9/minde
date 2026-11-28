@@ -324,13 +324,36 @@ fn invalid_batch() -> Failure {
         "Expected a JSON array of operations on stdin",
     )
 }
-fn batch_input(out: &Output) -> Res<String> {
+fn batch_input(out: &Output, deadline: Instant) -> Res<String> {
     let mut bytes = vec![];
     if !out.is_captured() {
-        io::stdin()
-            .lock()
-            .take(MAX_BODY as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let mut input = io::stdin().lock();
+        let mut chunk = [0; 8192];
+        while bytes.len() <= MAX_BODY {
+            let remaining = dbus::remaining(deadline)?;
+            let mut fd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, with a timeout bounded by the invocation.
+            let ready = unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32 + 1) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if ready == 0 {
+                continue;
+            }
+            let n = input.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+        }
     }
     if bytes.len() > MAX_BODY {
         return Err(Failure::new(
@@ -397,10 +420,11 @@ struct BatchProgress {
     started: bool,
 }
 fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
     let o = &args.options;
     let batch = o.op == "batch";
     let input = if batch {
-        batch_input(out)?
+        batch_input(out, deadline)?
     } else {
         String::new()
     };
@@ -417,10 +441,10 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
                 ..Failure::new("invalid-target", "expected a numeric window ID")
             });
         }
-        ipc::identity(&socket, id)?
+        ipc::identity(&socket, id, deadline)?
     } else {
         if guarded {
-            ipc::lock(&socket)?;
+            ipc::lock(&socket, deadline)?;
         }
         (
             args.pid.and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
@@ -430,21 +454,21 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
     o.validate(&target)?;
     let mut recheck = || {
         if let Some(id) = &args.window {
-            if ipc::identity(&socket, id)? != target {
+            if ipc::identity(&socket, id, deadline)? != target {
                 return Err(Failure::new(
                     "unknown-window",
                     "window identity changed during request",
                 ));
             }
         } else if guarded {
-            ipc::lock(&socket)?;
+            ipc::lock(&socket, deadline)?;
         }
         Ok(())
     };
     let mut bus = None;
     let mut snapshot = std::env::var_os("MINDE_A11Y_SNAPSHOT").is_none_or(|v| v != "0");
     let mut request = |op: &Options| -> Res<String> {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        dbus::remaining(deadline)?;
         if batch {
             recheck()?;
         }
@@ -460,7 +484,7 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
             })?);
         }
         let bus = bus.as_mut().unwrap();
-        bus.deadline = deadline;
+
         selector::request(bus, &target, op, snapshot, &mut recheck)
     };
     if !batch {

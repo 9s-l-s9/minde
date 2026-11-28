@@ -18,6 +18,7 @@ pub struct Client {
     wire: Wire,
     seq: usize,
     session: Option<Json>,
+    verified_global: Option<Json>,
 }
 const ACTIVE: &str = "document.visibilityState === \"visible\" && document.hasFocus()";
 impl Client {
@@ -31,6 +32,7 @@ impl Client {
             wire,
             seq: 0,
             session: None,
+            verified_global: None,
         };
         if client.gecko() {
             let hello = client.receive()?;
@@ -196,7 +198,14 @@ impl Client {
         let params = if self.gecko() {
             obj!("sandbox"=>"minde-target","newSandbox"=>true)
         } else {
-            self.world_params("minde-target")?
+            let mut params = self.world_params("minde-browser")?;
+            params.set(
+                "expression",
+                format!("({ACTIVE}) ? globalThis : null").into(),
+            )?;
+            let result = self.call("Runtime.evaluate", params, true)?;
+            self.verified_global = result.field("result")?.get("objectId").cloned();
+            return Ok(self.verified_global.is_some());
         };
         Ok(self.evaluate(ACTIVE, params)? == Json::Bool(true))
     }
@@ -211,12 +220,21 @@ impl Client {
         Ok(obj!("contextId"=>world.field("executionContextId")?.clone()))
     }
     pub fn evaluate_helper(&mut self, expression: impl Into<Json>) -> Result<Json> {
-        let params = if self.gecko() {
-            obj!()
-        } else {
-            self.world_params("minde-browser")?
+        if self.gecko() {
+            return self.evaluate(expression, obj!());
+        }
+        // The remote object belongs to the exact isolated world that passed
+        // the focus check. Navigation destroys it, even across renderers.
+        let global = self
+            .verified_global
+            .take()
+            .ok_or_else(|| Failure::browser("Missing verified context"))?;
+        let Json::String(source) = expression.into() else {
+            return Err(Failure::browser("Expected script source"));
         };
-        self.evaluate(expression, params)
+        let function = source.wrapped("function () { return (", "\n); }");
+        let reply = self.call("Runtime.callFunctionOn", obj!("objectId"=>global,"functionDeclaration"=>Json::String(function),"awaitPromise"=>true,"returnByValue"=>true), true)?;
+        Self::evaluation_value(reply)
     }
     pub fn evaluate(&mut self, expression: impl Into<Json>, mut params: Json) -> Result<Json> {
         if self.gecko() {
@@ -231,21 +249,24 @@ impl Client {
             params.set("returnByValue", true.into())?;
             params.set("awaitPromise", true.into())?;
             let reply = self.call("Runtime.evaluate", params, true)?;
-            if let Some(d) = reply.get("exceptionDetails") {
-                let message = d
-                    .get("exception")
-                    .and_then(|e| e.get("description"))
-                    .or_else(|| d.get("text"))
-                    .and_then(|v| v.string().ok())
-                    .unwrap_or("None");
-                return Err(Failure::new("javascript-error", message));
-            }
-            Ok(reply
-                .field("result")?
-                .get("value")
-                .cloned()
-                .unwrap_or(Json::Null))
+            Self::evaluation_value(reply)
         }
+    }
+    fn evaluation_value(reply: Json) -> Result<Json> {
+        if let Some(d) = reply.get("exceptionDetails") {
+            let message = d
+                .get("exception")
+                .and_then(|e| e.get("description"))
+                .or_else(|| d.get("text"))
+                .and_then(|v| v.string().ok())
+                .unwrap_or("None");
+            return Err(Failure::new("javascript-error", message));
+        }
+        Ok(reply
+            .field("result")?
+            .get("value")
+            .cloned()
+            .unwrap_or(Json::Null))
     }
     pub fn screenshot(&mut self) -> Result<Json> {
         if self.gecko() {

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -144,21 +144,50 @@ struct Pending {
     seq: usize,
     reply: Option<Json>,
     closed: bool,
+    expired_attaches: BTreeSet<usize>,
 }
 #[derive(Default)]
 pub struct Replies {
     pending: Mutex<Pending>,
+    writing: Mutex<()>,
     ready: Condvar,
     poisoned: AtomicBool,
 }
 impl Replies {
-    pub fn drain(&self, reader: impl Read, limit: usize) {
+    pub fn drain(&self, reader: impl Read, limit: usize, writer: &File) {
         let mut reader = BufReader::with_capacity(65536, reader);
         while let Ok(frame) = frames::read(&mut reader, limit) {
             let mut pending = self.pending.lock().unwrap();
+            if let frames::Frame::Message(msg) = &frame
+                && let Some(Json::Number(id)) = msg.get("id")
+                && let Ok(id) = id.parse::<usize>()
+                && pending.expired_attaches.remove(&id)
+            {
+                drop(pending);
+                if let Some(session) = msg.get("result").and_then(|result| result.get("sessionId"))
+                    && session.string().is_ok()
+                {
+                    let detach = obj!("id"=>0usize,"method"=>"Target.detachFromTarget","params"=>obj!("sessionId"=>session.clone()));
+                    if self
+                        .send(writer, &detach, Instant::now() + TIMEOUT)
+                        .is_err()
+                    {
+                        self.poisoned.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                continue;
+            }
             let seq = pending.seq;
             let msg = match frame {
                 frames::Frame::Message(v) if v.get("id") == Some(&seq.into()) => v,
+                frames::Frame::Malformed { head, tail }
+                    if seq != 0
+                        && pending.reply.is_none()
+                        && frames::matches_reply(&head, &tail, seq) =>
+                {
+                    obj!("id"=>seq,"error"=>obj!("message"=>"Invalid CDP JSON frame"))
+                }
                 frames::Frame::Oversized { head, tail }
                     if seq != 0
                         && pending.reply.is_none()
@@ -176,13 +205,18 @@ impl Replies {
     }
     // Only the single active relay calls exchange. Its drain thread delivers
     // the matching reply while the next client waits in the listen backlog.
-    pub fn exchange(&self, mut writer: &File, request: &Json, deadline: Instant) -> Result<Json> {
+    pub fn exchange(&self, writer: &File, request: &Json, deadline: Instant) -> Result<Json> {
         if self.poisoned.load(Ordering::Relaxed) {
             return Err(Failure::browser("CDP command pipe is unusable"));
         }
         let id = request.field("id")?.clone();
         let seq = {
             let mut pending = self.pending.lock().unwrap();
+            if pending.expired_attaches.len() >= 64
+                && request.get("method") == Some(&"Target.attachToTarget".into())
+            {
+                return Err(Failure::browser("Too many unanswered attaches"));
+            }
             if pending.closed {
                 return Err(Failure::browser("Browser closed its pipe"));
             }
@@ -192,6 +226,32 @@ impl Replies {
         };
         let mut msg = request.clone();
         msg.set("id", seq.into())?;
+        self.send(writer, &msg, deadline)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (mut pending, timed) = self
+            .ready
+            .wait_timeout_while(self.pending.lock().unwrap(), remaining, |p| {
+                p.reply.is_none() && !p.closed
+            })
+            .unwrap();
+        if timed.timed_out() && pending.reply.is_none() {
+            if request.get("method") == Some(&"Target.attachToTarget".into()) {
+                pending.expired_attaches.insert(seq);
+            }
+            return Err(Failure::browser("CDP pipe timed out"));
+        }
+        let mut reply = pending
+            .reply
+            .take()
+            .ok_or_else(|| Failure::browser("Browser closed its pipe"))?;
+        reply.set("id", id)?;
+        Ok(reply)
+    }
+    fn send(&self, mut writer: &File, msg: &Json, deadline: Instant) -> Result<()> {
+        let _lock = self.writing.lock().unwrap();
+        if self.poisoned.load(Ordering::Relaxed) {
+            return Err(Failure::browser("CDP command pipe is unusable"));
+        }
         let mut bytes = msg.compact().into_bytes();
         bytes.push(0);
         let mut sent = 0;
@@ -242,25 +302,7 @@ impl Replies {
                 }
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Failure::browser("CDP pipe timed out"));
-        }
-        let (mut pending, timed) = self
-            .ready
-            .wait_timeout_while(self.pending.lock().unwrap(), remaining, |p| {
-                p.reply.is_none() && !p.closed
-            })
-            .unwrap();
-        if timed.timed_out() {
-            return Err(Failure::browser("CDP pipe timed out"));
-        }
-        let mut reply = pending
-            .reply
-            .take()
-            .ok_or_else(|| Failure::browser("Browser closed its pipe"))?;
-        reply.set("id", id)?;
-        Ok(reply)
+        Ok(())
     }
 }
 pub fn relay(
@@ -336,30 +378,29 @@ fn temp_profile(dir: &Path) -> Result<TempProfile> {
         }
     }
 }
-static TERMINATE: AtomicBool = AtomicBool::new(false);
-extern "C" fn terminate(_: libc::c_int) {
-    TERMINATE.store(true, Ordering::Relaxed)
+static TERMINATE: AtomicI32 = AtomicI32::new(0);
+extern "C" fn terminate(signal: libc::c_int) {
+    TERMINATE.store(signal, Ordering::Relaxed)
 }
-struct Signal(libc::sigaction);
+struct Signal(libc::c_int, libc::sigaction);
 impl Signal {
-    fn install() -> io::Result<Self> {
+    fn install(signal: libc::c_int) -> io::Result<Self> {
         // SAFETY: sigactions are initialized, handler only stores an atomic flag.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             let mut old = std::mem::zeroed();
             action.sa_sigaction = terminate as *const () as usize;
             libc::sigemptyset(&mut action.sa_mask);
-            TERMINATE.store(false, Ordering::Relaxed);
-            if libc::sigaction(libc::SIGTERM, &action, &mut old) < 0 {
+            if libc::sigaction(signal, &action, &mut old) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(old))
+            Ok(Self(signal, old))
         }
     }
 }
 impl Drop for Signal {
     fn drop(&mut self) {
-        unsafe { libc::sigaction(libc::SIGTERM, &self.0, std::ptr::null_mut()) };
+        unsafe { libc::sigaction(self.0, &self.1, std::ptr::null_mut()) };
     }
 }
 pub fn run(profile: Option<PathBuf>, extra: &[OsString]) -> Result<i32> {
@@ -378,7 +419,12 @@ pub fn run(profile: Option<PathBuf>, extra: &[OsString]) -> Result<i32> {
             ));
         }
     }
-    let _signal = Signal::install()?;
+    TERMINATE.store(0, Ordering::Relaxed);
+    let _signals = [
+        Signal::install(libc::SIGTERM)?,
+        Signal::install(libc::SIGINT)?,
+        Signal::install(libc::SIGHUP)?,
+    ];
     let temp = if profile.is_none() {
         Some(temp_profile(&dir)?)
     } else {
@@ -413,12 +459,20 @@ pub fn run(profile: Option<PathBuf>, extra: &[OsString]) -> Result<i32> {
     let replies = Arc::new(Replies::default());
     let drain = replies.clone();
     let (stop, stop_writer) = pipe()?;
-    let worker = thread::spawn(move || drain.drain(DrainReader { pipe: reader, stop }, MAX_FRAME));
+    let cleanup_writer = writer.try_clone()?;
+    let worker = thread::spawn(move || {
+        drain.drain(
+            DrainReader { pipe: reader, stop },
+            MAX_FRAME,
+            &cleanup_writer,
+        )
+    });
     let mut relay_thread: Option<(UnixStream, thread::JoinHandle<()>)> = None;
     let writer = Arc::new(writer);
     let result = (|| loop {
-        if TERMINATE.load(Ordering::Relaxed) {
-            return Ok(128 + libc::SIGTERM);
+        let signal = TERMINATE.load(Ordering::Relaxed);
+        if signal != 0 {
+            return Ok(128 + signal);
         }
         if let Some(status) = child.0.try_wait()? {
             return Ok(status

@@ -217,16 +217,7 @@ This counter also detects a supported change followed by its inverse."
       (layouts . ,(list->vector (map (lambda (entry) (assq-ref entry 'name)) layouts)))
       (layout-definitions . ,(list->vector layouts)))))
 
-(define (copy-datum value)
-  ;; Public replies may contain mutable pairs, vectors, strings and bytevectors.
-  (cond ((pair? value) (cons (copy-datum (car value)) (copy-datum (cdr value))))
-        ((vector? value)
-         (let* ((length (vector-length value)) (copy (make-vector length)))
-           (do ((i 0 (+ i 1))) ((= i length) copy)
-             (vector-set! copy i (copy-datum (vector-ref value i))))))
-        ((string? value) (string-copy value))
-        ((bytevector? value) (bytevector-copy value))
-        (else value)))
+(define copy-datum (@@ (minde commands) copy-datum))
 
 (define (cached-capabilities)
   (let ((generation ((@@ (minde commands) command-generation))))
@@ -235,7 +226,7 @@ This counter also detects a supported change followed by its inverse."
             (cons generation (copy-datum ((@@ (minde commands) build-capabilities))))))
     (cdr %capabilities)))
 
-(module-set! (resolve-module '(minde commands)) '%read-capabilities
+((@@ (minde commands) install-capabilities-reader!)
              (lambda () (copy-datum (cached-capabilities))))
 
 (define (invalidate-desktop-body!)
@@ -374,7 +365,7 @@ Null denotes unavailable information. Locking forces content redaction."
   ;; and its size/type limits. Follow live binding changes through ordinary
   ;; evaluation.
   (let* ((scope (resolve-module '(guile-user)))
-         (evaluate (module-ref scope 'minde-ipc-eval #f))
+         (evaluate (module-ref scope '%builtin-ipc-eval #f))
          (encode (module-ref scope 'ipc-ok-reply-string #f))
          (catalog #f)
          (desktop #f))
@@ -666,6 +657,7 @@ Loading this module has no compositor side effects; call after legacy setup."
 The last 256 allocations are retained. Older IDs remain recognizably expired;
 they cannot execute again. Allocate before transmitting a retryable action."
   (refresh-revision!)
+  (cached-desktop-body)
   `((session . ,(string-copy %session)) (revision . ,%revision)
     (request-id . ,(allocate-receipt!))))
 
@@ -770,6 +762,7 @@ This procedure never waits or silently retries."
             (vector-set! entry 0 fingerprint)
             (when validation-error (apply throw validation-error))
             (unless (command-parameters command) (fail 'untyped-command))
+            (when if-revision (cached-desktop-body))
             (unless (or (not if-revision)
                         (and (exact-integer? if-revision) (= if-revision %revision)))
               (fail 'stale-state `((expected . ,if-revision) (actual . ,%revision))))

@@ -50,6 +50,10 @@ pub fn entry_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
 
 /// Authenticate the connected endpoint before exchanging any application bytes.
 pub fn same_user_peer(socket: std::os::fd::RawFd) -> bool {
+    peer_pid(socket).is_some()
+}
+
+pub fn peer_pid(socket: std::os::fd::RawFd) -> Option<i32> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -67,5 +71,5 @@ pub fn same_user_peer(socket: std::os::fd::RawFd) -> bool {
             &mut len,
         )
     };
-    rc == 0 && len == size && cred.uid == effective_uid()
+    (rc == 0 && len == size && cred.uid == effective_uid() && cred.pid > 0).then_some(cred.pid)
 }

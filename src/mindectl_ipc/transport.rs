@@ -549,6 +549,9 @@ fn open_batch_stream(path: &Path, deadline: Budget<'_>) -> Result<Option<OwnedFd
             Failure::Other
         }
     })?;
+    if metadata.file_type().is_symlink() {
+        return Ok(None);
+    }
     if !metadata.file_type().is_socket() || metadata.uid() != paths::effective_uid() {
         return Err(Failure::Unsafe);
     }

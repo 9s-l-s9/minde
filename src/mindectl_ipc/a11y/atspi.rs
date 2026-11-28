@@ -88,15 +88,34 @@ impl Node {
     pub fn child(&self, b: &mut Bus, index: i32) -> io::Result<Node> {
         Node::parse(&self.call(b, ACCESS, "GetChildAtIndex", &[V::I32(index)])?)
     }
-    pub fn children(&self, b: &mut Bus) -> Res<LiveChildren> {
-        match self.call(b, ACCESS, "GetChildren", &[]) {
+    pub fn children(&self, b: &mut Bus, budget: usize) -> Res<LiveChildren> {
+        match b.call(&self.bus, &self.path, ACCESS, "GetChildren", &[]) {
             Ok(v) => {
                 let mut nodes = Vec::new();
-                for (i, value) in v.array("(so)")?.iter().enumerate() {
-                    let node = Node::parse(value)?;
-                    if !node.null() {
-                        nodes.push((i as i32, node));
+                if v.signature != "a(so)" {
+                    return Err(malformed().into());
+                }
+                let mut reader = v.reader();
+                let mut rows = reader.array_region(8)?;
+                if !reader.done() {
+                    return Err(malformed().into());
+                }
+                let mut i = 0;
+                while !rows.done() {
+                    rows.align(8)?;
+                    let bus = rows.text()?;
+                    let path = rows.text()?;
+                    if nodes.len() == budget && path != "/org/a11y/atspi/null" {
+                        return Err(super::selector::limit());
                     }
+                    let node = Node {
+                        bus: bus.into(),
+                        path: path.into(),
+                    };
+                    if !node.null() {
+                        nodes.push((i, node));
+                    }
+                    i += 1;
                 }
                 Ok(LiveChildren::List(nodes.into_iter()))
             }
@@ -186,7 +205,7 @@ pub fn window(b: &mut Bus, pid: u32, title: &str) -> Res<Node> {
     };
     let mut found = None;
     let label = "accessible window (check PID, title and toolkit accessibility)";
-    let mut apps = desktop.children(b)?;
+    let mut apps = desktop.children(b, 4096)?;
     while let Some((_, app)) = apps.next(b)? {
         // The bus daemon authenticates this PID. A toolkit-wide cache can
         // include multiple windows; resolve titles live on every operation.
@@ -210,7 +229,7 @@ pub fn window(b: &mut Bus, pid: u32, title: &str) -> Res<Node> {
             Err(e) => return Err(e.into()),
             _ => return Err(malformed().into()),
         }
-        let mut windows = app.children(b)?;
+        let mut windows = app.children(b, 4096)?;
         while let Some((_, window)) = windows.next(b)? {
             if window.name(b)? == title && found.replace(window).is_some() {
                 return Err(Failure::ambiguous(label));

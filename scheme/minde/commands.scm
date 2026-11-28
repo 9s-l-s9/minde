@@ -6,6 +6,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
   #:use-module (ice-9 optargs)
+  #:use-module ((rnrs bytevectors) #:select (bytevector? bytevector-copy))
   #:use-module (ice-9 regex)
   #:export (register-command!
             clear-command-registry!
@@ -88,6 +89,17 @@
        (string-match "^[a-z][a-z0-9]*(-[a-z0-9]+)*[!?]?$"
                      (symbol->string name))))
 
+(define (copy-datum value)
+  ;; Public replies may contain mutable pairs, vectors, strings and bytevectors.
+  (cond ((pair? value) (cons (copy-datum (car value)) (copy-datum (cdr value))))
+        ((vector? value)
+         (let* ((length (vector-length value)) (copy (make-vector length)))
+           (do ((i 0 (+ i 1))) ((= i length) copy)
+             (vector-set! copy i (copy-datum (vector-ref value i))))))
+        ((string? value) (string-copy value))
+        ((bytevector? value) (bytevector-copy value))
+        (else value)))
+
 (define* (register-command! name procedure
                             #:key (arguments '()) category summary
                             (documentation summary) demo-id
@@ -128,9 +140,9 @@ argument order. Other metadata is readable data; unknown means undeclared."
   (unless (list? examples) (error "command examples must be a list" name))
   (when (hash-ref %commands name)
     (error "duplicate command" name))
-  (let ((command (make-command name procedure arguments category summary
+  (let ((command (make-command name procedure arguments category (string-copy summary)
                                documentation demo-id parameters result-schema
-                               scope effects preconditions completion retry
+                               (copy-datum scope) (copy-datum effects) preconditions completion retry
                                examples)))
     (hash-set! %commands name command)
     (set! %command-generation (+ %command-generation 1))
@@ -434,6 +446,9 @@ commands. EXAMPLES are Scheme call data, never strings to evaluate."
 
 ;; The control module installs its cache here. Commands also work standalone.
 (define %read-capabilities build-capabilities)
+
+(define (install-capabilities-reader! reader)
+  (set! %read-capabilities reader))
 
 (define (capabilities)
   "Return the versioned command schema, CLI tool entries and action summaries."

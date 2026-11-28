@@ -1,5 +1,33 @@
 # Performance measurements
 
+## Native AT-SPI on desktop applications (2026-11-28)
+
+Median wall time in milliseconds for 11 successful invocations of each command.
+Each sample launched `target/debug/mindectl-ipc` in a private D-Bus session
+with nested minde on Xvfb. Timings include window validation, bus setup and
+reply transfer. Other host work ran during sampling.
+
+| Window | Nodes at depth 3 | Tree | Find | Inspect | Find + inspect batch |
+|---|---:|---:|---:|---:|---:|
+| Inkscape 1.4.3, SVG document | 542 | 514.34 | 432.58 | 245.08 | 401.84 |
+| GIMP 3.2.0, welcome dialog | 19 | 14.27 | 22.33 | 21.91 | 40.07 |
+| LibreOffice Writer 25.2.5.2, blank document | 32 | 19.21 | 17.13 | 15.52 | 28.80 |
+
+Inkscape's selector used the “Zoom with window size” checkbox at depth 4.
+GIMP and Writer used the “Close” button at depths 8 and 3 respectively.
+All three controls advertised and accepted the click action. The GIMP image
+stayed open after its welcome dialog closed. Qt Widgets Designer 6.9.2
+also returned a 67-node tree at depth 2.
+
+Inkscape initially returned `UnknownMethod` for `Cache.GetItems` on the
+accessibility bus. A depth-3 tree then needed 542 role queries and 543
+property reads. The application exported the cache on its private D-Bus
+socket. The client can now read that cache after checking the socket UID
+and application PID. For depth-limited reads it first tries a live walk
+of up to 63 nodes. This keeps a small dialog from paying to serialize all
+of the application's windows. Eager cache loading took 144 ms for the
+GIMP tree and 502 ms for Writer in the same fixture.
+
 ## Native control measurements (Waves P1–P3)
 
 | Workload | Measured result |

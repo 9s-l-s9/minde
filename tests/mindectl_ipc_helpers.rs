@@ -741,6 +741,33 @@ fn accept_stream(listener: &UnixListener) -> BufReader<UnixStream> {
 }
 
 #[test]
+fn batch_uses_one_shot_for_private_socket_alias() {
+    let dir = Dir::new();
+    let listener = UnixListener::bind(dir.path("real.sock")).unwrap();
+    std::os::unix::fs::symlink("real.sock", dir.path("minde-ipc.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        conn.read_to_string(&mut request).unwrap();
+        assert_eq!(request.trim(), "1");
+        conn.write_all(b"(ok 1)").unwrap();
+    });
+    let mut child = mctl(&dir)
+        .arg("batch")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"[\"eval\",\"1\"]\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    server.join().unwrap();
+}
+
+#[test]
 fn batch_keeps_one_ipc_connection_in_both_input_modes() {
     for framed in [false, true] {
         let dir = Dir::new();
