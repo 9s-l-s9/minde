@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise browser discovery and both wire protocols using local peers only."""
 import base64
+from contextlib import ExitStack
 import hashlib
+import io
 import json
 import os
+import runpy
 import signal
+import socket
 import socketserver
 import stat
 import struct
@@ -16,8 +20,11 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 HELPER = Path(__file__).resolve().parents[1] / "scripts" / "minde-browser"
+engine = runpy.run_path(str(HELPER))
 TITLE = "Résumé ☕"
 PAGE = {"targetId": "page-1", "type": "page", "title": TITLE, "url": "about:blank"}
 TEXT = "ß" * 380
@@ -44,6 +51,8 @@ class IdentityPeer(socketserver.StreamRequestHandler):
             reply = "(" + " ".join(map(str, fixture.windows)) + ")"
         elif not fixture.pid:
             reply = "#f"
+        elif "(focused-window-id)" in request and f"(eqv? (focused-window-id) {fixture.focused_window})" not in request:
+            reply = "unfocused"
         else:
             reply = f"({fixture.pid} {codepoints(fixture.title)} {codepoints(fixture.app_id)})"
         self.wfile.write(f"(ok {reply})\n".encode())
@@ -72,6 +81,10 @@ class MarionettePeer(socketserver.StreamRequestHandler):
             kind, number, method, params = json.loads(self.rfile.read(int(length)))
             assert kind == 0
             fixture.commands.append((method, params))
+            if method == "WebDriver:ExecuteScript" and params.get("sandbox") == "minde-target":
+                assert "document.hasFocus()" in params["script"] and params["newSandbox"]
+                marionette_reply(self.wfile, [1, number, None, {"value": fixture.active_target == "tab"}])
+                continue
             result = {
                 "WebDriver:NewSession": {"sessionId": "test", "capabilities": {}},
                 "WebDriver:GetWindowRect": fixture.window_rect,
@@ -149,15 +162,26 @@ class CDPPeer(socketserver.StreamRequestHandler):
             elif method == "Target.attachToTarget":
                 assert params == {"targetId": PAGE["targetId"], "flatten": True}
                 result = {"sessionId": "session"}
+            elif method == "Page.getFrameTree":
+                assert req["sessionId"] == "session"
+                result = {"frameTree": {"frame": {"id": "main"}}}
+            elif method == "Page.createIsolatedWorld":
+                assert req["sessionId"] == "session"
+                assert params == {"frameId": "main", "worldName": "minde-target"}
+                result = {"executionContextId": 73}
             elif method == "Page.getLayoutMetrics":
                 assert req["sessionId"] == "session"
                 result = {"cssVisualViewport": {"zoom": 1.25}}
             elif method == "Runtime.evaluate":
                 assert req["sessionId"] == "session"
-                if fixture.lock_after_eval:
-                    fixture.locked = True
-                kind = "string" if isinstance(fixture.page_reply, str) else "object"
-                result = {"result": {"type": kind, "value": fixture.page_reply}}
+                if "contextId" in params:
+                    assert params["contextId"] == 73 and "document.hasFocus()" in params["expression"]
+                    fixture.on_verify()
+                    value = fixture.active_target == PAGE["targetId"]
+                else:
+                    fixture.on_page_command()
+                    value = fixture.page_reply
+                result = {"result": {"value": value}}
             elif method == "Target.detachFromTarget":
                 result = {}
             else:
@@ -179,11 +203,14 @@ class BrowserTest(unittest.TestCase):
         self.ipc = self.root / "control.sock"
         self.pid = 0
         self.windows = [7, 12]
+        self.focused_window = 7
         self.title = TITLE
         self.app_id = "chromium"
-        self.locked = self.lock_after_eval = False
+        self.locked = False
         self.commands, self.pongs, self.ipc_calls = [], [], []
         self.targets = [dict(PAGE)]
+        self.active_target = PAGE["targetId"]
+        self.on_verify = self.on_page_command = lambda: None
         self.advertised_port = None
         self.page_reply = TEXT
         self.window_rect = {"x": -1, "y": -1, "width": 1162, "height": 730}
@@ -221,6 +248,7 @@ class BrowserTest(unittest.TestCase):
             flags = [f"--remote-debugging-port={port if explicit_port else 0}", f"--user-data-dir={profile}"]
         else:
             self.app_id = "firefox"
+            self.active_target = "tab"
             (profile / "MarionetteActivePort").write_text(str(port))
             flags = ["-marionette", "-profile", str(profile)]
         child = subprocess.Popen([self.app_id, "-c", "import sys; sys.stdin.buffer.read()",
@@ -231,17 +259,23 @@ class BrowserTest(unittest.TestCase):
         self.addCleanup(child.stdin.close)
         self.pid = child.pid
 
-    def invoke(self, command, *args, batch=None, success=True, target=True):
+    def invoke_raw(self, command, *args, batch=None, target=True):
         env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
                    MINDE_A11Y_DAEMON="0", AT_SPI_BUS_ADDRESS="unix:path=" + str(self.root / "unused"))
-        process = subprocess.run([sys.executable, str(HELPER), command, "--ipc-socket", str(self.ipc),
-                                  *(["--window", "7"] if target else []), *args], env=env,
-                                 input=json_bytes(batch) if batch is not None else b"",
-                                 timeout=8, capture_output=True)
+        return subprocess.run([sys.executable, str(HELPER), command, "--ipc-socket", str(self.ipc),
+                               *(["--window", "7"] if target else []), *args], env=env,
+                              input=json_bytes(batch) if batch is not None else b"", timeout=8, capture_output=True)
+
+    def invoke(self, command, *args, batch=None, success=True, target=True):
+        process = self.invoke_raw(command, *args, batch=batch, target=target)
         self.assertEqual(process.returncode == 0, success, (process.stdout, process.stderr))
         reply = json.loads(process.stdout)
         self.assertIs(reply["ok"], success, reply)
         return reply
+
+    def page_calls(self, method="Runtime.evaluate"):
+        return [params for name, params in self.commands if name == method
+                and "contextId" not in params and "sandbox" not in params]
 
     def test_cdp_batch_masking_fragmentation_and_byte_lengths(self):
         self.browser()
@@ -251,7 +285,8 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(result["results"], [TEXT, TEXT])
         methods = [m for m, _ in self.commands]
         self.assertEqual(methods.count("Target.attachToTarget"), 1)
-        self.assertEqual(methods.count("Runtime.evaluate"), 2)
+        self.assertEqual(methods.count("Page.createIsolatedWorld"), 2)
+        self.assertEqual(len(self.page_calls()), 2)
         self.assertIn(b"ping", self.pongs)
         self.assertTrue(all("wm-session-locked?" in call for call in self.ipc_calls))
 
@@ -262,13 +297,13 @@ class BrowserTest(unittest.TestCase):
 
     def test_lock_between_batch_operations(self):
         self.browser()
-        self.lock_after_eval = True
+        self.on_page_command = lambda: setattr(self, "locked", True)
         ops = [{"op": "text"}, {"op": "eval", "expression": "1"}]
         result = self.invoke("batch", batch=ops, success=False)
         self.assertEqual(result["failed_index"], 1)
         self.assertEqual(result["completed"], [TEXT])
         self.assertEqual(result["error"], "locked")
-        self.assertEqual([m for m, _ in self.commands].count("Runtime.evaluate"), 1)
+        self.assertEqual(len(self.page_calls()), 1)
 
     def test_reject_cross_port_websocket_url(self):
         self.browser(explicit_port=True)
@@ -284,7 +319,7 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(result["failed_index"], 1)
         self.assertEqual(result["completed"], [TEXT])
         self.assertEqual(result["error"], "invalid-arguments")
-        self.assertEqual([m for m, _ in self.commands].count("Runtime.evaluate"), 1)
+        self.assertEqual(len(self.page_calls()), 1)
 
     def test_ambiguous_tab_title(self):
         self.browser()
@@ -292,6 +327,50 @@ class BrowserTest(unittest.TestCase):
         reply = self.invoke("eval", "--expression", "1", success=False)
         self.assertEqual(reply["error"], "ambiguous")
         self.assertNotIn("Runtime.evaluate", [m for m, _ in self.commands])
+
+    def test_unique_title_cannot_select_a_background_page(self):
+        self.browser()
+        self.active_target = "page-2"
+        self.targets.append(dict(PAGE, targetId="page-2", title="Other window"))
+        reply = self.invoke("click", "--selector", "button", success=False)
+        self.assertEqual(reply["error"], "unverified-target")
+        self.assertEqual(self.page_calls(), [])
+
+    def test_page_from_another_compositor_window_is_refused(self):
+        self.browser()
+        self.focused_window = 12
+        reply = self.invoke("eval", "--expression", "1", success=False)
+        self.assertEqual(reply["error"], "unverified-target")
+        self.assertEqual(self.commands, [])
+
+    def test_batch_refuses_same_title_tab_switch(self):
+        self.browser()
+
+        def switch():
+            self.targets.append(dict(PAGE, targetId="page-2"))
+            self.active_target = "page-2"
+
+        self.on_page_command = switch
+        reply = self.invoke("batch", batch=[{"op": "text"}, {"op": "click", "selector": "button"}], success=False)
+        self.assertEqual((reply["error"], reply["failed_index"], reply["completed"]), ("ambiguous", 1, [TEXT]))
+        self.assertEqual(len(self.page_calls()), 1)
+
+    def test_batch_does_not_retarget_if_original_tab_disappears(self):
+        self.browser()
+
+        def replace():
+            self.targets[:] = [dict(PAGE, targetId="page-2")]
+            self.active_target = "page-2"
+
+        self.on_page_command = replace
+        reply = self.invoke("batch", batch=[{"op": "text"}, {"op": "tabs"}], success=False)
+        self.assertEqual((reply["error"], reply["failed_index"], reply["completed"]), ("target-changed", 1, [TEXT]))
+
+    def test_lock_during_target_verification_refuses_mutation(self):
+        self.browser()
+        self.on_verify = lambda: setattr(self, "locked", True)
+        reply = self.invoke("batch", batch=[{"op": "eval", "expression": "1"}], success=False)
+        self.assertEqual((reply["error"], reply["completed"], self.page_calls()), ("locked", [], []))
 
     def test_marionette_unicode_and_session_cleanup(self):
         self.browser("marionette")
@@ -302,7 +381,7 @@ class BrowserTest(unittest.TestCase):
             self.assertTrue(self.disconnected.wait(1), "client left the TCP session open")
         methods = [m for m, _ in self.commands]
         self.assertEqual(methods.count("WebDriver:NewSession"), 2)
-        self.assertEqual(methods.count("WebDriver:ExecuteScript"), 2)
+        self.assertEqual(len(self.page_calls("WebDriver:ExecuteScript")), 2)
 
     def test_cdp_find_requests_page_zoom_before_bounds(self):
         self.browser()
@@ -310,8 +389,8 @@ class BrowserTest(unittest.TestCase):
         self.page_reply = {"value": {"bounds": bounds}}
         self.assertEqual(self.invoke("find", "--selector", "#hit")["result"]["bounds"], bounds)
         methods = [m for m, _ in self.commands]
-        self.assertLess(methods.index("Page.getLayoutMetrics"), methods.index("Runtime.evaluate"))
-        expressions = [params["expression"] for m, params in self.commands if m == "Runtime.evaluate"]
+        self.assertLess(methods.index("Page.getLayoutMetrics"), methods.index("Runtime.evaluate", methods.index("Page.getLayoutMetrics")))
+        expressions = [params["expression"] for params in self.page_calls()]
         self.assertIn("1.25", expressions[0])
 
     def test_marionette_find_refuses_uncalibrated_viewport(self):
@@ -321,8 +400,8 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(result["error"], "viewport-unavailable")
         self.assertNotIn("result", result)
         methods = [m for m, _ in self.commands]
-        self.assertLess(methods.index("WebDriver:GetWindowRect"), methods.index("WebDriver:ExecuteScript"))
-        scripts = [p["script"] for m, p in self.commands if m == "WebDriver:ExecuteScript"]
+        self.assertLess(methods.index("WebDriver:GetWindowRect"), methods.index("WebDriver:ExecuteScript", methods.index("WebDriver:GetWindowRect")))
+        scripts = [p["script"] for p in self.page_calls("WebDriver:ExecuteScript")]
         self.assertIn(str(self.window_rect["width"]), scripts[0])
         self.assertIn(str(self.window_rect["height"]), scripts[0])
 
@@ -435,6 +514,23 @@ while True:
         self.locked = True
         self.assertEqual(self.invoke("surfaces", target=False, success=False)["error"], "locked")
 
+    def test_reject_duplicate_target_options(self):
+        for option in ("--window=12", "--ipc-socket=/another.sock"):
+            with self.subTest(option=option):
+                result = self.invoke_raw("tabs", option)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(b"only once", result.stderr)
+        self.assertEqual(self.ipc_calls, [])
+
+    def test_surfaces_rejects_page_options_with_or_without_window(self):
+        for target in (True, False):
+            for option in ("--selector", "--expression", "--value"):
+                with self.subTest(target=target, option=option):
+                    result = self.invoke_raw("surfaces", option, "unused", target=target)
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertIn(b"do not apply to surfaces", result.stderr)
+        self.assertEqual(self.ipc_calls, [])
+
     def test_ordered_surfaces_with_commands(self):
         self.browser()
         rows = self.invoke("surfaces")["result"]
@@ -448,6 +544,133 @@ while True:
             self.assertIn(str(self.ipc), row["command"])
         self.assertIn("wm-screenshot", " ".join(rows[-1]["command"]))
         self.assertIn("7", rows[1]["command"])
+
+
+class WebSocketTest(unittest.TestCase):
+    def receiver(self, data):
+        ws = object.__new__(engine["WebSocket"])
+        ws.reader = io.BytesIO(data)
+        ws.send = Mock()
+        return ws
+
+    def test_control_frames_do_not_consume_message_budget(self):
+        message = b'["123456"]'
+        ws = self.receiver(server_frame(1, message[:-1], final=False) + server_frame(9, b"ping") +
+                           server_frame(10, b"pong") + server_frame(0, message[-1:]))
+        with patch.dict(ws.receive.__globals__, MAX_FRAME=len(message)):
+            self.assertEqual(ws.receive(), ["123456"])
+        ws.send.assert_called_once_with(b"ping", 10)
+
+    def test_reject_noncanonical_extended_lengths(self):
+        for marker, length in ((126, 125), (127, 65535), (127, 1 << 63)):
+            with self.subTest(marker=marker, length=length):
+                ws = self.receiver(bytes([0x81, marker]) + struct.pack("!H" if marker == 126 else "!Q", length))
+                with self.assertRaises(engine["Failure"]) as caught:
+                    ws.receive()
+                self.assertEqual(caught.exception.code, "invalid-frame")
+
+
+class BrokerTest(unittest.TestCase):
+    def test_stalled_pipe_write_respects_deadline_and_poisoned_frame(self):
+        reader, writer = os.pipe()
+        with ExitStack() as stack:
+            stack.callback(os.close, reader)
+            stack.callback(os.close, writer)
+            os.set_blocking(writer, False)
+            replies = engine["PipeReplies"](io.BytesIO())
+            request = {"id": 4, "method": "Runtime.evaluate", "params": {"expression": "x" * (1024 * 1024)}}
+            start = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "write timed out"):
+                replies.exchange(writer, request, deadline=start + 0.05)
+            self.assertLess(time.monotonic() - start, 0.5)
+            with self.assertRaisesRegex(EOFError, "pipe is unusable"):
+                replies.exchange(writer, request)
+
+    def test_reply_uses_deadline_left_after_write(self):
+        replies = engine["PipeReplies"](io.BytesIO())
+        poll = Mock()
+        clock = Mock(side_effect=[100, 100.1, 100.5, 100.75])
+        with patch.object(time, "monotonic", clock), patch.object(engine["select"], "poll", return_value=poll), \
+                patch.object(os, "write", side_effect=lambda _fd, data: len(data)), \
+                patch.object(replies.condition, "wait_for", return_value=False) as wait, \
+                patch.dict(replies.exchange.__globals__, TIMEOUT=1):
+            with self.assertRaisesRegex(TimeoutError, "CDP pipe timed out"):
+                replies.exchange(10, {"id": 1, "method": "Target.getTargets"})
+        self.assertEqual(wait.call_args.args[1], 0.25)
+
+    def test_failed_detach_stays_tracked_and_cleanup_attempts_every_session(self):
+        requests = [dict(id=i, method="Target.attachToTarget") for i in (1, 2, 3)]
+        requests += [dict(id=i, method="Target.detachFromTarget", params=dict(sessionId=session))
+                     for i, session in ((4, "1"), (5, "3"))]
+        client = Mock()
+        client.makefile.return_value = io.BytesIO(b"\0".join(map(json_bytes, requests)) + b"\0")
+        cleanup = []
+
+        def exchange(_writer, request, *, deadline=None):
+            number = request["id"]
+            if request["method"] == "Target.attachToTarget":
+                return {"id": number, "result": {"sessionId": str(number)}}
+            if number == 4:
+                return {"id": number, "error": {"message": "detach failed"}}
+            if not number:
+                self.assertGreater(deadline, time.monotonic())
+                cleanup.append(request["params"]["sessionId"])
+                if len(cleanup) == 1:
+                    raise TimeoutError("cleanup failed")
+            return {"id": number, "result": {}}
+
+        with self.assertRaises(EOFError):
+            engine["relay"](client, SimpleNamespace(exchange=exchange), 10)
+        self.assertCountEqual(cleanup, ["1", "2"])
+
+    def test_setup_failure_terminates_child_and_closes_parent_fds(self):
+        broker = engine["broker"]
+        pipe = os.pipe
+        fds = []
+
+        def track_pipe():
+            ends = pipe()
+            fds.extend(ends)
+            return ends
+
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            with tempfile.TemporaryDirectory() as path, \
+                    patch.dict(broker.__globals__, broker_directory=lambda **_: Path(path)), \
+                    patch.object(os, "pipe", side_effect=track_pipe), \
+                    patch.object(os, "posix_spawnp", return_value=child.pid), \
+                    patch.object(os, "set_blocking", side_effect=OSError("setup failed")):
+                with self.assertRaisesRegex(OSError, "setup failed"):
+                    broker(SimpleNamespace(args=[], user_data_dir=path))
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
+            self.assertEqual(len(fds), 4)
+            for fd in fds:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+        finally:
+            child.poll()
+            if child.returncode is None:
+                child.kill()
+                child.wait(timeout=2)
+
+    def test_child_ignoring_sigterm_is_killed_and_reaped(self):
+        child = subprocess.Popen([sys.executable, "-c",
+                                  "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                                  "print('ready', flush=True); signal.pause()"], stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(child.stdout.readline(), b"ready\n")
+            start = time.monotonic()
+            engine["stop_chromium"](child.pid)
+            self.assertLess(time.monotonic() - start, 1.5)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
+        finally:
+            child.stdout.close()
+            child.poll()
+            if child.returncode is None:
+                child.kill()
+                child.wait(timeout=2)
 
 
 if __name__ == "__main__":

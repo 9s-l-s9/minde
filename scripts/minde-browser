@@ -10,11 +10,13 @@ from functools import cache
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
 import runpy
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -24,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 
 
@@ -33,6 +36,7 @@ TIMEOUT = 8
 OPS = ("status", "tabs", "text", "eval", "find", "click", "fill", "screenshot", "batch", "surfaces")
 DENIED = ("bitwarden", "keepass", "1password", "onepassword", "lastpass", "protonpass",
           "enpass", "dashlane", "nordpass", "passwordsafe", "seahorse", "kwallet")
+PAGE_ACTIVE = 'document.visibilityState === "visible" && document.hasFocus()'
 
 
 class Failure(Exception):
@@ -262,7 +266,7 @@ class WebSocket:
 
     def send(self, data, opcode=1):
         length = len(data)
-        if length > MAX_FRAME:
+        if length > (125 if opcode >= 8 else MAX_FRAME):
             raise Failure("frame-limit", "WebSocket message too large")
         if length < 126:
             header = bytes([0x80 | opcode, 0x80 | length])
@@ -285,11 +289,15 @@ class WebSocket:
             length = second & 127
             if length == 126:
                 length = struct.unpack("!H", exact(self.reader, 2))[0]
+                if length < 126:
+                    raise Failure("invalid-frame", "Noncanonical WebSocket payload length")
             elif length == 127:
                 length = struct.unpack("!Q", exact(self.reader, 8))[0]
+                if not 65535 < length < (1 << 63):
+                    raise Failure("invalid-frame", "Noncanonical WebSocket payload length")
             if opcode >= 8 and (not final or length > 125):
                 raise Failure("invalid-frame", "Invalid WebSocket control frame")
-            if length + len(result) > MAX_FRAME:
+            if opcode < 8 and length + len(result) > MAX_FRAME:
                 raise Failure("frame-limit", "WebSocket message too large")
             payload = exact(self.reader, length)
             if opcode == 8:
@@ -310,7 +318,7 @@ class WebSocket:
 class NullFrames:
     """Chromium CDP pipe format, including on the private broker socket."""
     def __init__(self, reader):
-        self.reader = reader
+        self.read = getattr(reader, "read1", reader.read)
         self.pending = bytearray()
 
     def receive(self):
@@ -320,7 +328,7 @@ class NullFrames:
                 message = self.pending[:pos]
                 del self.pending[:pos + 1]
                 return json.loads(message)
-            chunk = self.reader.read1(65536)
+            chunk = self.read(65536)
             if not chunk:
                 raise EOFError("CDP pipe closed")
             self.pending.extend(chunk)
@@ -352,12 +360,18 @@ class CDP:
         return [dict(id=item["targetId"], title=item["title"], url=item["url"])
                 for item in self.call("Target.getTargets")["targetInfos"] if item["type"] == "page"]
 
-    def select(self, title):
-        tab = match_tab(self.tabs(), title)
-        self.session = self.call("Target.attachToTarget", {"targetId": tab["id"], "flatten": True})["sessionId"]
+    def select(self, target):
+        self.session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
 
-    def evaluate(self, expression):
-        reply = self.call("Runtime.evaluate", dict(expression=expression, returnByValue=True, awaitPromise=True),
+    def active(self):
+        # Check native DOM focus without allowing page script to replace the
+        # visibility getter or hasFocus method used for target verification.
+        frame = self.call("Page.getFrameTree", target=True)["frameTree"]["frame"]["id"]
+        world = self.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": "minde-target"}, target=True)
+        return self.evaluate(PAGE_ACTIVE, contextId=world["executionContextId"]) is True
+
+    def evaluate(self, expression, **params):
+        reply = self.call("Runtime.evaluate", dict(expression=expression, returnByValue=True, awaitPromise=True, **params),
                           target=True)
         if "exceptionDetails" in reply:
             details = reply["exceptionDetails"]
@@ -422,12 +436,14 @@ class Marionette:
                 self.switch(current)
         return tabs
 
-    def select(self, title):
-        handle = match_tab(self.tabs(), title)["id"]
+    def select(self, handle):
         self.switch(handle)
 
-    def evaluate(self, expression):
-        return self.call("ExecuteScript", {"script": f"return (\n{expression}\n);", "args": []})
+    def active(self):
+        return self.evaluate(PAGE_ACTIVE, sandbox="minde-target", newSandbox=True) is True
+
+    def evaluate(self, expression, **params):
+        return self.call("ExecuteScript", dict(script=f"return (\n{expression}\n);", args=[], **params))
 
     def screenshot(self):
         return self.call("TakeScreenshot", {"full": False})
@@ -437,8 +453,6 @@ def match_tab(tabs, title):
     suffix = re.compile(r" (?:-|—|–) (?:Google Chrome|Chromium|Brave|Vivaldi|Microsoft Edge|"
                         r"Mozilla Firefox|Firefox|Zen(?: Browser)?|LibreWolf|Waterfox|Floorp)$", re.I)
     matches = [t for t in tabs if t["title"] and t["title"] in (title, suffix.sub("", title))]
-    if not matches and len(tabs) == 1 and title in ("Zen Browser", "Mozilla Firefox", "Chromium", "Google Chrome"):
-        matches = tabs
     if not matches:
         raise Failure("not-found", "No browser page matches the compositor window title")
     if len(matches) != 1:
@@ -640,8 +654,13 @@ def surfaces(window, ipc_socket, probe):
 
 
 def run(args, window):
-    def identity():
-        return a11y_engine()["resolve_identity"](window, str(args.ipc_socket), app_id=True)
+    def identity(*, require_focus=False):
+        return a11y_engine()["resolve_identity"](
+            window, str(args.ipc_socket), app_id=True, require_focus=require_focus)
+
+    def recheck():
+        if identity(require_focus=True) != target:
+            raise Failure("window-changed", "Compositor window identity changed during request")
 
     target = identity()
     pid, title, app = target
@@ -669,26 +688,42 @@ def run(args, window):
     completed = []
     with ExitStack() as stack:
         client = None
-        selected = False
+        selected = None
+        batch = args.op == "batch"
         for index, item in enumerate(operations):
             try:
                 validate(item)
                 op = item["op"]
-                if args.op == "batch" and identity() != target:
-                    raise Failure("window-changed", "Compositor window identity changed during batch")
-                if op == "status":
+                verify = batch or op not in ("status", "tabs")
+                if verify:
+                    recheck()
+                if op == "status" and not verify:
                     result = status(endpoint, app, discovery_error, client)
                 else:
                     if discovery_error:
                         raise discovery_error
                     if client is None:
                         client = stack.enter_context(browser(endpoint))
-                    if op != "tabs" and not selected:
-                        client.select(title)
-                        selected = True
-                    if op in ("eval", "click", "fill") and identity() != target:
-                        raise Failure("window-changed", "Compositor window identity changed before action")
-                    result = operation(client, item)
+                    if verify:
+                        tabs = client.tabs()
+                        candidate = match_tab(tabs, title)["id"]
+                        if selected is None:
+                            client.select(candidate)
+                            selected = candidate
+                        elif selected != candidate:
+                            raise Failure("target-changed", "Browser target changed during batch")
+                        # Titles identify candidates across the process. Only
+                        # a focused, visible document in the focused compositor
+                        # window establishes the mapping to its active tab.
+                        if not client.active():
+                            raise Failure("unverified-target", "The matching browser page must have focus")
+                        recheck()
+                    if verify and op == "tabs":
+                        result = tabs
+                    elif op == "status":
+                        result = dict(protocol=endpoint.protocol, ready=True)
+                    else:
+                        result = operation(client, item)
                 completed.append(result)
             except Exception as exc:
                 if args.op != "batch":
@@ -701,24 +736,23 @@ def run(args, window):
     return dict(ok=True, result=completed[0]), 0
 
 
-def launch_chromium(argv):
+def launch_chromium(argv, cleanup):
     # POSIX spawn file actions run after fork and before exec. Sources above 4
     # avoid collisions when fd 3 or 4 was free when the pipes were created.
     with ExitStack() as stack:
         to_child, sender = os.pipe()
+        stack.callback(os.close, to_child)
+        cleanup.callback(os.close, sender)
         receiver, from_child = os.pipe()
-        for fd in (to_child, from_child):
-            stack.callback(os.close, fd)
-        try:
-            sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 5) for fd in (to_child, from_child)]
-            for fd in sources:
-                stack.callback(os.close, fd)
-            actions = [(os.POSIX_SPAWN_DUP2, fd, dst) for fd, dst in zip(sources, (3, 4))]
-            pid = os.posix_spawnp("chromium", argv, os.environ, file_actions=actions)
-        except BaseException:
-            os.close(sender)
-            os.close(receiver)
-            raise
+        stack.callback(os.close, from_child)
+        cleanup.callback(os.close, receiver)
+        actions = []
+        for fd, dest in ((to_child, 3), (from_child, 4)):
+            source = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 5)
+            stack.callback(os.close, source)
+            actions.append((os.POSIX_SPAWN_DUP2, source, dest))
+        pid = os.posix_spawnp("chromium", argv, os.environ, file_actions=actions)
+        cleanup.callback(stop_chromium, pid)
     return pid, sender, receiver
 
 
@@ -730,6 +764,7 @@ class PipeReplies:
         self.seq = 0
         self.reply = None
         self.closed = False
+        self.write_failed = False
 
     def drain(self):
         try:
@@ -746,13 +781,38 @@ class PipeReplies:
                 self.closed = True
                 self.condition.notify()
 
-    def exchange(self, writer, request):
+    def exchange(self, writer, request, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + TIMEOUT
+        if self.write_failed:
+            raise EOFError("CDP command pipe is unusable")
         with self.condition:
+            if self.closed:
+                raise EOFError("Browser closed its pipe")
             self.seq += 1
+            seq = self.seq
             self.reply = None
-            writer.write(compact(dict(request, id=self.seq)) + b"\0")
-            writer.flush()
-            if not self.condition.wait_for(lambda: self.reply is not None or self.closed, TIMEOUT):
+        pending = memoryview(compact(dict(request, id=seq)) + b"\0")
+        poll = select.poll()
+        poll.register(writer, select.POLLOUT)
+        sent = False
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not poll.poll(math.ceil(remaining * 1000)) or time.monotonic() >= deadline:
+                # A partial NUL-delimited message cannot be retried safely.
+                self.write_failed = sent
+                raise TimeoutError("CDP pipe write timed out")
+            try:
+                pending = pending[os.write(writer, pending):]
+                sent = True
+            except BlockingIOError:
+                continue
+            except OSError:
+                self.write_failed = True
+                raise
+        with self.condition:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.condition.wait_for(lambda: self.reply is not None or self.closed, remaining):
                 raise TimeoutError("CDP pipe timed out")
             if self.reply is None:
                 raise EOFError("Browser closed its pipe")
@@ -770,14 +830,42 @@ def relay(client, replies, writer):
                 if not isinstance(request.get("id"), int) or not isinstance(request.get("method"), str):
                     raise Failure("invalid-frame", "Invalid CDP request")
                 response = replies.exchange(writer, request)
-                if request["method"] == "Target.attachToTarget" and "result" in response:
-                    sessions.add(response["result"]["sessionId"])
-                if request["method"] == "Target.detachFromTarget":
-                    sessions.discard(request["params"]["sessionId"])
+                if "result" in response:
+                    if request["method"] == "Target.attachToTarget":
+                        sessions.add(response["result"]["sessionId"])
+                    elif request["method"] == "Target.detachFromTarget":
+                        sessions.discard(request.get("params", {}).get("sessionId"))
                 client.sendall(compact(response) + b"\0")
     finally:
-        for session in sessions:
-            replies.exchange(writer, dict(id=0, method="Target.detachFromTarget", params=dict(sessionId=session)))
+        deadline = time.monotonic() + TIMEOUT
+        for remaining, session in zip(range(len(sessions), 0, -1), sessions):
+            now = time.monotonic()
+            # Give every session a share of the remaining cleanup budget.
+            with suppress(OSError, EOFError, Failure, ValueError):
+                replies.exchange(writer, dict(id=0, method="Target.detachFromTarget", params=dict(sessionId=session)),
+                                 deadline=now + (deadline - now) / remaining)
+
+
+def wait_for_child(pid, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def stop_chromium(pid):
+    with suppress(ChildProcessError):
+        if wait_for_child(pid, 0):
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with suppress(ProcessLookupError):
+                os.kill(pid, sig)
+            if wait_for_child(pid, 0.5):
+                return
 
 
 def broker(args):
@@ -794,49 +882,41 @@ def broker(args):
         if profile is None:
             profile = stack.enter_context(tempfile.TemporaryDirectory(prefix="chromium-profile-", dir=directory))
         argv = ["chromium", "--remote-debugging-pipe", f"--user-data-dir={os.path.abspath(profile)}", *extra]
-        pid, sender, receiver = launch_chromium(argv)
-        writer = stack.enter_context(os.fdopen(sender, "wb"))
-        reader = stack.enter_context(os.fdopen(receiver, "rb"))
+        pid, sender, receiver = launch_chromium(argv, stack)
+        # An unbuffered file can close even if the drain thread is blocked.
+        reader = stack.enter_context(os.fdopen(receiver, "rb", buffering=0, closefd=False))
+        os.set_blocking(sender, False)
         replies = PipeReplies(reader)
         worker = threading.Thread(target=replies.drain, daemon=True)
         worker.start()
         path = directory / f"chromium-{pid}.sock"
         listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
-        reaped = False
+        # A previous broker cannot have a live child with this PID. Avoid
+        # touching any unrelated file if a name was left behind.
+        if path.exists() and stat.S_ISSOCK(path.lstat().st_mode) and path.lstat().st_uid == os.geteuid():
+            path.unlink()
+        old = os.umask(0o177)
         try:
-            # A previous broker cannot have a live child with this PID. Avoid
-            # touching any unrelated file if a name was left behind.
-            if path.exists() and stat.S_ISSOCK(path.lstat().st_mode) and path.lstat().st_uid == os.geteuid():
-                path.unlink()
-            old = os.umask(0o177)
-            try:
-                listener.bind(str(path))
-            finally:
-                os.umask(old)
-            stack.callback(path.unlink, missing_ok=True)
-            listener.listen(8)
-            listener.settimeout(0.5)
-            while True:
-                finished, child_status = os.waitpid(pid, os.WNOHANG)
-                if finished:
-                    reaped = True
-                    return os.waitstatus_to_exitcode(child_status)
-                try:
-                    conn, _ = listener.accept()
-                except socket.timeout:
-                    continue
-                with conn:
-                    try:
-                        _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                        if uid == os.geteuid():
-                            relay(conn, replies, writer)
-                    except (EOFError, OSError, Failure, ValueError, KeyError, TypeError, AttributeError):
-                        continue
+            listener.bind(str(path))
         finally:
-            if not reaped:
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGTERM)
-                os.waitpid(pid, 0)
+            os.umask(old)
+        stack.callback(path.unlink, missing_ok=True)
+        listener.listen(8)
+        listener.settimeout(0.5)
+        while True:
+            finished, child_status = os.waitpid(pid, os.WNOHANG)
+            if finished:
+                return os.waitstatus_to_exitcode(child_status)
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            with conn:
+                try:
+                    a11y_engine()["peer_pid"](conn)
+                    relay(conn, replies, sender)
+                except (EOFError, OSError, Failure, ValueError, KeyError, TypeError, AttributeError):
+                    continue
 
 
 def all_surfaces(args):
@@ -887,9 +967,10 @@ def main():
     parser.add_argument("op", choices=OPS)
     parser.add_argument("window_id", metavar="WINDOW-ID", nargs="?", type=int,
                         help="target window ID (omit for surfaces to list all windows)")
-    parser.add_argument("--window", type=int, help="alternative to the positional window ID")
+    store_once = a11y_engine()["StoreOnce"]
+    parser.add_argument("--window", type=int, action=store_once, help="alternative to the positional window ID")
     parser.add_argument("--json", action="store_true", help="emit surfaces as JSON (the default)")
-    parser.add_argument("--ipc-socket", type=Path, default=runtime_dir() / "minde-ipc.sock")
+    parser.add_argument("--ipc-socket", type=Path, action=store_once)
     parser.add_argument("--selector", help="CSS selector, unique within the selected page")
     parser.add_argument("--expression", help="JavaScript expression for eval")
     parser.add_argument("--value", help="replacement text for fill")
@@ -898,12 +979,15 @@ def main():
         if args.window is not None:
             parser.error("provide the window ID only once")
         args.window = args.window_id
-    if args.op != "surfaces":
+    if args.op == "surfaces":
+        if any(value is not None for value in (args.selector, args.expression, args.value)):
+            parser.error("--selector, --expression and --value do not apply to surfaces")
+    else:
         if args.window is None:
             parser.error("a window ID is required")
         if args.json:
             parser.error("--json applies only to surfaces")
-    args.ipc_socket = args.ipc_socket.absolute()
+    args.ipc_socket = (args.ipc_socket or runtime_dir() / "minde-ipc.sock").absolute()
     try:
         answer, code = all_surfaces(args) if args.window is None else run(args, args.window)
     except Exception as exc:
