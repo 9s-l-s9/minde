@@ -1,5 +1,54 @@
 # Performance measurements
 
+## Integrated control and accessibility latency (2026-11-28)
+
+The public `scripts/mindectl` launcher drove a nested winit compositor on Xvfb
+and a native Wayland GTK3 fixture. The host was a Core i5-6300U running Linux
+7.0.14. The Guix shell supplied Guile 3.0.11, Python 3.12.12 and Rust 1.93.0.
+The binaries used the repository's dev profile (opt-level 1, dependencies 3).
+Process and socket traces taken outside the timed runs verified each route.
+
+Each cell gives **median / p95 wall-clock milliseconds** over 21 samples per
+arm. Two warmup rounds preceded sampling. Arm order rotated through all six
+permutations, with builds and tests finished. P95 is the 20th ordered sample.
+Speedups are ratios of medians.
+
+### Accessibility
+
+The pre-wave launcher and helper at `d445789` used Guile to resolve the window
+and started Python for each operation. The current forced path used
+`MINDE_NO_NATIVE_CTL=1 MINDE_A11Y_DAEMON=0 MINDE_A11Y_SNAPSHOT=0`. Its
+one-shot Python helper resolved the window directly. The native path used
+`mindectl-ipc` and the warm `minde-a11y --serve` process over `a11y.sock`.
+
+| Workload | Pre-wave Guile + one-shot | Current forced one-shot | Native + daemon | Speedup vs pre-wave | Speedup vs forced |
+|---|---:|---:|---:|---:|---:|
+| Find, 23 nodes | 208.182 / 213.204 | 181.558 / 184.468 | 20.553 / 24.125 | 10.13× | 8.83× |
+| Find, 976 nodes | 551.500 / 584.848 | 510.741 / 600.986 | 111.065 / 115.821 | 4.97× | 4.60× |
+| Six form operations, 23 nodes | 1311.600 / 1343.914 | 1179.411 / 1348.907 | 113.580 / 132.674 | 11.55× | 10.38× |
+
+The small fixture was `tests/clients/a11y-gtk3.py`. The large fixture used 160
+nested widget groups and a final target button. Both node counts came from
+the live accessibility tree. The six operations found a button, selected a
+unit, set a field, inspected it, then focused the button and the field.
+Both one-shot arms ran six separate CLI invocations. The native arm
+sent all six operations in one `mindectl a11y batch` invocation.
+
+### Compositor control
+
+Guile and native timings include a fresh launcher process per command.
+Each persistent `mindectl batch` sample timed one newline-delimited JSON
+request and its full response after the process was warm. The screenshot
+action allocated a receipt and waited for completion. Each resulting file
+was checked for its PNG signature.
+
+| Workload | Guile | Native | Persistent batch | Native vs Guile | Batch vs Guile |
+|---|---:|---:|---:|---:|---:|
+| `eval "(+ 1 2)"` | 23.186 / 23.721 | 6.089 / 6.290 | 0.471 / 0.605 | 3.81× | 49.22× |
+| `query windows --json` | 25.061 / 25.778 | 6.500 / 7.346 | 0.887 / 0.995 | 3.86× | 28.24× |
+| `query desktop --json` | 25.862 / 27.046 | 7.029 / 7.471 | 1.473 / 1.586 | 3.68× | 17.55× |
+| `call screenshot … --wait --json` | 46.648 / 47.175 | 28.860 / 30.143 | 23.654 / 24.670 | 1.62× | 1.97× |
+
 ## End-to-end Rust and Scheme performance pass — 2026-11-27
 
 A multi-wave optimization pass on `perf/hillclimb` (from base `8de4887`)
