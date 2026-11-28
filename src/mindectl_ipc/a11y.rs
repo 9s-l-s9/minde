@@ -20,13 +20,11 @@ use super::paths;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const OPERATIONS: [&[u8]; 9] = [
     b"tree",
@@ -45,7 +43,6 @@ const MAX_HEADER: usize = 128;
 const BUS_MISMATCH: &[u8] = b"MINDE-A11Y-BUS-MISMATCH\n";
 const VERSION_MISMATCH: &[u8] = b"MINDE-A11Y-VERSION-MISMATCH\n";
 const VERSION: &[u8] = b"MINDE-A11Y-V1 ";
-const CONNECT_WAIT: Duration = Duration::from_secs(2);
 const USAGE: &str = "usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]\n";
 
 /// How the daemon exchange ended.
@@ -114,6 +111,7 @@ pub fn run(arguments: &[OsString], out: &mut Output) -> i32 {
         match through_daemon(&argv, operation, out) {
             Attempt::Done(code) => return code,
             Attempt::Lost => {
+                out.stdout.extend_from_slice(b"{\"ok\": false, \"error\": \"transport\", \"message\": \"lost a11y response; inspect the target before retrying\"}\n");
                 out.stderr.extend_from_slice(
                     b"mindectl: a11y helper connection lost; the operation may have been performed\n",
                 );
@@ -203,14 +201,15 @@ fn run_helper(
         out.stderr.extend_from_slice(text.as_bytes());
         return 1;
     }
-    command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if out.is_captured() {
+        command.stdin(Stdio::null());
+        return fallback::run_captured(&mut command, out).unwrap_or_else(|error| {
+            out.stderr
+                .extend_from_slice(format!("mindectl: {name}: {error}\n").as_bytes());
+            1
+        });
+    }
+    command.stdin(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -225,72 +224,16 @@ fn run_helper(
             let _ = pipe.write_all(&data);
         })
     });
-    let result = child.wait_with_output();
+    let result = child.wait();
     if let Some(feeder) = feeder {
         let _ = feeder.join();
     }
     match result {
-        Ok(result) => {
-            out.stdout.extend_from_slice(&result.stdout);
-            out.stderr.extend_from_slice(&result.stderr);
-            fallback::status_code(result.status)
-        }
+        Ok(status) => fallback::status_code(status),
         Err(error) => {
             let text = format!("mindectl: {}: {error}\n", helper.display());
             out.stderr.extend_from_slice(text.as_bytes());
             1
-        }
-    }
-}
-
-/// A unix connect that cannot hang on a full accept queue.
-fn connect_bounded(path: &std::path::Path) -> io::Result<UnixStream> {
-    let bytes = path.as_os_str().as_bytes();
-    // SAFETY: sockaddr_un is plain data; all-zero is a valid value.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
-        *slot = *byte as libc::c_char;
-    }
-    // SAFETY: plain socket(2) call.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: FD is a fresh socket owned by nobody else; the stream closes it.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    let deadline = Instant::now() + CONNECT_WAIT;
-    loop {
-        // SAFETY: ADDRESS is a valid sockaddr_un and the length is its size.
-        let status = unsafe {
-            libc::connect(
-                fd,
-                std::ptr::from_ref(&address).cast(),
-                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
-            )
-        };
-        if status == 0 {
-            stream.set_nonblocking(false)?;
-            return Ok(stream);
-        }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::Interrupted => {}
-            // A full accept queue reports EAGAIN on AF_UNIX.
-            io::ErrorKind::WouldBlock if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            io::ErrorKind::WouldBlock => return Err(io::ErrorKind::TimedOut.into()),
-            _ => return Err(error),
         }
     }
 }
@@ -388,8 +331,14 @@ fn through_daemon(argv: &[OsString], operation: &[u8], out: &mut Output) -> Atte
     }
     // Read the batch first: a slow stdin producer must not occupy the daemon
     // while it waits for the first request header.
-    let Ok(mut stream) = connect_bounded(&socket) else {
-        return Attempt::Cold((operation == b"batch").then_some(stdin));
+    let mut stream = match super::transport::connect_stream(&socket) {
+        Ok(stream) => stream,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            out.stderr
+                .extend_from_slice(b"mindectl: untrusted a11y socket peer or directory\n");
+            return Attempt::Done(3);
+        }
+        Err(_) => return Attempt::Cold((operation == b"batch").then_some(stdin)),
     };
     let read_wait = batch_read_timeout(&stdin);
     if stream
@@ -464,7 +413,7 @@ fn parse_header(line: &[u8]) -> Option<(i32, usize, usize)> {
     if fields.next().is_some() {
         return None;
     }
-    if code + stdout_len + stderr_len > MAX_PAYLOAD {
+    if stdout_len + stderr_len > MAX_PAYLOAD {
         return None;
     }
     // Python exits with this status; POSIX exposes its low eight bits.
@@ -479,7 +428,8 @@ mod tests {
     fn response_fields_follow_the_helper_limits() {
         assert_eq!(parse_header(b"MINDE-A11Y-V1 257 3 4"), Some((1, 3, 4)));
         assert!(parse_header(b"MINDE-A11Y-V1 0 16777216 0").is_some());
-        assert!(parse_header(b"MINDE-A11Y-V1 1 16777216 0").is_none());
+        assert!(parse_header(b"MINDE-A11Y-V1 1 16777216 0").is_some());
+        assert!(parse_header(b"MINDE-A11Y-V1 1 16777216 1").is_none());
         assert!(parse_header(b"MINDE-A11Y-V1 0 0000000000 0").is_none());
     }
 

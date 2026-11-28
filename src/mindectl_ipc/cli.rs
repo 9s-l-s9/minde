@@ -14,7 +14,6 @@ use super::transport::{self, TransportError, Verdict, Wake, now_ms};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -463,15 +462,37 @@ fn is_socket(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
+/// Keep only complete, replayable histories. A disabled history can never
+/// become an empty (and therefore freely repeatable) command.
+#[derive(Default)]
+struct History {
+    exchanges: Vec<Exchange>,
+    bytes: usize,
+}
+
+impl History {
+    fn record(history: &mut Option<Self>, expression: &str, reply: Option<Vec<u8>>) {
+        let Some(h) = history else { return };
+        if let Some(reply) = reply {
+            h.bytes += expression.len() + reply.len();
+            if h.bytes <= 4 * 1024 * 1024 && h.exchanges.len() < 1024 {
+                h.exchanges.push(Exchange {
+                    request: expression.as_bytes().to_vec(),
+                    reply,
+                });
+                return;
+            }
+        }
+        *history = None;
+    }
+}
+
 struct Client<'a> {
     out: &'a mut Output,
     arguments: &'a [OsString],
     ipc: PathBuf,
-    /// Every completed exchange, in connection order.
-    recorded: Vec<Exchange>,
-    /// An exchange failed without a complete reply: a replay would no longer
-    /// line up with what the peer saw.
-    tainted: bool,
+    recorded: Option<History>,
+    deadline: Option<i64>,
     /// Output already left the buffers; nothing may be rerun any more.
     flushed: bool,
 }
@@ -483,8 +504,8 @@ pub fn run(arguments: &[OsString], out: &mut Output) -> i32 {
         out,
         arguments,
         ipc: paths::ipc_socket(),
-        recorded: Vec::new(),
-        tainted: false,
+        recorded: Some(History::default()),
+        deadline: None,
         flushed: false,
     };
     client.dispatch()
@@ -575,16 +596,21 @@ impl Client<'_> {
 
     /// Native code is not certain what Guile prints.
     fn unsure(&mut self) -> i32 {
-        if !fallback::available() || self.tainted || self.flushed {
+        let Some(history) = self.recorded.as_ref().filter(|_| fallback::available()) else {
             return self.catch_all();
-        }
+        };
         self.out.stdout.clear();
         self.out.stderr.clear();
-        if self.recorded.is_empty() {
+        if history.exchanges.is_empty() {
             fallback::delegate(self.arguments, self.out)
         } else {
-            let ipc = self.ipc.clone();
-            fallback::delegate_with_replay(self.arguments, &self.recorded, &ipc, self.out)
+            fallback::delegate_with_replay(
+                self.arguments,
+                &history.exchanges,
+                &self.ipc,
+                self.deadline,
+                self.out,
+            )
         }
     }
 
@@ -622,9 +648,12 @@ impl Client<'_> {
     }
 
     fn flush(&mut self) -> Result<(), Abort> {
+        self.recorded = None;
         self.flushed = true;
         // Guile dies of SIGPIPE when the reader goes away.
-        self.out.flush().map_err(|_| Abort::Exit(141))
+        self.out
+            .flush()
+            .map_err(|error| Abort::Exit(super::output::write_error(error)))
     }
 
     /// Appends text to a stream. Non-ASCII text needs a UTF-8 locale to be
@@ -645,22 +674,10 @@ impl Client<'_> {
     /// `ipc-request`, with the exchange kept for a possible replay.
     fn exchange_until(&mut self, expression: &str, deadline: i64) -> Result<Datum, Abort> {
         let response = transport::request_until(&self.ipc, expression, deadline);
-        match response.raw {
-            Some(reply) => self.recorded.push(Exchange {
-                request: expression.as_bytes().to_vec(),
-                reply,
-            }),
-            None => self.tainted = true,
-        }
+        History::record(&mut self.recorded, expression, response.raw);
         match response.verdict {
             Verdict::Reply(reply) => Ok(reply),
             Verdict::Error(error) => Ok(error.datum()),
-            Verdict::Exotic if self.flushed => Ok(transport::TransportError::new(
-                "invalid-reply",
-                "missing, incomplete, or invalid IPC reply",
-                true,
-            )
-            .datum()),
             Verdict::Exotic => Err(Abort::Unsure),
         }
     }
@@ -766,24 +783,49 @@ impl Client<'_> {
                     return Err(client_error("watch accepts no positional arguments"));
                 }
                 let count = options.number("--count");
-                if self.out.is_captured() && count.is_none() {
-                    self.error_text("mindectl batch: watch is not available in batch mode\n");
-                    return Ok(2);
-                }
                 self.watch(mode, count)
             }
             "repl" => {
                 if !args.is_empty() {
                     return Err(client_error("repl accepts no positional arguments"));
                 }
-                if self.out.is_captured() {
-                    self.error_text("mindectl batch: repl is not available in batch mode\n");
-                    return Ok(2);
-                }
                 Err(Abort::Delegate)
             }
             _ => {
-                let reply = self.request_command(command, &args, &mut options)?;
+                let reply = match self.request_command(command, &args, &mut options) {
+                    Err(Abort::Unsure)
+                        if options.get("--wait").is_some()
+                            && options.get("--request-id").is_some()
+                            && self
+                                .recorded
+                                .as_ref()
+                                .is_none_or(|h| !h.exchanges.is_empty()) =>
+                    {
+                        // The action already reached the compositor. Guile may
+                        // exhaust the shared deadline even before re-reading
+                        // the allocation. Preserve the native recovery receipt.
+                        let saved = std::mem::replace(self.out, Output::captured());
+                        let code = self.unsure();
+                        let replay = std::mem::replace(self.out, saved);
+                        if matches!(code, 2 | 3) {
+                            let error = if self.deadline.is_some_and(|end| now_ms() >= end) {
+                                action_observation_timeout()
+                            } else {
+                                TransportError::new(
+                                    "replay-failed",
+                                    "Unable to recover the action reply; inspect the receipt before retrying.",
+                                    true,
+                                )
+                            };
+                            with_recovery(error.datum(), &options)
+                        } else {
+                            self.out.stdout.extend(replay.stdout);
+                            self.out.stderr.extend(replay.stderr);
+                            return Ok(code);
+                        }
+                    }
+                    result => result?,
+                };
                 self.emit_reply(
                     &reply,
                     kind,
@@ -813,6 +855,7 @@ impl Client<'_> {
             .number("--timeout-ms")
             .map_or(default_timeout, |value| value as i64);
         let deadline = now_ms() + timeout;
+        self.deadline = Some(deadline);
         let mut wake = Wake::new();
         if command == "wait" {
             let &[id] = args else {
@@ -820,7 +863,7 @@ impl Client<'_> {
             };
             let id = sexp::string(id).ok_or(Abort::Unsure)?;
             let expression = status_expression(&id, options.get("--session"));
-            wake.connect(&self.ipc, deadline);
+            wake.connect(&self.ipc, deadline.min(now_ms() + 50));
             return self.observe(&expression, deadline, &mut wake, None);
         }
         if command != "call" {
@@ -830,7 +873,7 @@ impl Client<'_> {
 
         let call = parse_call(args)?;
         if waiting {
-            wake.connect(&self.ipc, deadline);
+            wake.connect(&self.ipc, deadline.min(now_ms() + 50));
         }
         if options.get("--request-id").is_none() {
             let allocation = self.request_before_deadline("(new-action-request)", deadline)?;
@@ -856,7 +899,12 @@ impl Client<'_> {
                 }
             }
         }
-        let mut reply = self.request_before_deadline(&call_expression(&call, options), deadline)?;
+        let expression = call_expression(&call, options);
+        let submission = self.request_before_deadline(&expression, deadline);
+        if waiting && submission.is_err() {
+            infer_session(options);
+        }
+        let mut reply = submission?;
         if waiting {
             reply = check_action_reply(reply);
             let submitted_pending = pending(&reply);
@@ -869,13 +917,7 @@ impl Client<'_> {
                     }
                 }
             }
-            if options.get("--session").is_none()
-                && let Some(Datum::Str(id)) = options.get("--request-id")
-                && let Some((session, _)) = id.rsplit_once(':')
-                && !session.is_empty()
-            {
-                options.push("--session", Datum::Str(session.into()));
-            }
+            infer_session(options);
             if submitted_pending && let Some(id) = options.get("--request-id") {
                 let expression = status_expression(id, options.get("--session"));
                 return self.observe(&expression, deadline, &mut wake, Some(options));
@@ -897,15 +939,7 @@ impl Client<'_> {
         submitted: Option<&Options>,
     ) -> Result<Datum, Abort> {
         let timeout = || match submitted {
-            Some(options) => with_recovery(
-                TransportError::new(
-                    "observation-timeout",
-                    "Action observation deadline exceeded. The action may still complete.",
-                    true,
-                )
-                .datum(),
-                options,
-            ),
+            Some(options) => with_recovery(action_observation_timeout().datum(), options),
             None => transport::observation_timeout().datum(),
         };
         let mut delay = 50;
@@ -923,7 +957,7 @@ impl Client<'_> {
                 reply
             } else {
                 let now = now_ms();
-                self.exchange_until(expression, deadline.clamp(now + 1, now + 2000))?
+                self.request_before_deadline(expression, deadline.min(now + 2000))?
             };
             if !pending(&reply) {
                 return Ok(reply);
@@ -931,7 +965,7 @@ impl Client<'_> {
             if now_ms() >= deadline {
                 return Ok(timeout());
             }
-            let event = wake.await_event(&self.ipc, deadline, delay);
+            let event = wake.await_event(&self.ipc, deadline, delay, delay);
             if now_ms() >= deadline {
                 return Ok(timeout());
             }
@@ -947,6 +981,7 @@ impl Client<'_> {
         wake.connect(&self.ipc, now_ms() + 200);
         let mut session = Datum::Bool(false);
         let mut cursor = Datum::Bool(false);
+        let mut last_delivered = (Datum::Bool(false), Datum::Bool(false));
         let mut emitted: u64 = 0;
         let mut delay = INTERVAL;
         loop {
@@ -963,7 +998,14 @@ impl Client<'_> {
                     written(&session)
                 )
             };
-            let reply = self.exchange_until(&expression, now_ms() + 2000)?;
+            let reply = match self.exchange_until(&expression, now_ms() + 2000) {
+                Err(Abort::Unsure) if self.flushed => {
+                    self.error_text(&format!("mindectl watch: unreadable journal reply; last delivered session {}, cursor {}\n",
+                        written(&last_delivered.0), written(&last_delivered.1)));
+                    return Ok(3);
+                }
+                result => result?,
+            };
             if is_error(&reply) {
                 let mut line = String::from("mindectl watch: ");
                 if let Some(code) = reply.as_list().and_then(|items| items.get(1)) {
@@ -985,6 +1027,7 @@ impl Client<'_> {
                 self.publish(&data, "desktop", mode)?;
                 session = assq(&data, "session");
                 cursor = assq(&data, "event-sequence");
+                last_delivered = (session.clone(), cursor.clone());
                 emitted += 1;
                 delay = INTERVAL;
             } else if !assq(&data, "gap").is_false() || session != assq(&data, "session") {
@@ -994,8 +1037,9 @@ impl Client<'_> {
             } else {
                 self.publish(&data, "events", mode)?;
                 let more = count.is_none_or(|count| emitted + 1 < count);
-                let event = more && wake.await_event(&self.ipc, now_ms() + 2000, delay);
+                let event = more && wake.await_event(&self.ipc, now_ms() + 2000, delay, 2000);
                 cursor = assq(&data, "sequence");
+                last_delivered = (session.clone(), cursor.clone());
                 emitted += 1;
                 delay = if event { INTERVAL } else { 1000.min(delay * 2) };
             }
@@ -1047,10 +1091,6 @@ impl Client<'_> {
 
     /// `mindectl subscribe --events`: one line per event, until EOF.
     fn subscribe_events(&mut self) -> i32 {
-        if self.out.is_captured() {
-            self.error_text("mindectl batch: subscribe is not available in batch mode\n");
-            return 2;
-        }
         let events = paths::events_socket();
         if !is_socket(&events) {
             self.error_text("mindectl: compositor event socket is unavailable\n");
@@ -1066,9 +1106,13 @@ impl Client<'_> {
             self.error_text(&message);
             return 1;
         }
-        let Ok(mut stream) = UnixStream::connect(&events) else {
-            // Guile reports the failed connect itself.
-            return self.delegate_all();
+        let mut stream = match transport::connect_stream(&events) {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                self.error_text("mindectl: untrusted event socket peer or directory\n");
+                return 1;
+            }
+            Err(_) => return self.delegate_all(),
         };
         let mut pending: Vec<u8> = Vec::new();
         let mut buffer = [0u8; 8192];
@@ -1085,8 +1129,8 @@ impl Client<'_> {
                 let end = start + offset + 1;
                 self.out.stdout.extend_from_slice(&pending[start..end]);
                 start = end;
-                if self.flush().is_err() {
-                    return 141;
+                if let Err(Abort::Exit(status)) = self.flush() {
+                    return status;
                 }
             }
             pending.drain(..start);
@@ -1094,12 +1138,30 @@ impl Client<'_> {
         if !pending.is_empty() {
             self.out.stdout.extend_from_slice(&pending);
             self.out.stdout.push(b'\n');
-            if self.flush().is_err() {
-                return 141;
+            if let Err(Abort::Exit(status)) = self.flush() {
+                return status;
             }
         }
         0
     }
+}
+
+fn infer_session(options: &mut Options) {
+    if options.get("--session").is_none()
+        && let Some(Datum::Str(id)) = options.get("--request-id")
+        && let Some((session, _)) = id.rsplit_once(':')
+        && !session.is_empty()
+    {
+        options.push("--session", Datum::Str(session.into()));
+    }
+}
+
+fn action_observation_timeout() -> TransportError {
+    TransportError::new(
+        "observation-timeout",
+        "Action observation deadline exceeded. The action may still complete.",
+        true,
+    )
 }
 
 /// `(action-status ID #:session S)`.
@@ -1116,6 +1178,36 @@ fn status_expression(id: &Datum, session: Option<&Datum>) -> String {
 #[cfg(test)]
 mod tests {
     use super::names_utf8;
+
+    #[test]
+    fn disabled_history_stays_disabled_and_wait_history_is_bounded() {
+        use super::History;
+        let mut history = Some(History::default());
+        for _ in 0..1025 {
+            History::record(&mut history, "status", Some(vec![]));
+        }
+        assert!(history.is_none());
+        History::record(&mut history, "status", Some(vec![0]));
+        assert!(history.is_none());
+        let mut history = Some(History::default());
+        for _ in 0..5 {
+            History::record(&mut history, "status", Some(vec![0; 1024 * 1024]));
+        }
+        assert!(history.is_none());
+        let mut out = super::Output::direct();
+        let mut client = super::Client {
+            out: &mut out,
+            arguments: &[],
+            ipc: Default::default(),
+            recorded: Some(History::default()),
+            deadline: None,
+            flushed: false,
+        };
+        History::record(&mut client.recorded, "snapshot", Some(vec![1]));
+        assert!(client.flush().is_ok());
+        History::record(&mut client.recorded, "page", Some(vec![2]));
+        assert!(client.recorded.is_none());
+    }
 
     #[test]
     fn utf8_codesets_are_recognized_as_glibc_normalizes_them() {

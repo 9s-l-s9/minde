@@ -122,6 +122,7 @@ pub const fn expired_before_sending() -> TransportError {
 enum Failure {
     Timeout,
     Unsafe,
+    UntrustedPeer,
     RequestTooLarge,
     ConnectFailed,
     ReplyTooLarge,
@@ -134,6 +135,10 @@ impl Failure {
     fn error(self, sent: bool) -> TransportError {
         let (code, message) = match self {
             Self::Timeout => ("timeout", "IPC deadline exceeded"),
+            Self::UntrustedPeer => (
+                "untrusted-peer",
+                "IPC socket peer must have the calling user ID",
+            ),
             Self::Unsafe => (
                 "unsafe-runtime-directory",
                 "runtime directory must be private and owned by the calling user",
@@ -170,26 +175,51 @@ pub struct Response {
     pub raw: Option<Vec<u8>>,
 }
 
-fn remaining_time(deadline: i64) -> Result<i64, Failure> {
-    let remaining = deadline - now_ms();
-    if remaining <= 0 {
-        Err(Failure::Timeout)
-    } else {
-        Ok(remaining)
+#[derive(Clone, Copy)]
+pub(super) struct Budget<'a> {
+    pub end: i64,
+    pub cancelled: Option<&'a dyn Fn() -> bool>,
+}
+
+impl From<i64> for Budget<'_> {
+    fn from(end: i64) -> Self {
+        Self {
+            end,
+            cancelled: None,
+        }
+    }
+}
+
+impl Budget<'_> {
+    fn remaining(self) -> Result<i64, Failure> {
+        if self.cancelled.is_some_and(|cancel| cancel()) {
+            return Err(Failure::Other);
+        }
+        let remaining = self.end.saturating_sub(now_ms());
+        if remaining <= 0 {
+            Err(Failure::Timeout)
+        } else {
+            Ok(remaining)
+        }
     }
 }
 
 /// `wait-ready`: poll for readability or writability; EINTR starts over with
 /// a fresh remaining time.
-fn wait_ready(fd: RawFd, write: bool, deadline: i64) -> Result<(), Failure> {
+fn wait_ready(fd: RawFd, write: bool, deadline: Budget<'_>) -> Result<(), Failure> {
     loop {
-        let remaining = remaining_time(deadline)?;
+        let remaining = deadline.remaining()?;
         let mut entry = libc::pollfd {
             fd,
             events: if write { libc::POLLOUT } else { libc::POLLIN },
             revents: 0,
         };
-        let timeout = c_int::try_from(remaining).unwrap_or(c_int::MAX);
+        let slice = if deadline.cancelled.is_some() {
+            remaining.min(50)
+        } else {
+            remaining
+        };
+        let timeout = c_int::try_from(slice).unwrap_or(c_int::MAX);
         // SAFETY: ENTRY is one valid pollfd, matching the count of 1.
         let ready = unsafe { libc::poll(&mut entry, 1, timeout) };
         if ready < 0 {
@@ -197,6 +227,9 @@ fn wait_ready(fd: RawFd, write: bool, deadline: i64) -> Result<(), Failure> {
                 continue;
             }
             return Err(Failure::Other);
+        }
+        if ready == 0 && slice < remaining {
+            continue;
         }
         // Any event, including error and hangup, is readiness as select's.
         return if ready == 0 || entry.revents == 0 {
@@ -216,7 +249,7 @@ fn check_runtime_directory(path: &Path) -> Result<(), Failure> {
     } else {
         directory
     };
-    let metadata = std::fs::metadata(directory).map_err(|_| Failure::Other)?;
+    let metadata = std::fs::symlink_metadata(directory).map_err(|_| Failure::Other)?;
     if metadata.is_dir() && metadata.uid() == paths::effective_uid() && metadata.mode() & 0o077 == 0
     {
         Ok(())
@@ -312,25 +345,55 @@ fn has_peer(fd: RawFd) -> Result<bool, Failure> {
 }
 
 /// `connect-before-deadline`, including the retry for a full accept queue.
-fn connect_before_deadline(fd: RawFd, path: &[u8], deadline: i64) -> Result<(), Failure> {
+fn connect_before_deadline(fd: RawFd, path: &[u8], deadline: Budget<'_>) -> Result<(), Failure> {
     loop {
-        remaining_time(deadline)?;
+        deadline.remaining()?;
         if try_connect(fd, path)? {
-            return Ok(());
+            break;
         }
         wait_ready(fd, true, deadline)?;
         if socket_error(fd)? != 0 {
             return Err(Failure::ConnectFailed);
         }
         if has_peer(fd)? {
-            return Ok(());
+            break;
         }
-        let pause = remaining_time(deadline)?.min(10);
+        let pause = deadline.remaining()?.min(10);
         std::thread::sleep(Duration::from_millis(pause as u64));
+    }
+    if paths::same_user_peer(fd) {
+        Ok(())
+    } else {
+        Err(Failure::UntrustedPeer)
     }
 }
 
-fn send_all(fd: RawFd, request: &[u8], deadline: i64, sent: &mut bool) -> Result<(), Failure> {
+fn connect_socket(path: &Path, deadline: Budget<'_>) -> Result<OwnedFd, Failure> {
+    let socket = new_socket()?;
+    connect_before_deadline(socket.as_raw_fd(), path.as_os_str().as_bytes(), deadline)?;
+    Ok(socket)
+}
+
+/// Authenticate before switching to the blocking streaming protocols.
+pub fn connect_stream(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::io::{Error, ErrorKind};
+    let fd = check_runtime_directory(path)
+        .and_then(|()| connect_socket(path, (now_ms() + 2000).into()))
+        .map_err(|failure| match failure {
+            Failure::Unsafe | Failure::UntrustedPeer => Error::from(ErrorKind::PermissionDenied),
+            _ => Error::other(failure.error(false).message),
+        })?;
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn send_all(
+    fd: RawFd,
+    request: &[u8],
+    deadline: Budget<'_>,
+    sent: &mut bool,
+) -> Result<(), Failure> {
     let mut rest = request;
     while !rest.is_empty() {
         wait_ready(fd, true, deadline)?;
@@ -382,25 +445,30 @@ fn valid_envelope(reply: &Datum) -> bool {
     items.len() == 5 || items[5].is_symbol_alist()
 }
 
-fn exchange(
+pub(super) fn exchange_bytes(
     path: &Path,
     request: &[u8],
-    deadline: i64,
-    sent: &mut bool,
-    raw: &mut Option<Vec<u8>>,
-) -> Result<(), Failure> {
-    check_runtime_directory(path)?;
-    if request.len() > MAX_REQUEST_BYTES {
-        return Err(Failure::RequestTooLarge);
-    }
-    let socket = new_socket()?;
-    let fd = socket.as_raw_fd();
-    connect_before_deadline(fd, path.as_os_str().as_bytes(), deadline)?;
-    send_all(fd, request, deadline, sent)?;
-    // SAFETY: shutdown(2) on a descriptor this function owns.
-    if unsafe { libc::shutdown(fd, libc::SHUT_WR) } < 0 {
-        return Err(Failure::Other);
-    }
+    deadline: Budget<'_>,
+) -> Result<Vec<u8>, TransportError> {
+    let mut sent = false;
+    let mut run = || -> Result<Vec<u8>, Failure> {
+        check_runtime_directory(path)?;
+        if request.len() > MAX_REQUEST_BYTES {
+            return Err(Failure::RequestTooLarge);
+        }
+        let socket = connect_socket(path, deadline)?;
+        let fd = socket.as_raw_fd();
+        send_all(fd, request, deadline, &mut sent)?;
+        // SAFETY: shutdown(2) on a descriptor this function owns.
+        if unsafe { libc::shutdown(fd, libc::SHUT_WR) } < 0 {
+            return Err(Failure::Other);
+        }
+        read_bytes(fd, MAX_REPLY_BYTES, deadline)
+    };
+    run().map_err(|failure| failure.error(sent))
+}
+
+fn read_bytes(fd: RawFd, cap: usize, deadline: Budget<'_>) -> Result<Vec<u8>, Failure> {
     let mut buffer = [0u8; 8192];
     let mut reply = Vec::new();
     loop {
@@ -409,29 +477,38 @@ fn exchange(
             None => {}
             Some(0) => break,
             Some(n) => {
-                if reply.len() + n > MAX_REPLY_BYTES {
+                if reply.len() + n > cap {
                     return Err(Failure::ReplyTooLarge);
                 }
                 reply.extend_from_slice(&buffer[..n]);
             }
         }
     }
-    *raw = Some(reply);
-    Ok(())
+    Ok(reply)
+}
+
+pub(super) fn replay_request(fd: RawFd, deadline: Budget<'_>) -> Option<Vec<u8>> {
+    read_bytes(fd, MAX_REQUEST_BYTES, deadline).ok()
+}
+
+pub(super) fn replay_reply(fd: RawFd, bytes: &[u8], deadline: Budget<'_>) -> bool {
+    send_all(fd, bytes, deadline, &mut false).is_ok()
 }
 
 /// `ipc-request`: one bounded exchange with no replay of its own.
 pub fn request_until(path: &Path, expression: &str, deadline: i64) -> Response {
-    let mut sent = false;
-    let mut raw = None;
-    if let Err(failure) = exchange(path, expression.as_bytes(), deadline, &mut sent, &mut raw) {
-        return Response {
-            verdict: Verdict::Error(failure.error(sent)),
-            raw: None,
-        };
-    }
-    let verdict = match raw.as_deref().map(std::str::from_utf8) {
-        Some(Ok(text)) => match sexp::read_one(text) {
+    let raw = match exchange_bytes(path, expression.as_bytes(), deadline.into()) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return Response {
+                verdict: Verdict::Error(error),
+                raw: None,
+            };
+        }
+    };
+    let sent = !expression.is_empty();
+    let verdict = match std::str::from_utf8(&raw) {
+        Ok(text) => match sexp::read_one(text) {
             Ok(reply) if valid_envelope(&reply) => Verdict::Reply(reply),
             Ok(_) => Verdict::Error(Failure::InvalidReply("invalid IPC envelope").error(sent)),
             Err(ReadError::Invalid) => Verdict::Error(
@@ -441,7 +518,10 @@ pub fn request_until(path: &Path, expression: &str, deadline: i64) -> Response {
         },
         _ => Verdict::Exotic,
     };
-    Response { verdict, raw }
+    Response {
+        verdict,
+        raw: Some(raw),
+    }
 }
 
 /// The event-socket wakeup of `wait` and `watch`: a hint only, the journal
@@ -471,25 +551,24 @@ impl Wake {
         self.next_attempt = now_ms() + 1000;
         let attempt = || -> Result<OwnedFd, Failure> {
             check_runtime_directory(ipc)?;
-            let socket = new_socket()?;
             let events = ipc.with_file_name("minde-events.sock");
-            let limit = deadline.min(now_ms() + 200);
-            connect_before_deadline(socket.as_raw_fd(), events.as_os_str().as_bytes(), limit)?;
-            Ok(socket)
+            connect_socket(&events, deadline.min(now_ms() + 200).into())
         };
         self.socket = attempt().ok();
     }
 
     /// `await-event!`: true when event bytes arrived; without a socket it
     /// sleeps DELAY (bounded by the deadline) and returns false.
-    pub fn await_event(&mut self, ipc: &Path, deadline: i64, delay: i64) -> bool {
-        self.connect(ipc, deadline);
+    pub fn await_event(&mut self, ipc: &Path, deadline: i64, delay: i64, event_delay: i64) -> bool {
+        let now = now_ms();
+        let event_deadline = deadline.min(now + event_delay);
+        self.connect(ipc, event_deadline);
         let Some(fd) = self.socket.as_ref().map(AsRawFd::as_raw_fd) else {
-            let pause = delay.min(deadline - now_ms()).max(0);
+            let pause = (deadline.min(now + delay) - now_ms()).max(0);
             std::thread::sleep(Duration::from_millis(pause as u64));
             return false;
         };
-        match self.drain(fd, deadline) {
+        match self.drain(fd, event_deadline) {
             Ok(seen) => seen,
             Err(failure) => {
                 if failure != Failure::Timeout {
@@ -500,10 +579,10 @@ impl Wake {
         }
     }
 
-    /// Wait up to two seconds, then read at most eight chunks so a flood
+    /// Wait until the next poll, then read at most eight chunks so a flood
     /// cannot delay the safety recheck.
     fn drain(&mut self, fd: RawFd, deadline: i64) -> Result<bool, Failure> {
-        wait_ready(fd, false, deadline.min(now_ms() + 2000))?;
+        wait_ready(fd, false, deadline.into())?;
         if self.buffer.is_empty() {
             self.buffer = vec![0; 8192];
         }

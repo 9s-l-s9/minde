@@ -50,23 +50,11 @@ pub(crate) struct UnicodeStroke {
 /// Source text and restoration file for one seat keymap, plus recently
 /// compiled temporary maps. Entries are immutable, so hits share them.
 ///
-/// Staleness is excluded by identity: the cache owns a reference to the
-/// `xkb::Keymap` it was built from, which libxkbcommon never mutates. While
-/// that reference lives, its address cannot be recycled, so a different
-/// `get_raw_ptr` always means a different keymap (layout switch, config
-/// reload, virtual keyboard) and drops everything, with no mutation site
-/// to remember. Returning to an earlier keymap object rebuilds as well.
-///
-/// A bare address, as `SyntheticKeymaps` keeps, could match a new keymap
-/// allocated where a freed one was, and the client would then be restored
-/// to the wrong map. Smithay asks that a keymap reference not outlive its
-/// `Xkb` because libxkbcommon counts references without atomics. This one
-/// is cloned and released only in `lookup`, which the compositor thread
-/// calls with the seat's XKB lock held; the last release at shutdown has
-/// no other thread to race.
+/// The seat owner supplies the generation. Only serialized data and files
+/// survive the XKB guard, including when the seat or this cache is dropped.
 #[derive(Default)]
 pub(crate) struct UnicodeKeymapCache {
-    keymap: Option<xkb::Keymap>,
+    generation: Option<u64>,
     source: String,
     restoration: Option<Arc<KeymapFile>>,
     /// Least recently used first.
@@ -81,19 +69,16 @@ impl UnicodeKeymapCache {
     /// map of `original`. The result never borrows from `original`.
     pub(crate) fn lookup(
         &mut self,
+        generation: u64,
         original: &xkb::Keymap,
         keycode: u32,
         ch: char,
     ) -> Option<(Arc<KeymapFile>, Arc<KeymapFile>)> {
-        if self
-            .keymap
-            .as_ref()
-            .is_none_or(|known| known.get_raw_ptr() != original.get_raw_ptr())
-        {
+        if self.generation != Some(generation) {
             self.entries.clear();
             self.source = original.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
             self.restoration = Some(Arc::new(KeymapFile::new(original)));
-            self.keymap = Some(original.clone());
+            self.generation = Some(generation);
         }
         let restoration = Arc::clone(self.restoration.as_ref()?);
         let key = (keycode, ch);
@@ -139,20 +124,7 @@ fn compile_temporary(source: &str, name: &str, ch: char) -> Option<xkb::Keymap> 
 }
 
 impl UnicodeStroke {
-    pub(crate) fn new(
-        ch: char,
-        keycode: u32,
-        original: &xkb::Keymap,
-        cache: &mut UnicodeKeymapCache,
-        modifiers: SerializedMods,
-        keyboards: Vec<WlKeyboard>,
-        deferred: bool,
-    ) -> Option<Self> {
-        let (temporary, original) = cache.lookup(original, keycode, ch)?;
-        Self::prepare(temporary, original, modifiers, keyboards, keycode, deferred)
-    }
-
-    fn prepare(
+    pub(crate) fn prepare(
         temporary: Arc<KeymapFile>,
         original: Arc<KeymapFile>,
         modifiers: SerializedMods,
@@ -269,9 +241,9 @@ mod tests {
     fn hit_shares_the_cached_files_without_compiling() {
         let map = keymap("us");
         let mut cache = UnicodeKeymapCache::default();
-        let (first, restore) = cache.lookup(&map, 200, 'ä').unwrap();
+        let (first, restore) = cache.lookup(1, &map, 200, 'ä').unwrap();
         assert_eq!(cache.compiles, 1);
-        let (second, again) = cache.lookup(&map, 200, 'ä').unwrap();
+        let (second, again) = cache.lookup(1, &map, 200, 'ä').unwrap();
         assert_eq!(cache.compiles, 1);
         assert!(Arc::ptr_eq(&first, &second));
         assert!(Arc::ptr_eq(&restore, &again));
@@ -281,12 +253,12 @@ mod tests {
     fn char_keycode_and_keymap_each_miss() {
         let map = keymap("us");
         let mut cache = UnicodeKeymapCache::default();
-        cache.lookup(&map, 200, 'ä').unwrap();
-        cache.lookup(&map, 200, 'ö').unwrap();
-        cache.lookup(&map, 201, 'ä').unwrap();
+        cache.lookup(1, &map, 200, 'ä').unwrap();
+        cache.lookup(1, &map, 200, 'ö').unwrap();
+        cache.lookup(1, &map, 201, 'ä').unwrap();
         assert_eq!(cache.compiles, 3);
         let other = keymap("de");
-        cache.lookup(&other, 200, 'ä').unwrap();
+        cache.lookup(2, &other, 200, 'ä').unwrap();
         assert_eq!(cache.compiles, 4);
     }
 
@@ -294,18 +266,22 @@ mod tests {
     fn new_keymap_drops_entries_and_rebuilds_restoration() {
         let (first, second) = (keymap("us"), keymap("us"));
         let mut cache = UnicodeKeymapCache::default();
-        let (temporary, restore) = cache.lookup(&first, 200, 'ä').unwrap();
+        let (temporary, restore) = cache.lookup(1, &first, 200, 'ä').unwrap();
         // Same text, different object: still a new generation.
-        let (other_temporary, other_restore) = cache.lookup(&second, 200, 'ä').unwrap();
+        let (other_temporary, other_restore) = cache.lookup(2, &second, 200, 'ä').unwrap();
         assert_eq!(cache.compiles, 2);
         assert!(!Arc::ptr_eq(&temporary, &other_temporary));
         assert!(!Arc::ptr_eq(&restore, &other_restore));
         assert_eq!(cache.entries.len(), 1);
+        drop(second); // The cache can outlive the XKB object.
         // Going back must not resurrect the old entries.
-        let (back, back_restore) = cache.lookup(&first, 200, 'ä').unwrap();
+        let (back, back_restore) = cache.lookup(3, &first, 200, 'ä').unwrap();
         assert_eq!(cache.compiles, 3);
         assert!(!Arc::ptr_eq(&temporary, &back));
         assert!(!Arc::ptr_eq(&restore, &back_restore));
+        drop(first);
+        // No XKB guard (or even XKB object) exists on the dropping thread.
+        std::thread::spawn(move || drop(cache)).join().unwrap();
     }
 
     #[test]
@@ -314,16 +290,16 @@ mod tests {
         let mut cache = UnicodeKeymapCache::default();
         let char_at = |index: u32| char::from_u32(0x100 + index).unwrap();
         for index in 0..16 {
-            cache.lookup(&map, 200, char_at(index)).unwrap();
+            cache.lookup(1, &map, 200, char_at(index)).unwrap();
         }
         // Touch the oldest so the second oldest becomes the victim.
-        cache.lookup(&map, 200, char_at(0)).unwrap();
-        cache.lookup(&map, 200, char_at(16)).unwrap();
+        cache.lookup(1, &map, 200, char_at(0)).unwrap();
+        cache.lookup(1, &map, 200, char_at(16)).unwrap();
         assert_eq!(cache.compiles, 17);
         assert_eq!(cache.entries.len(), CACHE_ENTRIES);
-        cache.lookup(&map, 200, char_at(0)).unwrap();
+        cache.lookup(1, &map, 200, char_at(0)).unwrap();
         assert_eq!(cache.compiles, 17, "touched entry survives");
-        cache.lookup(&map, 200, char_at(1)).unwrap();
+        cache.lookup(1, &map, 200, char_at(1)).unwrap();
         assert_eq!(cache.compiles, 18, "least recently used entry was evicted");
     }
 
@@ -332,7 +308,7 @@ mod tests {
         let map = keymap("us,de");
         let mut cache = UnicodeKeymapCache::default();
         let keycode = 200;
-        let (temporary, restore) = cache.lookup(&map, keycode, 'ä').unwrap();
+        let (temporary, restore) = cache.lookup(1, &map, keycode, 'ä').unwrap();
         let (expected, expected_restore) = uncached(&map, keycode, 'ä');
         assert_eq!(text(&temporary), text(&expected));
         assert_eq!(text(&restore), text(&expected_restore));
@@ -376,17 +352,17 @@ mod tests {
             );
         };
         let (mut old, mut miss, mut hit) = (vec![], vec![], vec![]);
-        cache.lookup(&map, 200, 'ä').unwrap();
+        cache.lookup(1, &map, 200, 'ä').unwrap();
         for index in 0..SAMPLES {
             let ch = char::from_u32(0x400 + index as u32).unwrap();
             let start = Instant::now();
             std::hint::black_box(uncached(&map, 200, ch));
             old.push(start.elapsed().as_secs_f64() * 1e6);
             let start = Instant::now();
-            std::hint::black_box(cache.lookup(&map, 200, ch));
+            std::hint::black_box(cache.lookup(1, &map, 200, ch));
             miss.push(start.elapsed().as_secs_f64() * 1e6);
             let start = Instant::now();
-            std::hint::black_box(cache.lookup(&map, 200, ch));
+            std::hint::black_box(cache.lookup(1, &map, 200, ch));
             hit.push(start.elapsed().as_secs_f64() * 1e6);
         }
         stat("uncached", old);

@@ -187,7 +187,17 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                    (mesa #$(this-package-input "mesa")))
               (install-file "target/release/minde" bin)
               ;; Native control client; `cargo build --release` builds every [[bin]].
-              (install-file "target/release/mindectl-ipc" bin)
+              (copy-file "target/release/mindectl-ipc" (string-append bin "/mindectl"))
+              (chmod (string-append bin "/mindectl") #o755)
+              (symlink "mindectl" (string-append bin "/mindectl-ipc"))
+              (let ((dest (string-append bin "/mindectl-guile")))
+                (copy-file "scripts/mindectl" dest)
+                (substitute* dest
+                  (("^set -eu") "set -eu\nexport MINDE_NO_NATIVE_CTL=1")
+                  (("^GUILE=\\$\\{MINDE_GUILE:-guile\\}")
+                   (string-append "GUILE=${MINDE_GUILE:-" #$(this-package-input "guile")
+                                  "/bin/guile}")))
+                (chmod dest #o755))
               (copy-recursively "scheme" (string-append share "/scheme"))
               (copy-recursively "scheme/minde"
                                 (string-append guile-site "/minde"))
@@ -323,7 +333,7 @@ exec ~a/minde --tty \"$@\" > \"$LOGDIR/session.log\" 2>&1
                       (string-append "GUILE=" #$(this-package-input "guile")
                                      "/bin/guile")))
                    (chmod dest #o755)))
-               '("minde-cmd" "minde-msg" "mindectl" "minde-agent"))
+               '("minde-cmd" "minde-msg" "minde-agent"))
               (let ((dest (string-append bin "/minde-agent")))
                 (wrap-program dest
                   `("GUILE_LOAD_PATH" prefix

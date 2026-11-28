@@ -301,6 +301,8 @@ fn native_env(command: &mut Command, dir: &Path, guile: Guile) {
 
 fn native_env_in(command: &mut Command, dir: &Path, guile: Guile, locale: &str) {
     command
+        .env_remove("MINDE_GUILE")
+        .env_remove("MINDE_NO_NATIVE_CTL")
         .env_remove("TMPDIR")
         .env_remove("MINDE_CTL_DELEGATED")
         .env("XDG_RUNTIME_DIR", dir)
@@ -838,7 +840,8 @@ fn cases() -> Vec<Case> {
              vec![r(ALLOCATION), r(PENDING), step(Behavior::Delayed(2200, DONE.as_bytes().to_vec()))])
             .expect(0, &format!("{DONE}\n"), ""),
         case("call wait event deadline", &ca(&["--wait", "--timeout-ms", "250", "--scheme"]),
-             vec![r(ALLOCATION), r(PENDING), r(PENDING)]).events(),
+             vec![r(ALLOCATION), r(PENDING), r(PENDING).wake(10, Wake::Send(vec![1])),
+                  step(Behavior::Delayed(350, DONE.as_bytes().to_vec()))]).events(),
         // ---- wait
         case("wait terminal", &["wait", "s:1", "--session", "s", "--scheme"], vec![r(DONE)])
             .expect(0, &format!("{DONE}\n"), "")
@@ -860,9 +863,10 @@ fn cases() -> Vec<Case> {
             .events(),
         case("wait event close wake", &["wait", "s:1", "--scheme"], vec![r("(ok ((status . pending)))").wake(250, Wake::Close), r(DONE)])
             .events(),
-        case("wait event deadline", &["wait", "s:1", "--timeout-ms", "200", "--json"], vec![r("(ok ((status . pending)))").wake(300, Wake::Close)])
+        case("wait event deadline", &["wait", "s:1", "--timeout-ms", "200", "--json"], vec![r(PENDING).wake(10, Wake::Close), r(PENDING), r(PENDING), r(PENDING), r(PENDING)])
             .events(),
-        case("wait event deadline scheme", &["wait", "s:1", "--timeout-ms", "200", "--scheme"], vec![r("(ok ((status . pending)))")])
+        // A budget shorter than the first safety poll expires on the quiet socket.
+        case("wait event deadline before first poll", &["wait", "s:1", "--timeout-ms", "40", "--scheme"], vec![r("(ok ((status . pending)))")])
             .events()
             .expect(3, &transport("observation-timeout", "wait deadline exceeded; action may still complete", true), ""),
         case("wait lost reply", &["wait", "s:1", "--scheme"], vec![close()]),
@@ -890,6 +894,8 @@ fn cases() -> Vec<Case> {
         case("eval payload vector", &["eval", "x"], vec![r("(ok #(1 \"two\" three 4.5))")]),
         case("eval payload float", &["eval", "x"], vec![r("(ok 1.5)")]),
         case("eval payload negative zero ratio", &["eval", "x"], vec![r("(ok -12)")]),
+        case("call rejects an extreme exponent even for zero", &["call", "act", "0e9999", "--json"], vec![]).fallback().requests(&[]),
+        case("extreme zero exponent reply JSON", &["eval","x","--json"], vec![r("(ok 0e9999)")]).fallback().requests(&["x"]),
         // ---- exotic replies the fast reader hands to Guile
         case("exotic char reply", &["eval", "x"], vec![r("(ok #\\a)")]).fallback(),
         case("exotic keyword reply", &["eval", "x", "--scheme"], vec![r("(ok #:kw)")]).fallback(),
@@ -1066,6 +1072,24 @@ fn call_wait_immediate_recheck_finds_result() {
 }
 
 #[test]
+fn flushed_watch_reports_the_last_delivered_cursor_on_exotic_page() {
+    let result = native(
+        &["watch", "--count", "2", "--json"],
+        vec![r(SNAPSHOT), r("(ok ((value . 1/3)))")],
+        true,
+    );
+    assert_eq!(result.status, 3);
+    assert_eq!(result.stdout.lines().count(), 1);
+    assert!(
+        result
+            .stderr
+            .contains("last delivered session \"s\", cursor 10"),
+        "{result:?}"
+    );
+    assert_eq!(result.requests.len(), 2);
+}
+
+#[test]
 fn call_wait_status_error_exits_one() {
     let steps = vec![r(ALLOCATION), r(PENDING), r("(ok ((status . error)))")];
     let outcome = native(&WAIT_CALL, steps, false);
@@ -1073,8 +1097,37 @@ fn call_wait_status_error_exits_one() {
 }
 
 #[test]
+fn failed_replay_keeps_an_allocated_action_receipt() {
+    let mock = Mock::start(&Script {
+        steps: vec![r(ALLOCATION), r("(ok ((status . applied) (extra . 1/3)))")],
+        ..Script::default()
+    });
+    let client = mock.dir.join("client");
+    std::fs::write(&client, "#!/bin/sh\nexit 3\n").unwrap();
+    std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mindectl-ipc"));
+    native_env(&mut command, &mock.dir, Guile::Absent);
+    command.args(WAIT_CALL).env("MINDE_GUILE_CLIENT", client);
+    let (code, out, _) = run_with_timeout(command, Duration::from_secs(4));
+    assert_eq!(code, 3);
+    assert!(
+        lossy(&out).contains("(request-id . \"s:1\") (session . \"s\")"),
+        "{}",
+        lossy(&out)
+    );
+    assert_eq!(mock.finish().len(), 2);
+}
+
+#[test]
 fn call_wait_deadline_appends_recovery_metadata() {
-    let steps = vec![r(ALLOCATION), r(PENDING), r(PENDING)];
+    let steps = vec![
+        r(ALLOCATION),
+        r(PENDING),
+        r(PENDING),
+        r(PENDING),
+        r(PENDING),
+        r(PENDING),
+    ];
     let mut args = WAIT_CALL.to_vec();
     args.extend(["--timeout-ms", "400"]);
     let started = Instant::now();
@@ -1082,7 +1135,20 @@ fn call_wait_deadline_appends_recovery_metadata() {
     assert_eq!(outcome.status, 3, "{outcome:?}");
     assert_eq!(outcome.stdout, timeout_error_with_recovery("s"));
     assert!(started.elapsed() < Duration::from_secs(3));
-    assert_eq!(outcome.requests.len(), 3);
+    assert!((4..=6).contains(&outcome.requests.len()));
+}
+
+#[test]
+fn quiet_connected_event_socket_rechecks_before_short_timeout() {
+    let mut args = WAIT_CALL.to_vec();
+    args.extend(["--timeout-ms", "400"]);
+    let outcome = native(
+        &args,
+        vec![r(ALLOCATION), r(PENDING), r(PENDING), r(DONE)],
+        true,
+    );
+    assert_eq!(outcome.status, 0, "{outcome:?}");
+    assert_eq!(outcome.requests[2..], [STATUS_QUERY, STATUS_QUERY]);
 }
 
 #[test]
