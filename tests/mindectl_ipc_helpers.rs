@@ -317,6 +317,21 @@ fn a11y_reaches_the_helper_when_the_daemon_is_unusable() {
         run(&dir, &|_| {});
         drop(mock);
     }
+    let dir = Dir::new();
+    let mock = daemon_mock(&dir, reply_frame(0, b"", b""));
+    let alias = dir.path("alias");
+    std::os::unix::fs::symlink(&dir.0, &alias).unwrap();
+    let helper = fake_helper(&dir);
+    for suffix in ["/", "/."] {
+        let result = mctl(&dir)
+            .args(["a11y", "tree", "42"])
+            .env("MINDE_A11Y_HELPER", &helper)
+            .env("XDG_RUNTIME_DIR", format!("{}{suffix}", alias.display()))
+            .output()
+            .unwrap();
+        assert_eq!(code(&result), 7);
+    }
+    drop(mock);
     // Clean version mismatch.
     let dir = Dir::new();
     let mock = daemon_mock(&dir, b"MINDE-A11Y-VERSION-MISMATCH\n".to_vec());

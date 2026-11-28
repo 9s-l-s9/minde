@@ -94,7 +94,7 @@ fn socket_path_for(
             Err(error) => return Err(error),
         }
     }
-    let metadata = fs::symlink_metadata(&directory)?;
+    let metadata = fs::symlink_metadata(directory.components().as_path())?;
     validate_private_directory(&directory, &metadata, uid)?;
     Ok(directory.join(name))
 }

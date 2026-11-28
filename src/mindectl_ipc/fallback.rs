@@ -273,7 +273,7 @@ fn open_replay_endpoint() -> io::Result<(ReplayDirectory, UnixListener)> {
         // A private base or a root-owned sticky temp directory protects the
         // exclusively created child from being renamed by another user.
         let safe_tmp = base == std::env::temp_dir()
-            && fs::symlink_metadata(&base)
+            && paths::entry_metadata(&base)
                 .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o1000 != 0);
         if !paths::is_private_directory(&base) && !safe_tmp {
             continue;

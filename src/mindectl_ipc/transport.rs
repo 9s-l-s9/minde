@@ -249,7 +249,7 @@ fn check_runtime_directory(path: &Path) -> Result<(), Failure> {
     } else {
         directory
     };
-    let metadata = std::fs::symlink_metadata(directory).map_err(|_| Failure::Other)?;
+    let metadata = paths::entry_metadata(directory).map_err(|_| Failure::Other)?;
     if metadata.is_dir() && metadata.uid() == paths::effective_uid() && metadata.mode() & 0o077 == 0
     {
         Ok(())
