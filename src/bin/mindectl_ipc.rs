@@ -10,6 +10,9 @@
 mod a11y;
 #[path = "../mindectl_ipc/batch.rs"]
 mod batch;
+#[allow(dead_code)]
+#[path = "../mindectl_ipc/browser/mod.rs"]
+mod browser;
 #[path = "../mindectl_ipc/cli.rs"]
 mod cli;
 #[path = "../mindectl_ipc/fallback.rs"]
