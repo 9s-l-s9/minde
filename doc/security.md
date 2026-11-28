@@ -124,3 +124,54 @@ existing entries at the socket path. Failure disables only the REPL.
 Smithay-derived files retain MIT identifiers and provenance in `NOTICE`; project
 code is GPL-3.0-or-later. Guix definitions and Cargo.lock pin the build inputs.
 Release archives are offline-reproducible by construction (see doc/releasing.md).
+
+## Accessibility helper socket
+
+`minde-a11y OP --window ID --ipc-socket PATH` asks the compositor for the
+session lock state and the window's PID and title in one evaluation. It then
+resolves the matching accessibility window on the session's AT-SPI bus.
+Ambiguous selectors fail before a widget action. Each request gets a fresh
+window lookup and accessibility cache snapshot. A batch checks the lock again
+before each mutation. Earlier successful operations remain applied if a later
+operation fails. The lock check and the toolkit action run in separate
+processes, so a lock transition can race an action already in progress.
+
+The on-demand helper listens on `$XDG_RUNTIME_DIR/minde/a11y.sock` with mode
+`0600`. Both the runtime directory and its `minde` subdirectory must be
+private and owned by the session UID. The daemon exits after 60 idle seconds.
+It checks the supplied AT-SPI bus address before dispatch. The client handles
+a different bus in a one-shot process. Set `MINDE_A11Y_DAEMON=0` for one-shot
+operation or `MINDE_A11Y_SNAPSHOT=0` for live tree traversal. The legacy
+`--pid PID --title TITLE` form supports individual operations on a standalone
+AT-SPI bus. PID-based batches require a reachable compositor control socket
+for the lock check. Supply `--ipc-socket PATH` to require the same check for
+a single PID-based operation.
+Treat a lost reply to a mutation as an unknown outcome and inspect the
+application before retrying.
+
+## Browser debugging
+
+`minde-browser` accepts a compositor window ID and control socket. It resolves
+the lock state, PID, title and application ID before discovering a debugger.
+The helper refuses password-manager application IDs, including Bitwarden and
+KeePassXC. Discovery reads the window process's command line and, for a
+browser-assigned port, its profile's port file. It checks the advertised
+loopback listener's inode against the process's open file descriptors.
+Discovery never probes unrelated ports or enables debugging in a running
+browser.
+
+A TCP debugger can read pages, run scripts, send input and access data from
+authenticated sessions. Other local UIDs can connect to the same unauthenticated
+loopback listener. PID verification helps the helper reach the intended browser.
+Access controls in the helper, including its lock gate, apply only to requests
+made through the helper. A private browser profile limits which accounts and
+data that browser can reach. Launching Firefox or Zen with Marionette enabled
+can also expose its automation status to websites.
+
+For a UID-private Chromium endpoint, run `minde-browser broker --chromium`.
+It launches a separate browser with `--remote-debugging-pipe` and a temporary
+profile. To keep that profile across launches, pass `--user-data-dir DIR`
+with a dedicated profile directory. The broker owns the Chromium pipes and
+exposes CDP on `$XDG_RUNTIME_DIR/minde/chromium-PID.sock` with mode `0600`.
+Processes with access to that socket have debugger authority. Keep it within
+the session and close the broker when finished.

@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Control an explicitly debug-enabled browser belonging to a minde window."""
+import argparse
+import base64
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
+import fcntl
+from functools import cache
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+from urllib.parse import urlsplit
+
+
+SIBLINGS = Path(__file__).resolve().parent
+MAX_FRAME = 32 * 1024 * 1024
+TIMEOUT = 8
+OPS = ("status", "tabs", "text", "eval", "find", "click", "fill", "screenshot", "batch", "surfaces")
+DENIED = ("bitwarden", "keepass", "1password", "onepassword", "lastpass", "protonpass",
+          "enpass", "dashlane", "nordpass", "passwordsafe", "seahorse", "kwallet")
+
+
+class Failure(Exception):
+    def __init__(self, code, message, status=1):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+
+
+@cache
+def a11y_engine():
+    # Guix wrap-program installs the Python source next to its shell launcher.
+    source = SIBLINGS / ".minde-a11y-real"
+    return runpy.run_path(str(source if source.exists() else SIBLINGS / "minde-a11y"))
+
+
+def runtime_dir():
+    return Path(a11y_engine()["runtime_dir"]())
+
+
+def broker_directory(create=False):
+    base = runtime_dir()
+    private_directory = a11y_engine()["private_directory"]
+    private_directory(base, create)
+    private_directory(base / "minde", create)
+    return base / "minde"
+
+
+def flag(args, *names):
+    for index, arg in enumerate(args):
+        name, eq, value = arg.partition("=")
+        if name in names:
+            if eq:
+                return value
+            return args[index + 1] if index + 1 < len(args) else None
+    return None
+
+
+def port_file(profile, name, pid):
+    if not profile:
+        raise Failure("debug-unavailable", f"An explicit profile is required to read {name}")
+    path = Path(profile)
+    if not path.is_absolute():
+        path = Path(f"/proc/{pid}/cwd") / path
+    try:
+        fd = os.open(path / name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022):
+                raise Failure("unsafe-endpoint", f"Invalid owner or type for {name}")
+            data = stream.read(4097)
+            if len(data) > 4096:
+                raise Failure("unsafe-endpoint", f"Invalid {name}")
+            return data.decode("ascii").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise Failure("debug-unavailable", f"Cannot read {name}") from exc
+
+
+def listener_host(pid, port):
+    """Find only the advertised port. Reject wildcard and shared/reused listeners."""
+    if not 0 < port <= 65535:
+        raise Failure("debug-unavailable", "Invalid debugging port")
+    links = set()
+    for entry in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            links.add(os.readlink(entry))
+        except FileNotFoundError:
+            continue
+    ipv4 = socket.inet_aton("127.0.0.1")
+    ipv6 = socket.inet_pton(socket.AF_INET6, "::1")
+    for table, host, address in (("tcp", "127.0.0.1", ipv4), ("tcp6", "::1", ipv6)):
+        # Linux prints each native-endian 32-bit word separately.
+        loopback = "".join(f"{part:08X}" for part in struct.unpack(f"={len(address)//4}I", address))
+        path = Path("/proc/net") / table
+        if not path.exists():
+            continue
+        owners = set()
+        for line in path.read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] != "0A":
+                continue
+            ip, number = fields[1].split(":")
+            if int(number, 16) != port or ip not in (loopback, "0" * len(loopback)):
+                continue
+            if ip != loopback:
+                raise Failure("unsafe-endpoint", "Debugger listens on a wildcard address")
+            owners.add(f"socket:[{fields[9]}]")
+        if owners and owners <= links:
+            return host
+    raise Failure("unowned-endpoint", "No loopback listener for this port belongs to the window PID")
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    protocol: str
+    pid: int
+    host: str = ""
+    port: int = 0
+    path: str = ""
+    unix: bool = False
+
+
+def discover(pid, app):
+    normalized = re.sub("[^a-z0-9]", "", app.lower())
+    if any(marker in normalized for marker in DENIED):
+        raise Failure("denied-app", "Browser debugging is disabled for password managers")
+    process = Path(f"/proc/{pid}")
+    if process.stat().st_uid != os.geteuid():
+        raise Failure("unsafe-endpoint", "Window PID belongs to a different user")
+    args = [os.fsdecode(arg) for arg in (process / "cmdline").read_bytes().split(b"\0") if arg]
+    if len(args) == 1:
+        # Chromium can overwrite its process title with one space-joined argv.
+        args = args[0].split()
+    if "--" in args:
+        args = args[:args.index("--")]
+    if any(arg.startswith("--type=") for arg in args):
+        raise Failure("debug-unavailable", "Window PID is a browser subprocess")
+    if "--remote-debugging-pipe" in args:
+        path = broker_directory() / f"chromium-{pid}.sock"
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise Failure("unsafe-endpoint", "Expected a private 0600 broker socket")
+        return Endpoint("cdp", pid, path=str(path), unix=True)
+    if any(arg.lower() in ("-marionette", "--marionette") for arg in args):
+        # Gecko can enable both Marionette and a separate BiDi debug port.
+        lines = port_file(flag(args, "-profile", "--profile"), "MarionetteActivePort", pid)
+        if len(lines) != 1:
+            raise Failure("invalid-endpoint", "Invalid MarionetteActivePort")
+        port = int(lines[0])
+        return Endpoint("marionette", pid, listener_host(pid, port), port)
+    value = flag(args, "--remote-debugging-port")
+    if value is not None:
+        port = int(value)
+        path = ""
+        if port == 0:
+            lines = port_file(flag(args, "--user-data-dir"), "DevToolsActivePort", pid)
+            if len(lines) != 2:
+                raise Failure("invalid-endpoint", "Invalid DevToolsActivePort")
+            port, path = int(lines[0]), browser_path(lines[1])
+        return Endpoint("cdp", pid, listener_host(pid, port), port, path)
+    raise Failure("debug-unavailable", "Window PID has no opted-in debugging endpoint")
+
+
+def browser_path(value):
+    if not re.fullmatch(r"/devtools/browser/[A-Za-z0-9._-]+", value):
+        raise Failure("unsafe-endpoint", "Invalid browser WebSocket path")
+    return value
+
+
+def connect(endpoint):
+    if endpoint.unix:
+        stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    else:
+        stream = socket.socket(socket.AF_INET6 if endpoint.host == "::1" else socket.AF_INET,
+                               socket.SOCK_STREAM)
+    try:
+        stream.settimeout(TIMEOUT)
+        if endpoint.unix:
+            stream.connect(endpoint.path)
+            peer_pid, uid, _ = struct.unpack("3i", stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            fields = Path(f"/proc/{endpoint.pid}/status").read_text().splitlines()
+            parent = next(int(line.split()[1]) for line in fields if line.startswith("PPid:"))
+            if uid != os.geteuid() or peer_pid != parent:
+                raise Failure("unowned-endpoint", "Broker did not launch the selected window PID")
+        else:
+            stream.connect((endpoint.host, endpoint.port))
+            if listener_host(endpoint.pid, endpoint.port) != endpoint.host:
+                raise Failure("unowned-endpoint", "Debugger listener ownership changed")
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def websocket_path(endpoint):
+    if endpoint.path:
+        return endpoint.path
+    with connect(endpoint) as stream:
+        host = authority(endpoint)
+        stream.sendall(f"GET /json/version HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+        with http.client.HTTPResponse(stream) as response:
+            response.begin()
+            if response.status != 200:
+                raise Failure("debug-unavailable", "Debugger refused /json/version")
+            data = response.read(65537)
+            if len(data) > 65536:
+                raise Failure("invalid-endpoint", "Oversized version response")
+            url = urlsplit(json.loads(data)["webSocketDebuggerUrl"])
+    if (url.scheme != "ws" or url.hostname not in {endpoint.host, "localhost"} or
+            url.port != endpoint.port or url.username is not None or url.query or url.fragment):
+        raise Failure("unsafe-endpoint", "Debugger advertised another endpoint")
+    return browser_path(url.path)
+
+
+def authority(endpoint):
+    host = f"[{endpoint.host}]" if ":" in endpoint.host else endpoint.host
+    return f"{host}:{endpoint.port}"
+
+
+def exact(reader, n):
+    data = reader.read(n)
+    if len(data) != n:
+        raise EOFError("Debugger closed the connection")
+    return data
+
+
+class WebSocket:
+    def __init__(self, stream, reader, endpoint, path):
+        self.stream = stream
+        self.reader = reader
+        key = base64.b64encode(os.urandom(16)).decode()
+        stream.sendall((f"GET {path} HTTP/1.1\r\nHost: {authority(endpoint)}\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        status = reader.readline(4096).split()
+        headers = http.client.parse_headers(reader)
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        connection = headers.get("Connection", "").lower().split(",")
+        if (status[:2] != [b"HTTP/1.1", b"101"] or headers.get("Sec-WebSocket-Accept") != accept or
+                headers.get("Upgrade", "").lower() != "websocket" or "upgrade" not in map(str.strip, connection)):
+            raise Failure("invalid-handshake", "Debugger refused the WebSocket upgrade")
+
+    def send(self, data, opcode=1):
+        length = len(data)
+        if length > MAX_FRAME:
+            raise Failure("frame-limit", "WebSocket message too large")
+        if length < 126:
+            header = bytes([0x80 | opcode, 0x80 | length])
+        elif length <= 65535:
+            header = bytes([0x80 | opcode, 0xfe]) + struct.pack("!H", length)
+        else:
+            header = bytes([0x80 | opcode, 0xff]) + struct.pack("!Q", length)
+        mask = os.urandom(4)
+        self.stream.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def receive(self):
+        result = bytearray()
+        started = False
+        while True:
+            first, second = exact(self.reader, 2)
+            opcode = first & 15
+            final = bool(first & 0x80)
+            if first & 0x70 or second & 0x80:
+                raise Failure("invalid-frame", "Unexpected WebSocket flags")
+            length = second & 127
+            if length == 126:
+                length = struct.unpack("!H", exact(self.reader, 2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", exact(self.reader, 8))[0]
+            if opcode >= 8 and (not final or length > 125):
+                raise Failure("invalid-frame", "Invalid WebSocket control frame")
+            if length + len(result) > MAX_FRAME:
+                raise Failure("frame-limit", "WebSocket message too large")
+            payload = exact(self.reader, length)
+            if opcode == 8:
+                raise EOFError("Debugger closed the WebSocket")
+            if opcode == 9:
+                self.send(payload, 10)
+                continue
+            if opcode == 10:
+                continue
+            if opcode != (0 if started else 1):
+                raise Failure("invalid-frame", "Unexpected WebSocket opcode")
+            result.extend(payload)
+            if final:
+                return json.loads(result)
+            started = True
+
+
+class NullFrames:
+    """Chromium CDP pipe format, including on the private broker socket."""
+    def __init__(self, reader):
+        self.reader = reader
+        self.pending = bytearray()
+
+    def receive(self):
+        while True:
+            pos = self.pending.find(0)
+            if pos >= 0:
+                message = self.pending[:pos]
+                del self.pending[:pos + 1]
+                return json.loads(message)
+            chunk = self.reader.read1(65536)
+            if not chunk:
+                raise EOFError("CDP pipe closed")
+            self.pending.extend(chunk)
+            if len(self.pending) > MAX_FRAME and b"\0" not in self.pending[:MAX_FRAME + 1]:
+                raise Failure("frame-limit", "CDP pipe message too large")
+
+
+class CDP:
+    def __init__(self, reader, send):
+        self.reader = reader
+        self.send = send
+        self.next_id = 0
+        self.session = None
+
+    def call(self, method, params=None, *, target=False):
+        self.next_id += 1
+        request = dict(id=self.next_id, method=method, params=params or {})
+        if target:
+            request["sessionId"] = self.session
+        self.send(compact(request))
+        while True:
+            message = self.reader.receive()
+            if message.get("id") == self.next_id:
+                if "error" in message:
+                    raise Failure("protocol-error", str(message["error"].get("message", method)))
+                return message["result"]
+
+    def tabs(self):
+        return [dict(id=item["targetId"], title=item["title"], url=item["url"])
+                for item in self.call("Target.getTargets")["targetInfos"] if item["type"] == "page"]
+
+    def select(self, title):
+        tab = match_tab(self.tabs(), title)
+        self.session = self.call("Target.attachToTarget", {"targetId": tab["id"], "flatten": True})["sessionId"]
+
+    def evaluate(self, expression):
+        reply = self.call("Runtime.evaluate", dict(expression=expression, returnByValue=True, awaitPromise=True),
+                          target=True)
+        if "exceptionDetails" in reply:
+            details = reply["exceptionDetails"]
+            raise Failure("javascript-error", details.get("exception", {}).get("description", details.get("text")))
+        return reply["result"].get("value")
+
+    def screenshot(self):
+        return self.call("Page.captureScreenshot", {"format": "png"}, target=True)["data"]
+
+
+class Marionette:
+    def __init__(self, reader, stream):
+        self.reader = reader
+        self.stream = stream
+        self.next_id = 0
+        hello = self.receive()
+        if hello.get("applicationType") != "gecko" or hello.get("marionetteProtocol") != 3:
+            raise Failure("invalid-handshake", "Expected Gecko Marionette protocol 3")
+        self.call("NewSession", {"capabilities": {}})
+
+    def receive(self):
+        size = bytearray()
+        while True:
+            char = exact(self.reader, 1)
+            if char == b":":
+                break
+            if not char.isdigit() or len(size) >= 9:
+                raise Failure("invalid-frame", "Invalid Marionette message length")
+            size.extend(char)
+        if not size or int(size) > MAX_FRAME:
+            raise Failure("frame-limit", "Invalid Marionette message size")
+        return json.loads(exact(self.reader, int(size)))
+
+    def call(self, command, params=None):
+        self.next_id += 1
+        data = compact([0, self.next_id, "WebDriver:" + command, params or {}])
+        self.stream.sendall(str(len(data)).encode() + b":" + data)
+        while True:
+            msg = self.receive()
+            if len(msg) == 4 and msg[:2] == [1, self.next_id]:
+                if msg[2] is not None:
+                    raise Failure("protocol-error", str(msg[2].get("message", command)))
+                result = msg[3]
+                return result["value"] if isinstance(result, dict) and "value" in result else result
+
+    def switch(self, handle):
+        self.call("SwitchToWindow", {"handle": handle, "focus": False})
+
+    def tabs(self):
+        handles = self.call("GetWindowHandles")
+        current = self.call("GetWindowHandle")
+        selected = current
+        tabs = []
+        try:
+            for handle in handles:
+                if selected != handle:
+                    self.switch(handle)
+                    selected = handle
+                tabs.append(dict(id=handle, title=self.call("GetTitle"), url=self.call("GetCurrentURL")))
+        finally:
+            if selected != current:
+                self.switch(current)
+        return tabs
+
+    def select(self, title):
+        handle = match_tab(self.tabs(), title)["id"]
+        self.switch(handle)
+
+    def evaluate(self, expression):
+        return self.call("ExecuteScript", {"script": f"return (\n{expression}\n);", "args": []})
+
+    def screenshot(self):
+        return self.call("TakeScreenshot", {"full": False})
+
+
+def match_tab(tabs, title):
+    suffix = re.compile(r" (?:-|—|–) (?:Google Chrome|Chromium|Brave|Vivaldi|Microsoft Edge|"
+                        r"Mozilla Firefox|Firefox|Zen(?: Browser)?|LibreWolf|Waterfox|Floorp)$", re.I)
+    matches = [t for t in tabs if t["title"] and t["title"] in (title, suffix.sub("", title))]
+    if not matches and len(tabs) == 1 and title in ("Zen Browser", "Mozilla Firefox", "Chromium", "Google Chrome"):
+        matches = tabs
+    if not matches:
+        raise Failure("not-found", "No browser page matches the compositor window title")
+    if len(matches) != 1:
+        raise Failure("ambiguous", "Multiple browser pages match the compositor window title")
+    return matches[0]
+
+
+@contextmanager
+def browser(endpoint):
+    path = websocket_path(endpoint) if endpoint.protocol == "cdp" and not endpoint.unix else None
+    with connect(endpoint) as stream, stream.makefile("rb") as reader:
+        if endpoint.protocol == "marionette":
+            yield Marionette(reader, stream)
+        elif endpoint.unix:
+            yield CDP(NullFrames(reader), lambda data: stream.sendall(data + b"\0"))
+        else:
+            ws = WebSocket(stream, reader, endpoint, path)
+            yield CDP(ws, ws.send)
+
+
+# Keep selector interpolation JSON quoted. Errors are returned separately from
+# values because arbitrary page text can contain the same words as an error.
+ELEMENT = """
+(() => {
+    const matches = document.querySelectorAll(SELECTOR);
+    if (matches.length !== 1) return {error: matches.length ? "ambiguous" : "not-found"};
+    const element = matches[0];
+    BODY
+})()
+"""
+FIND = """
+    const r = element.getBoundingClientRect();
+    if (document.visibilityState !== "visible" || window.visualViewport?.scale !== 1)
+        return {error: "viewport-unavailable"};
+    const {width, height} = window.visualViewport;
+    const x = Math.max(0, r.left), y = Math.max(0, r.top);
+    const w = Math.min(width, r.right) - x, h = Math.min(height, r.bottom) - y;
+    if (w <= 0 || h <= 0 || !element.contains(document.elementFromPoint(x + w/2, y + h/2)))
+        return {value: {bounds: null}};
+    VIEWPORT
+    return {value: {bounds: {x: left + x * zoom, y: top + y * zoom,
+                             width: w * zoom, height: h * zoom, space: "window"}}};
+"""
+CDP_VIEWPORT = """
+    const zoom = ZOOM;
+    const border = Math.max(0, (outerWidth - innerWidth * zoom) / 2);
+    const left = border, top = Math.max(0, outerHeight - innerHeight * zoom - border);
+    // CDP exposes frame sizes but not the absolute origin of a docked pane.
+    if (border > 12 || top > 220) return {error: "viewport-unavailable"};
+"""
+GECKO_VIEWPORT = """
+    const frame = FRAME;
+    const zoom = frame.width / outerWidth;
+    const left = mozInnerScreenX * zoom - frame.x, top = mozInnerScreenY * zoom - frame.y;
+    if (!(zoom > 0) ||
+        (Math.abs(left) < 0.5 && Math.abs(top) < 0.5 &&
+         (outerWidth !== innerWidth || outerHeight !== innerHeight)))
+        return {error: "viewport-unavailable"};
+"""
+CLICK = """
+    if (element.matches(":disabled")) return {error: "disabled"};
+    if (typeof element.click !== "function") return {error: "unsupported-action"};
+    element.click();
+    return {value: true};
+"""
+FILL = """
+    if (element.matches(":disabled") || element.readOnly) return {error: "disabled"};
+    if (element.isContentEditable) {
+        element.textContent = VALUE;
+    } else if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) {
+        if (element instanceof HTMLInputElement &&
+            !["text", "url", "search", "tel", "email", "password", "number"].includes(element.type))
+            return {error: "unsupported-action"};
+        const proto = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
+                                                               HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value").set.call(element, VALUE);
+    } else {
+        return {error: "unsupported-action"};
+    }
+    element.dispatchEvent(new Event("input", {bubbles: true}));
+    element.dispatchEvent(new Event("change", {bubbles: true}));
+    return {value: true};
+"""
+
+
+def operation(client, item):
+    op = item["op"]
+    if op == "tabs":
+        return client.tabs()
+    if op == "screenshot":
+        return {"format": "png", "data": client.screenshot()}
+    if op == "eval":
+        return client.evaluate(item["expression"])
+    if op == "text" and "selector" not in item:
+        return client.evaluate("document.body?.innerText ?? ''")
+    if op == "find":
+        if isinstance(client, CDP):
+            viewport = client.call("Page.getLayoutMetrics", target=True)["cssVisualViewport"]
+            origin = CDP_VIEWPORT.replace("ZOOM", json.dumps(viewport.get("zoom", 1)))
+        else:
+            # Gecko's inner screen position is in page CSS pixels. WebDriver's
+            # outer rectangle is in desktop logical pixels, including at zoom.
+            origin = GECKO_VIEWPORT.replace("FRAME", json.dumps(client.call("GetWindowRect")))
+        body = FIND.replace("VIEWPORT", origin)
+    elif op == "click":
+        body = CLICK
+    elif op == "fill":
+        body = FILL.replace("VALUE", json.dumps(item["value"]))
+    else:
+        body = "return {value: element.innerText ?? element.textContent};"
+    # Replace the two template slots independently (a selector or input string
+    # can itself contain any of our template keywords).
+    before, rest = ELEMENT.split("SELECTOR")
+    expression = before + json.dumps(item["selector"]) + rest.replace("BODY", body)
+    result = client.evaluate(expression)
+    if "error" in result:
+        raise Failure(result["error"], f"{op} failed for the selected element")
+    return result["value"]
+
+
+def validate(item):
+    if not isinstance(item, dict) or not isinstance(item.get("op"), str):
+        raise Failure("invalid-operation", "Expected an object with a string op")
+    op = item["op"]
+    if op not in OPS or op in ("batch", "surfaces"):
+        raise Failure("invalid-operation", f"Unsupported operation: {op}")
+    required = {"eval": {"expression"}, "find": {"selector"}, "click": {"selector"},
+                "fill": {"selector", "value"}}.get(op, set())
+    allowed = required | ({"selector"} if op == "text" else set())
+    if (not required <= item.keys() or item.keys() - {"op"} - allowed or
+            any(not isinstance(v, str) for v in item.values())):
+        raise Failure("invalid-arguments", f"Invalid arguments to {op}")
+
+
+def status(endpoint, app, discovery_error, client=None):
+    protocol = endpoint.protocol if endpoint else inferred_protocol(app)
+    try:
+        if discovery_error:
+            raise discovery_error
+        with ExitStack() as stack:
+            if client is None:
+                client = stack.enter_context(browser(endpoint))
+            # Verify the actual peer before advertising the endpoint.
+            client.call("Target.getTargets" if isinstance(client, CDP) else "GetWindowHandle")
+        return dict(protocol=protocol, ready=True)
+    except (OSError, ValueError, EOFError, Failure) as exc:
+        return dict(protocol=protocol, ready=False, reason=str(exc))
+
+
+def inferred_protocol(app):
+    app = app.lower()
+    if any(s in app for s in ("zen", "firefox", "librewolf", "waterfox", "floorp")):
+        return "marionette"
+    if any(s in app for s in ("chrom", "brave", "vivaldi", "electron", "edge")):
+        return "cdp"
+    return None
+
+
+def failure(exc):
+    return dict(ok=False, error=getattr(exc, "code", "browser-error"), message=str(exc))
+
+
+def surfaces(args, probe):
+    wid = str(args.window)
+    target = ["--window", wid, "--ipc-socket", str(args.ipc_socket)]
+    if args.ipc_socket.name == "minde-ipc.sock":
+        ctl = ["env", f"XDG_RUNTIME_DIR={args.ipc_socket.parent}", str(SIBLINGS / "mindectl")]
+        native = os.access(SIBLINGS / "mindectl", os.X_OK)
+    else:
+        # mindectl derives its socket's basename. Its Scheme client also
+        # accepts the path explicitly, including in a packaged installation.
+        roots = [SIBLINGS.parent / "scheme", SIBLINGS.parent / "share/minde/scheme"]
+        if os.environ.get("MINDE_SCHEME_DIR"):
+            roots.append(Path(os.environ["MINDE_SCHEME_DIR"]))
+        modules = next((p for p in roots if (p / "minde/control-client.scm").is_file()), None)
+        guile = os.environ.get("MINDE_GUILE") or "guile"
+        native = bool(modules and shutil.which(guile))
+        ctl = [guile, "-q", "--no-auto-compile"]
+        if modules:
+            ctl.extend(["-L", str(modules)])
+        ctl.extend(["-c", "(use-modules (minde control-client)) "
+                    "(exit (control-client-main (cdr (command-line))))", str(args.ipc_socket)])
+    rows = [dict(name="native", ready=native, command=ctl + ["eval", f"(wm-window-geometry {wid})", "--json"])]
+    if probe["protocol"]:
+        rows.append(dict(name=probe["protocol"], ready=probe["ready"],
+                         command=[str(SIBLINGS / "minde-browser"), "tabs", *target]))
+    tree = [str(SIBLINGS / "minde-a11y"), "tree", *target]
+    try:
+        a11y = subprocess.run(tree + ["--depth", "0"], timeout=17, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        a11y = False
+    rows.append(dict(name="a11y", ready=a11y, command=tree))
+    filename = f"/window-{wid}-{secrets.token_hex(6)}.png"
+    capture = (f'(and (not (wm-session-locked?)) (wm-screenshot '
+               f'(string-append (wm-screenshot-directory) "{filename}") {wid}))')
+    rows.append(dict(name="visual", ready=native, command=ctl + ["eval", capture, "--json"]))
+    return rows
+
+
+def run(args):
+    def identity():
+        return a11y_engine()["resolve_identity"](args.window, str(args.ipc_socket), app_id=True)
+
+    target = identity()
+    pid, title, app = target
+    endpoint = None
+    discovery_error = None
+    try:
+        endpoint = discover(pid, app)
+    except (OSError, ValueError, Failure) as exc:
+        if getattr(exc, "code", "") == "denied-app":
+            raise
+        discovery_error = exc
+    if args.op == "surfaces":
+        return dict(ok=True, result=surfaces(args, status(endpoint, app, discovery_error))), 0
+    if args.op == "batch":
+        data = sys.stdin.buffer.read(MAX_FRAME + 1)
+        if len(data) > MAX_FRAME:
+            raise Failure("frame-limit", "Batch input too large")
+        operations = json.loads(data)
+        if not isinstance(operations, list):
+            raise Failure("invalid-batch", "Expected a JSON array")
+    else:
+        item = dict(op=args.op)
+        item.update((k, v) for k, v in vars(args).items() if k in ("value", "expression", "selector") and v is not None)
+        operations = [item]
+    completed = []
+    with ExitStack() as stack:
+        client = None
+        selected = False
+        for index, item in enumerate(operations):
+            try:
+                validate(item)
+                op = item["op"]
+                if args.op == "batch" and identity() != target:
+                    raise Failure("window-changed", "Compositor window identity changed during batch")
+                if op == "status":
+                    result = status(endpoint, app, discovery_error, client)
+                else:
+                    if discovery_error:
+                        raise discovery_error
+                    if client is None:
+                        client = stack.enter_context(browser(endpoint))
+                    if op != "tabs" and not selected:
+                        client.select(title)
+                        selected = True
+                    if op in ("eval", "click", "fill") and identity() != target:
+                        raise Failure("window-changed", "Compositor window identity changed before action")
+                    result = operation(client, item)
+                completed.append(result)
+            except Exception as exc:
+                if args.op != "batch":
+                    raise
+                reply = failure(exc)
+                reply.update(failed_index=index, completed=completed)
+                return reply, getattr(exc, "status", 1)
+    if args.op == "batch":
+        return dict(ok=True, results=completed), 0
+    return dict(ok=True, result=completed[0]), 0
+
+
+def launch_chromium(argv):
+    # POSIX spawn file actions run after fork and before exec. Sources above 4
+    # avoid collisions when fd 3 or 4 was free when the pipes were created.
+    with ExitStack() as stack:
+        to_child, sender = os.pipe()
+        receiver, from_child = os.pipe()
+        for fd in (to_child, from_child):
+            stack.callback(os.close, fd)
+        try:
+            sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 5) for fd in (to_child, from_child)]
+            for fd in sources:
+                stack.callback(os.close, fd)
+            actions = [(os.POSIX_SPAWN_DUP2, fd, dst) for fd, dst in zip(sources, (3, 4))]
+            pid = os.posix_spawnp("chromium", argv, os.environ, file_actions=actions)
+        except BaseException:
+            os.close(sender)
+            os.close(receiver)
+            raise
+    return pid, sender, receiver
+
+
+class PipeReplies:
+    """Drain browser events even between clients. Only one command is in flight."""
+    def __init__(self, reader):
+        self.reader = NullFrames(reader)
+        self.condition = threading.Condition()
+        self.seq = 0
+        self.reply = None
+        self.closed = False
+
+    def drain(self):
+        try:
+            while True:
+                msg = self.reader.receive()
+                with self.condition:
+                    if msg.get("id") == self.seq:
+                        self.reply = msg
+                        self.condition.notify()
+        except (OSError, EOFError, ValueError, Failure):
+            pass
+        finally:
+            with self.condition:
+                self.closed = True
+                self.condition.notify()
+
+    def exchange(self, writer, request):
+        with self.condition:
+            self.seq += 1
+            self.reply = None
+            writer.write(compact(dict(request, id=self.seq)) + b"\0")
+            writer.flush()
+            if not self.condition.wait_for(lambda: self.reply is not None or self.closed, TIMEOUT):
+                raise TimeoutError("CDP pipe timed out")
+            if self.reply is None:
+                raise EOFError("Browser closed its pipe")
+            return dict(self.reply, id=request["id"])
+
+
+def relay(client, replies, writer):
+    client.settimeout(TIMEOUT)
+    sessions = set()
+    try:
+        with client.makefile("rb") as reader:
+            frames = NullFrames(reader)
+            while True:
+                request = frames.receive()
+                if not isinstance(request.get("id"), int) or not isinstance(request.get("method"), str):
+                    raise Failure("invalid-frame", "Invalid CDP request")
+                response = replies.exchange(writer, request)
+                if request["method"] == "Target.attachToTarget" and "result" in response:
+                    sessions.add(response["result"]["sessionId"])
+                if request["method"] == "Target.detachFromTarget":
+                    sessions.discard(request["params"]["sessionId"])
+                client.sendall(compact(response) + b"\0")
+    finally:
+        for session in sessions:
+            replies.exchange(writer, dict(id=0, method="Target.detachFromTarget", params=dict(sessionId=session)))
+
+
+def broker(args):
+    directory = broker_directory(create=True)
+    extra = args.args
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+    for arg in extra:
+        name = arg.lstrip("-").partition("=")[0]
+        if name.startswith("remote-debugging-") or name == "user-data-dir":
+            raise Failure("invalid-arguments", "The broker supplies its own debugging transport and profile")
+    with ExitStack() as stack:
+        profile = args.user_data_dir
+        if profile is None:
+            profile = stack.enter_context(tempfile.TemporaryDirectory(prefix="chromium-profile-", dir=directory))
+        argv = ["chromium", "--remote-debugging-pipe", f"--user-data-dir={os.path.abspath(profile)}", *extra]
+        pid, sender, receiver = launch_chromium(argv)
+        writer = stack.enter_context(os.fdopen(sender, "wb"))
+        reader = stack.enter_context(os.fdopen(receiver, "rb"))
+        replies = PipeReplies(reader)
+        worker = threading.Thread(target=replies.drain, daemon=True)
+        worker.start()
+        path = directory / f"chromium-{pid}.sock"
+        listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        reaped = False
+        try:
+            # A previous broker cannot have a live child with this PID. Avoid
+            # touching any unrelated file if a name was left behind.
+            if path.exists() and stat.S_ISSOCK(path.lstat().st_mode) and path.lstat().st_uid == os.geteuid():
+                path.unlink()
+            old = os.umask(0o177)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old)
+            stack.callback(path.unlink, missing_ok=True)
+            listener.listen(8)
+            listener.settimeout(0.5)
+            while True:
+                finished, child_status = os.waitpid(pid, os.WNOHANG)
+                if finished:
+                    reaped = True
+                    return os.waitstatus_to_exitcode(child_status)
+                try:
+                    conn, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    try:
+                        _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                        if uid == os.geteuid():
+                            relay(conn, replies, writer)
+                    except (EOFError, OSError, Failure, ValueError, KeyError, TypeError, AttributeError):
+                        continue
+        finally:
+            if not reaped:
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGTERM)
+                os.waitpid(pid, 0)
+
+
+def main():
+    if sys.argv[1:2] == ["broker"]:
+        parser = argparse.ArgumentParser(description="Launch Chromium with a private debugging pipe")
+        parser.add_argument("--chromium", required=True, action="store_true")
+        parser.add_argument("--user-data-dir")
+        parser.add_argument("args", nargs=argparse.REMAINDER)
+        args = parser.parse_args(sys.argv[2:])
+        def stop(signum, _frame):
+            raise SystemExit(128 + signum)
+        signal.signal(signal.SIGTERM, stop)
+        try:
+            return broker(args)
+        except Exception as exc:
+            print(json.dumps(failure(exc)))
+            return getattr(exc, "status", 1)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     epilog='batch reads a JSON array from stdin, e.g. [{"op":"text"}]. '
+                                     "find returns window-relative visible bounds. Chromium "
+                                     "estimates the viewport origin from frame dimensions. Docked "
+                                     "panes can shift that origin. Use broker --help for pipe mode.")
+    parser.add_argument("op", choices=OPS)
+    parser.add_argument("--window", required=True, type=int)
+    parser.add_argument("--ipc-socket", type=Path, default=runtime_dir() / "minde-ipc.sock")
+    parser.add_argument("--selector", help="CSS selector, unique within the selected page")
+    parser.add_argument("--expression", help="JavaScript expression for eval")
+    parser.add_argument("--value", help="replacement text for fill")
+    args = parser.parse_args()
+    args.ipc_socket = args.ipc_socket.absolute()
+    try:
+        answer, code = run(args)
+    except Exception as exc:
+        answer, code = failure(exc), getattr(exc, "status", 1)
+    print(json.dumps(answer, allow_nan=False))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
