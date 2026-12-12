@@ -164,6 +164,7 @@ impl FrameCallbacks<'_, Window> {
 /// a hidden client on an otherwise idle desktop.
 #[derive(Default)]
 pub(crate) struct ParkedFrames {
+    cast_timer: bool,
     token: Option<RegistrationToken>,
     last_sent: Option<Duration>,
     /// Mirrors `MindeState::locked`: render-path callers reach `schedule`
@@ -216,6 +217,24 @@ impl ParkedFrames {
 impl MindeState {
     /// Hidden commits need callback pacing without waking a rendering output.
     pub(crate) fn schedule_parked_window_frames(&mut self, window: &Window) {
+        if self.captured_window(window) && pending_frames(window) && self.parked_frames_open() {
+            if !self.parked_frames.cast_timer {
+                self.parked_frames.cast_timer = self
+                    .handle
+                    .insert_source(
+                        Timer::from_duration(Duration::from_millis(34)),
+                        |_, _, state| {
+                            state.parked_frames.cast_timer = false;
+                            state.send_hidden_callbacks(true);
+                            TimeoutAction::Drop
+                        },
+                    )
+                    .is_ok();
+            }
+            if self.parked_frames.cast_timer {
+                return;
+            }
+        }
         if self.parked_frames.token.is_none() && pending_frames(window) {
             self.schedule_parked_if_open();
         }
@@ -265,6 +284,10 @@ impl MindeState {
     }
 
     fn send_parked_frames(&mut self) {
+        self.send_hidden_callbacks(false);
+    }
+
+    fn send_hidden_callbacks(&mut self, shared_only: bool) {
         if self.locked {
             return;
         }
@@ -280,14 +303,15 @@ impl MindeState {
         let now = self.start_time.elapsed();
         let mut sent = false;
         for (window, visible) in frames.windows() {
-            if !visible && pending_frames(window) {
+            if !visible && (!shared_only || self.captured_window(window)) && pending_frames(window)
+            {
                 window.send_frame(&output, now, Some(Duration::ZERO), |_, _| {
                     Some(output.clone())
                 });
                 sent = true;
             }
         }
-        if sent {
+        if sent && !shared_only {
             self.parked_frames.last_sent = Some(now);
         }
         let _ = self.display_handle.flush_clients();

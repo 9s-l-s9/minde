@@ -118,10 +118,7 @@ impl SessionLockHandler for MindeState {
         self.lock_surfaces.clear();
         self.locked = true;
         self.sync_parked_frames();
-        self.fail_pending_captures(
-            None,
-            smithay::wayland::image_copy_capture::CaptureFailureReason::Unknown,
-        );
+        self.stop_sharing();
         self.absolute_pointer_motion.reset();
         crate::guile::set_session_locked(true);
 

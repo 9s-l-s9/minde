@@ -1275,6 +1275,22 @@ unsafe extern "C" fn wm_close_window(id: Scm) -> Scm {
     from_bool(send_command(WmCommand::Close { id }))
 }
 
+unsafe extern "C" fn wm_present_frame(start: Scm, id: Scm) -> Scm {
+    if start == ffi::SCM_UNDEFINED {
+        return from_bool(send_command(WmCommand::WithdrawFrame));
+    }
+    let start = checked_arg!(boolean_arg(start));
+    let selected = if id != ffi::SCM_BOOL_F {
+        Some(checked_arg!(to_id(id)))
+    } else {
+        None
+    };
+    from_bool(send_command(WmCommand::PresentFrame { start, selected }))
+}
+unsafe extern "C" fn wm_stop_sharing() -> Scm {
+    from_bool(send_command(WmCommand::StopSharing))
+}
+
 unsafe extern "C" fn wm_clear_focus() -> Scm {
     from_bool(send_command(WmCommand::ClearFocus))
 }
@@ -1886,6 +1902,8 @@ fn register_primitives() {
         register_gsubr("wm-focus-window", 1, 0, gsubr!(wm_focus_window, 1));
         register_gsubr("wm-close-window", 1, 0, gsubr!(wm_close_window, 1));
         register_gsubr("wm-clear-focus", 0, 0, gsubr!(wm_clear_focus, 0));
+        register_gsubr("wm-present-frame", 0, 2, gsubr!(wm_present_frame, 2));
+        register_gsubr("wm-stop-sharing", 0, 0, gsubr!(wm_stop_sharing, 0));
         register_gsubr("wm-message", 1, 1, gsubr!(wm_message, 2));
         register_gsubr("wm-clear-message", 0, 0, gsubr!(wm_clear_message, 0));
         register_gsubr("wm-add-overlay", 3, 0, gsubr!(wm_add_overlay, 3));

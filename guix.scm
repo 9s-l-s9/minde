@@ -39,6 +39,7 @@
              (gnu packages curl)
              (gnu packages admin)
              (gnu packages freedesktop)
+             (gnu packages glib)
              (gnu packages xdisorg)
              (gnu packages xorg)
              (gnu packages gl)
@@ -133,6 +134,9 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
           (lambda _
             (setenv "HOME" (getcwd)) ; cargo wants a writable home
             (setenv "MINDE_BUILD_REVISION" #$%build-revision)
+            ;; Honor the Guix builder's core limit for Cargo and libtest.
+            (setenv "CARGO_BUILD_JOBS" (number->string (parallel-job-count)))
+            (setenv "RUST_TEST_THREADS" (number->string (parallel-job-count)))
             ;; wayland-backend (libwayland-server.so.0), smithay's EGL
             ;; loader (libEGL.so.1 via glvnd) and friends are dlopened at
             ;; runtime, so the linker never records them and Guix's
@@ -148,7 +152,14 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                                 #$(this-package-input "libxkbcommon")
                                 #$(this-package-input "libseat")
                                 #$(this-package-input "libinput-runtime")
-                                #$(this-package-input "eudev")))
+                                #$(this-package-input "eudev")
+                                ;; Winit opens these at runtime on the
+                                ;; isolated X11 host used for screencasting.
+                                #$(this-package-input "libx11")
+                                #$(this-package-input "libxcb")
+                                #$(this-package-input "libxi")
+                                #$(this-package-input "libxcursor")
+                                #$(this-package-input "libxrandr")))
                      " "))
             (mkdir-p ".cargo")
             (copy-file "guix/cargo-config.toml" ".cargo/config.toml")
@@ -268,6 +279,7 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
 # The ':wlroots' suffix lets xdg-desktop-portal match wlr.portal's UseIn=
 # list on versions that predate portals.conf (and is what sway does too).
 export XDG_CURRENT_DESKTOP=minde:wlroots
+export PATH=~a/bin:~a/bin:$PATH
 export MINDE_SCHEME_DIR=~a/scheme
 export GUILE_LOAD_PATH=~a:${GUILE_LOAD_PATH:-}
 # Compiled bytecode cache installed above (mirrors `make compile-scheme`):
@@ -305,6 +317,7 @@ export RUST_BACKTRACE=1
 exec ~a/minde --tty \"$@\" > \"$LOGDIR/session.log\" 2>&1
 "
                           #$(this-package-input "bash-minimal")
+                          #$(this-package-input "coreutils") #$(this-package-input "dbus")
                           share guile-site
                           (string-append out "/lib/guile/3.0/site-ccache")
                           mesa share bin)))
@@ -319,7 +332,7 @@ exec ~a/minde --tty \"$@\" > \"$LOGDIR/session.log\" 2>&1
                 (call-with-output-file
                     (string-append portals "/minde-portals.conf")
                   (lambda (port)
-                    (display "[preferred]\ndefault=wlr\n" port))))
+                    (display "[preferred]\norg.freedesktop.impl.portal.ScreenCast=wlr\norg.freedesktop.impl.portal.Screenshot=wlr\n" port))))
               ;; REPL-socket helper scripts (used by prompt/message
               ;; workflows spawned from bindings). Pin their guile.
               ;; Pin the interpreter in mindectl and minde-agent.
@@ -365,13 +378,19 @@ Type=Application
          guile-json-4
          curl
          coreutils
+         dbus
          wayland
          libxkbcommon
          libinput-runtime
          eudev
          libseat
          mesa
-         libglvnd))
+         libglvnd
+         libx11
+         libxcb
+         libxi
+         libxcursor
+         libxrandr))
   ;; smithay execs "Xwayland" from PATH at runtime; propagation puts it
   ;; into the same profile as minde (system profile via SDDM).
   (propagated-inputs

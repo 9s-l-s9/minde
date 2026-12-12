@@ -2,17 +2,11 @@
 
 //! `ext-image-copy-capture-v1` + `ext-image-capture-source-v1` (screencopy).
 //!
-//! This is the protocol grim/`xdg-desktop-portal-wlr` and PipeWire-based
-//! screen-cast tools speak to grab a frame of an output. We advertise only
-//! **output** capture (no toplevel source manager, no cursor session): those
-//! would need `ext-foreign-toplevel-list` and per-cursor render passes we do
-//! not have yet, and the protocol is explicit that a compositor must not
-//! advertise what it cannot deliver.
+//! Output sources capture the desktop. Foreign toplevel sources only render
+//! the selected window tree, even when its geometry matches the desktop.
 //!
-//! Both backends offer **shm** capture (grim uses shm); the udev backend
-//! additionally offers **dmabuf** constraints from the primary render node so
-//! a future zero-copy PipeWire path can allocate GPU buffers. winit only ever
-//! offers shm (it has no DRM render node to hand out).
+//! Both backends offer **shm** capture. The udev backend and opt-in
+//! GPU-backed winit sessions also offer **dmabuf** capture.
 //!
 //! ## Flow
 //!
@@ -35,8 +29,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+struct Streaming;
+
 mod cache;
+mod windows;
 pub use cache::{CaptureCache, CaptureHistory};
+pub use windows::WindowSources;
+use windows::{Content, ContentKey, source_id};
 
 use smithay::{
     backend::{
@@ -123,6 +122,7 @@ pub struct PendingCapture {
     pub origin: Point<i32, Logical>,
     /// Physical size of the destination buffer.
     pub size: Size<i32, Physical>,
+    content: Option<Content>,
     file_slot: Option<EncoderSlot>,
     geometry: CaptureGeometry,
     history: Option<CaptureHistory>,
@@ -182,8 +182,9 @@ impl PendingCaptures {
 }
 
 impl PendingCapture {
-    fn variant(&self) -> (i32, i32, i32, i32, bool) {
+    fn variant(&self) -> (Option<ContentKey>, i32, i32, i32, i32, bool) {
         (
+            self.content.as_ref().map(Content::key),
             self.origin.x,
             self.origin.y,
             self.size.w,
@@ -210,6 +211,7 @@ impl PendingCapture {
             draw_cursor,
             origin,
             size,
+            content: None,
             file_slot: None,
             geometry,
             history,
@@ -219,8 +221,67 @@ impl PendingCapture {
 
 impl MindeState {
     pub(crate) fn enqueue_capture(&mut self, capture: PendingCapture) {
-        self.schedule_redraw_outputs(std::slice::from_ref(&capture.output));
+        if capture.content.is_some()
+            && let Some((output, ping)) = &self.winit_redraw_ping
+            && *output == capture.output
+        {
+            // A parked window can change while the host framebuffer is
+            // completely static. Still respect winit's frame pacing.
+            ping.ping();
+        } else {
+            self.schedule_redraw_outputs(std::slice::from_ref(&capture.output));
+        }
         self.pending_captures.push(capture);
+    }
+
+    /// Service only isolated surface trees. Desktop captures and mixed
+    /// batches need the normal render pass with its complete display list.
+    pub(crate) fn capture_windows_offscreen(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        output: &Output,
+    ) -> bool {
+        let queue = self.pending_captures.for_output(output);
+        if queue.is_empty()
+            || queue.iter().any(|c| c.content.is_none())
+            || !self.capture_output_available(output)
+        {
+            return false;
+        }
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return false;
+        };
+        let _measurement = crate::timing::Measurement::start(crate::timing::Probe::Render);
+        // Only space, scale and output geometry are used for window sources.
+        let desktop = OutputScene {
+            output,
+            output_geo,
+            space: &self.space,
+            scale: Scale::from(output.current_scale().fractional_scale()),
+            appearance: &self.appearance,
+            caret: None,
+            fullscreen: false,
+            message: None,
+            overlays: &[],
+            focus: None,
+            border_color: self.border_color,
+        };
+        let display = SceneElements {
+            all: Vec::new(),
+            cursor_end: 0,
+        };
+        satisfy_output_captures(
+            renderer,
+            &desktop,
+            &display,
+            smithay::utils::Clock::<Monotonic>::new().now(),
+            &mut self.pending_captures,
+            &mut self.capture_cache,
+            &mut self.cursor_state,
+            self.pointer_location,
+        );
+        let _ = self.display_handle.flush_clients();
+        true
     }
 
     pub(crate) fn capture_output_available(&self, output: &Output) -> bool {
@@ -269,13 +330,15 @@ impl MindeState {
         self.fail_pending_captures(Some(output), CaptureFailureReason::Stopped);
         // Dropping an owned Session sends stopped and retires its active frames.
         self.capture_sessions.retain(|session| {
-            session
-                .source()
-                .user_data()
-                .get::<smithay::output::WeakOutput>()
-                .and_then(|weak| weak.upgrade())
-                .is_some_and(|source| &source != output)
+            source_id(&session.source()).is_some()
+                || session
+                    .source()
+                    .user_data()
+                    .get::<smithay::output::WeakOutput>()
+                    .and_then(|weak| weak.upgrade())
+                    .is_some_and(|source| &source != output)
         });
+        self.refresh_share_indicator();
     }
 
     /// Called with the final layout after resize, hotplug or configuration.
@@ -303,6 +366,7 @@ impl MindeState {
                 session.stop();
             }
         }
+        self.refresh_share_indicator();
     }
 }
 
@@ -332,24 +396,29 @@ impl ImageCopyCaptureHandler for MindeState {
     }
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
-        let output = source
-            .user_data()
-            .get::<smithay::output::WeakOutput>()
-            .and_then(|weak| weak.upgrade())?;
-        // Only capture outputs still mapped into the space (an unplugged
-        // monitor's source lingers until the client drops it).
-        if !self.space.outputs().any(|o| o == &output) {
+        if self.locked {
             return None;
         }
-        let size = self.capture_size(&output)?;
+        let size = if let Some(id) = source_id(source) {
+            self.window_content(id)?.size
+        } else {
+            let output = source
+                .user_data()
+                .get::<smithay::output::WeakOutput>()
+                .and_then(|weak| weak.upgrade())?;
+            // Only capture outputs still mapped into the space (an unplugged
+            // monitor's source lingers until the client drops it).
+            if !self.space.outputs().any(|o| o == &output) {
+                return None;
+            }
+            self.capture_size(&output)?
+        };
         let size: Size<i32, BufferCoords> = (size.w, size.h).into();
 
         use smithay::reexports::wayland_server::protocol::wl_shm;
         let shm = vec![wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888];
 
-        // dmabuf capture is offered only where we own a DRM render node
-        // (udev). It feeds a future zero-copy screen-cast path; grim itself
-        // takes the shm route above.
+        // A software renderer has no render node for DMA-BUF allocation.
         let dma = self.dmabuf_capture_constraints();
 
         Some(BufferConstraints { size, shm, dma })
@@ -365,6 +434,16 @@ impl ImageCopyCaptureHandler for MindeState {
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        // A single screenshot must neither flash a banner nor capture it.
+        if session.user_data().get::<CaptureHistory>().is_some()
+            && session.user_data().insert_if_missing(|| Streaming)
+        {
+            self.refresh_share_indicator();
+        }
+        if let Some(id) = source_id(&session.source()) {
+            self.queue_window_frame(id, session, frame);
+            return;
+        }
         let Some(output) = session
             .source()
             .user_data()
@@ -398,6 +477,7 @@ impl ImageCopyCaptureHandler for MindeState {
 
     fn session_destroyed(&mut self, session: SessionRef) {
         self.capture_sessions.retain(|s| *s != session);
+        self.refresh_share_indicator();
     }
 
     fn frame_aborted(&mut self, frame: smithay::wayland::image_copy_capture::FrameRef) {
@@ -452,6 +532,12 @@ pub(crate) struct SceneElements<E> {
 }
 
 impl<E> SceneElements<E> {
+    pub(crate) fn remove_indicator(&mut self, shown: bool) {
+        if shown {
+            self.all.remove(self.cursor_end);
+        }
+    }
+
     pub(crate) fn view(&self, cursor: bool) -> &[E] {
         &self.all[if cursor { 0 } else { self.cursor_end }..]
     }
@@ -483,6 +569,35 @@ fn intersects_capture(
 }
 
 impl OutputScene<'_> {
+    /// Insert a local-only status message just below the pointer. Remove it
+    /// after scanout preparation so recording a static screen stays static.
+    pub(crate) fn show_indicator<R>(
+        &self,
+        elements: &mut SceneElements<MindeRenderElements<R>>,
+        renderer: &mut R,
+        indicator: Option<&MessageState>,
+    ) -> bool
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Send + Clone + 'static,
+    {
+        let Some(indicator) = indicator else {
+            return false;
+        };
+        let buffer = indicator.prepare(
+            self.appearance.message,
+            self.scale,
+            (self.output_geo.size.w, self.output_geo.size.h),
+        );
+        let Some(element) =
+            crate::render::overlay_element(renderer, &buffer, (8, 8).into(), self.scale)
+        else {
+            return false;
+        };
+        elements.all.insert(elements.cursor_end, element);
+        true
+    }
+
     pub(crate) fn elements<R>(
         &self,
         renderer: &mut R,
@@ -710,6 +825,7 @@ pub(crate) fn satisfy_output_captures<R>(
     for captures in groups {
         let first = &captures[0];
         let key = cache::Key {
+            content: first.content.as_ref().map(Content::key),
             output: output.clone(),
             geometry,
             output_geo: desktop.output_geo,
@@ -720,21 +836,38 @@ pub(crate) fn satisfy_output_captures<R>(
         };
         let mut scene = cache.take(key, desktop.scale);
         let region;
-        let elements = match display.for_capture(first.origin, first.draw_cursor) {
-            Some(elements) => elements,
-            None => {
-                region = desktop.elements(
-                    renderer,
-                    Some((first.origin, first.size)),
-                    first
-                        .draw_cursor
-                        .then_some((&mut *cursor_state, pointer_location)),
-                    &mut scene.borders,
-                );
-                region.view(first.draw_cursor)
+        let isolated;
+        let elements = if let Some(content) = &first.content {
+            isolated = content.elements(
+                desktop,
+                renderer,
+                first
+                    .draw_cursor
+                    .then_some((&mut *cursor_state, pointer_location)),
+            );
+            &isolated[..]
+        } else {
+            match display.for_capture(first.origin, first.draw_cursor) {
+                Some(elements) => elements,
+                None => {
+                    region = desktop.elements(
+                        renderer,
+                        Some((first.origin, first.size)),
+                        first
+                            .draw_cursor
+                            .then_some((&mut *cursor_state, pointer_location)),
+                        &mut scene.borders,
+                    );
+                    region.view(first.draw_cursor)
+                }
             }
         };
-        if let Err(err) = scene.render(renderer, elements, desktop.appearance.background) {
+        let clear = if first.content.is_some() {
+            [0., 0., 0., 1.]
+        } else {
+            desktop.appearance.background
+        };
+        if let Err(err) = scene.render(renderer, elements, clear) {
             tracing::warn!(%err, "screencopy: scene render failed");
             for capture in captures {
                 capture.frame.fail(CaptureFailureReason::Unknown);

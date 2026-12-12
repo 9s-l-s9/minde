@@ -95,4 +95,54 @@ if "$binary" --check-config "$config_dir/emergency.scm" >"$config_dir/error" 2>&
 fi
 grep -q 'unknown XKB key name' "$config_dir/error"
 
+# Verify the real login path, including its order relative to user init.
+# The init exits before either graphical backend is initialized. Give the
+# child no host display, bus, or seat even if startup order changes.
+(
+    unset DISPLAY WAYLAND_SOCKET _MINDE_INIT_RECOVERY MINDE_CONFIG
+    export HOME="$config_dir" XDG_CONFIG_HOME="$config_dir/config"
+    export XDG_RUNTIME_DIR="$config_dir" XDG_STATE_HOME="$config_dir/state"
+    export LIBSEAT_BACKEND=minde-test-no-seat
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$config_dir/no-bus"
+    export WAYLAND_DISPLAY=stale-display XDG_CURRENT_DESKTOP=minde:wlroots
+    export MINDE_INIT="$config_dir/exit.scm"
+    if [ -n "${GUIX_ENVIRONMENT:-}" ]; then
+        export LD_LIBRARY_PATH="$GUIX_ENVIRONMENT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    printf '#!%s\n' "$(command -v sh)" >"$config_dir/dbus-update-activation-environment"
+    cat >>"$config_dir/dbus-update-activation-environment" <<'STUB'
+set -eu
+printf '%s\n' "$*" >"$XDG_RUNTIME_DIR/called"
+[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]
+[ "$XDG_CURRENT_DESKTOP" = minde:wlroots ]
+printf '%s\n' "$*" >"$XDG_RUNTIME_DIR/published"
+STUB
+    chmod +x "$config_dir/dbus-update-activation-environment"
+    export PATH="$config_dir:$PATH"
+    cat >"$MINDE_INIT" <<'SCM'
+(primitive-exit
+ (if (file-exists? (string-append (getenv "XDG_RUNTIME_DIR") "/published"))
+     77 78))
+SCM
+    expect_exit() {
+        status=0
+        timeout 10 "$binary" "$1" >"$config_dir/startup.log" 2>&1 || status=$?
+        if [ "$status" -ne "$2" ]; then
+            cat "$config_dir/startup.log" >&2
+            echo "CLI contract: $1 exited $status, expected $2" >&2
+            exit 1
+        fi
+    }
+    # Rejected startup and nested compositors leave the existing bus alone.
+    touch "$config_dir/minde-ipc.sock"
+    expect_exit --tty 1
+    grep -q 'refusing to replace' "$config_dir/startup.log"
+    rm "$config_dir/minde-ipc.sock"
+    [ ! -e "$config_dir/called" ]
+    expect_exit --winit 78
+    [ ! -e "$config_dir/called" ]
+    expect_exit --tty 77
+    grep -qx 'WAYLAND_DISPLAY XDG_CURRENT_DESKTOP' "$config_dir/published"
+)
+
 echo "CLI contract: ok ($version)"

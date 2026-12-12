@@ -48,6 +48,10 @@
      "Politely request the client of window ID to close it.")
     (wm-clear-focus "(wm-clear-focus)"
      "Drop keyboard focus so no window is focused.")
+    (wm-present-frame "(wm-present-frame [start? id])"
+     "Offer or update a frame presentation with window ID or #f for blank. No arguments withdraw it.")
+    (wm-stop-sharing "(wm-stop-sharing)"
+     "Stop ext image capture sessions and withdraw the presentation.")
     (wm-message "(wm-message text [timeout-ms])"
      "Show an on-screen message, optionally auto-clearing after TIMEOUT-MS.")
     (wm-clear-message "(wm-clear-message)"

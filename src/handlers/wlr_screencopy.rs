@@ -242,7 +242,7 @@ impl MindeState {
         // shm buffer parameters (always supported).
         frame.buffer(shm_format, phys.w as u32, phys.h as u32, shm_stride);
 
-        // v3: advertise a dmabuf format (udev render node only) and close the
+        // v3: advertise a dmabuf format when available and close the
         // enumeration with buffer_done.
         if frame.version() >= 3 {
             if self.dmabuf_capture_available() {
@@ -376,7 +376,7 @@ fn validate_buffer(buffer: &WlBuffer, inner: &WlrFrameInner) -> Result<(), &'sta
 }
 
 /// Creates the manager global (version 3). Registered for both backends;
-/// dmabuf constraints are only advertised where a render node exists (udev).
+/// dmabuf constraints are only advertised where a render node exists.
 pub fn init_wlr_screencopy_manager(
     dh: &DisplayHandle,
 ) -> smithay::reexports::wayland_server::backend::GlobalId {

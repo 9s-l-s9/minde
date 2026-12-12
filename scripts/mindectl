@@ -107,6 +107,7 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl query state --json
        mindectl subscribe --json
        mindectl subscribe --events
+       mindectl doctor screencast
        mindectl report --output DIRECTORY
 
 For buttons, fields and menus inside an application, start with mindectl a11y --help.
@@ -267,6 +268,40 @@ write_report() {
 
 command=${1:-}
 case "$command" in
+    doctor)
+        if [ "$#" -ne 2 ] || [ "$2" != screencast ]; then usage >&2; exit 2; fi
+        failed=0
+        printf 'Desktop %s, Wayland display %s\n' "${XDG_CURRENT_DESKTOP:-unset}" "${WAYLAND_DISPLAY:-unset}"
+        if globals=$(timeout 5 wayland-info 2>/dev/null); then
+            for protocol in ext_image_copy_capture_manager_v1 ext_output_image_capture_source_manager_v1 \
+                ext_foreign_toplevel_list_v1 ext_foreign_toplevel_image_capture_source_manager_v1; do
+                case "$globals" in
+                    *"$protocol"*) echo "ok $protocol" ;;
+                    *) echo "missing $protocol"; failed=1 ;;
+                esac
+            done
+        else
+            echo "Cannot inspect Wayland globals. Check wayland-info and WAYLAND_DISPLAY."
+            failed=1
+        fi
+        if timeout 5 pw-cli info 0 >/dev/null 2>&1; then
+            echo "ok PipeWire"
+        else
+            echo "PipeWire unavailable. Check pw-cli and the user service."
+            failed=1
+        fi
+        if mask=$(timeout 8 busctl --user get-property org.freedesktop.portal.Desktop \
+            /org/freedesktop/portal/desktop org.freedesktop.portal.ScreenCast AvailableSourceTypes); then
+            case "$mask" in
+                "u 3"|"u 7") echo "ok ScreenCast monitor and window" ;;
+                *) echo "ScreenCast lacks monitor or window support ($mask)"; failed=1 ;;
+            esac
+        else
+            echo "No ScreenCast interface. Check busctl, portal routing and the D-Bus activation environment."
+            failed=1
+        fi
+        exit "$failed"
+        ;;
     eval|capabilities|help|search|request|call|wait|events-since|watch|repl|check-config|--machine|--scheme|--json)
         control_client "$@"
         ;;

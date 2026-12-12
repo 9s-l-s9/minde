@@ -20,7 +20,7 @@ capabilities:
 
 | Interface | Authority granted to a connected client |
 |---|---|
-| `wlr-screencopy-unstable-v1`, `ext-image-copy-capture-v1` and output capture sources | Capture output contents while the session is unlocked. |
+| `wlr-screencopy-unstable-v1`, `ext-image-copy-capture-v1` and output and toplevel capture sources | Capture outputs and individual windows, including windows hidden in other groups, while unlocked. |
 | `wlr-data-control-unstable-v1`, `ext-data-control-v1` | Read and replace clipboard and primary-selection contents without keyboard focus. |
 | `virtual-keyboard-unstable-v1`, `wlr-virtual-pointer-unstable-v1` | Inject keyboard and pointer input into the session. |
 | `input-method-unstable-v2` | Become the seat's input method, receive text context and insert text for participating applications; the first active instance owns the seat. |
@@ -111,8 +111,11 @@ Timeouts left by an abandoned attempt cannot cancel a newer one.
 Screen captures requested through either capture protocol or `wm-screenshot`
 fail while the session is locked. Accepting a lock also fails captures still
 waiting for a rendered frame, before confirming lock presentation. Those
-requests cannot capture the desktop later on unlock. Existing ext capture
-sessions remain usable for fresh requests after unlock.
+requests cannot capture the desktop later on unlock. Locking stops existing ext capture
+sessions and withdraws the frame presentation. Clients must start a fresh
+session after unlock. The indicator describes active ext streams only.
+A client with unrestricted Wayland access can start a new capture while
+unlocked, including through the legacy wlr protocol.
 
 Layer shell is not a safe substitute for this protocol: a fake lock
 surface without exclusive input and correct output lifecycle would create a

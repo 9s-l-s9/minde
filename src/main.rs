@@ -24,6 +24,7 @@ mod ipc;
 mod isolated_test;
 mod logging;
 mod png;
+mod portal;
 mod render;
 mod runtime_dir;
 mod screenshot;
@@ -234,6 +235,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // slow) Guile boot and init.scm load.
     ipc::init(&mut event_loop)?;
     events::init(&mut event_loop)?;
+
+    // A second instance that fails to acquire the control sockets must not
+    // redirect the running session's portal to its short-lived display.
+    if backend == Backend::Udev {
+        portal::publish(&state.socket_name);
+    }
 
     // Guile must be initialized on the main thread, and after this call
     // every libguile function must be called from this same thread (except

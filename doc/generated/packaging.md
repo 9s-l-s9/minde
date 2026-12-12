@@ -84,13 +84,19 @@ Entered with `guix shell -m manifest.scm`:
 - `bash-minimal`
 - `coreutils`
 - `curl`
+- `dbus`
 - `eudev`
 - `guile-3.0`
 - `guile-json-4`
 - `libglvnd`
 - `libinput-runtime`
 - `libseat`
+- `libx11`
+- `libxcb`
+- `libxcursor`
+- `libxi`
 - `libxkbcommon`
+- `libxrandr`
 - `mesa`
 - `wayland`
 
@@ -181,28 +187,17 @@ Extracted from `doc/capability-matrix.md` (the capability-status
 source of truth):
 
 ```
-| Screencopy/screenshot protocol | experimental | `ext-image-copy-capture-v1` + `ext-image-capture-source-v1` (output sources) and legacy `wlr-screencopy-unstable-v1` v3 (wf-recorder, `xdg-desktop-portal-wlr`); both share one capture queue. grim (ext) and wf-recorder (wlr) shm capture verified nested (winit), full-frame damage, honest region capture; udev/DRM path and portal browser sharing want hardware verification |
+| Screencopy/screenshot protocol | experimental | ext-image-copy-capture-v1 for outputs, individual toplevels and explicitly prepared frame presentations. Legacy wlr-screencopy v3 for outputs and regions. Nested protocol and portal tests, with hardware and meeting-client validation tracked separately. |
 ```
 
 `grim` is part of the development shell (`manifest.scm`) and is
 the reference client: Guix packages `grim` 1.5.0, which speaks
 `ext-image-copy-capture-v1` and works against minde today.
 
-**Portal-based screen sharing is now expected to work, pending
-owner hardware verification.** minde serves the legacy
-`wlr-screencopy-unstable-v1` (v3) protocol alongside
-`ext-image-copy-capture-v1`, so the screen-cast portal backend
-packaged in Guix, `xdg-desktop-portal-wlr` (0.8.2) -- which speaks
-`wlr-screencopy` only -- can now capture minde's outputs, which
-is the path browser screen sharing uses. `wf-recorder`, another
-pure `wlr-screencopy` client, is exercised by the nested e2e gate.
-The portal path itself has been wired but not yet verified on real
-hardware/PipeWire; a portal backend speaking
-`ext-image-copy-capture-v1` directly (such as
-`xdg-desktop-portal-luminous`) remains an alternative but is not
-currently packaged in Guix. See
-[`../release-roadmap.md`](../release-roadmap.md#screen-capture-and-desktop-portal)
-for the tracked follow-up.
+The 0.8.2 wlr portal backend prefers ext-image-copy-capture for
+outputs and individual windows. The standalone session publishes
+its Wayland socket to D-Bus before application startup.
+See [screen sharing](../screen-sharing.md) for setup and testing.
 
 ## Support boundary
 
