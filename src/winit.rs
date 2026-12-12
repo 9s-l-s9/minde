@@ -10,8 +10,11 @@ use std::{
 use smithay::{
     backend::{
         SwapBuffersError,
-        egl::ffi::egl,
+        allocator::{dmabuf::Dmabuf, format::FormatSet},
+        drm::{DrmNode, NodeType},
+        egl::{EGLDevice, ffi::egl},
         renderer::{
+            Bind, ImportDma,
             damage::{Error as DamageError, OutputDamageTracker},
             gles::{GlesError, GlesRenderer, GlesTarget},
         },
@@ -24,12 +27,57 @@ use smithay::{
         timer::{TimeoutAction, Timer},
     },
     utils::{Clock, Monotonic, Physical, Rectangle, Transform},
+    wayland::dmabuf::{DmabufGlobal, DmabufState},
 };
 
 use crate::MindeState;
 use crate::guile;
 use crate::handlers::output_management::HeadChange;
 use crate::render::BorderBuffers;
+
+/// Use only the node of the actual EGL display. A nested session has no
+/// seat or primary GPU of its own. Never guess a node from device order.
+pub(crate) struct WinitDmabuf {
+    pub(crate) protocol: (DmabufState, DmabufGlobal),
+    pub(crate) node: DrmNode,
+    pub(crate) targets: FormatSet,
+    backend: Rc<RefCell<WinitGraphicsBackend<GlesRenderer>>>,
+}
+
+impl WinitDmabuf {
+    fn new(
+        state: &MindeState,
+        backend: &Rc<RefCell<WinitGraphicsBackend<GlesRenderer>>>,
+    ) -> Option<Self> {
+        let mut graphics = backend.borrow_mut();
+        let renderer = graphics.renderer();
+        let device = EGLDevice::device_for_display(renderer.egl_context().display()).ok()?;
+        if device.is_software() {
+            return None;
+        }
+        let node = device.try_get_render_node().ok()??;
+        if node.ty() != NodeType::Render {
+            return None;
+        }
+        let targets = Bind::<Dmabuf>::supported_formats(renderer)?;
+        targets.iter().next()?;
+        let protocol =
+            crate::udev::dmabuf_global(&state.display_handle, node, renderer.dmabuf_formats())?;
+        tracing::info!(%node, "nested DMA-BUF import and capture enabled");
+        Some(Self {
+            protocol,
+            node,
+            targets,
+            backend: backend.clone(),
+        })
+    }
+
+    pub(crate) fn import(&self, dma: &Dmabuf) -> bool {
+        self.backend
+            .try_borrow_mut()
+            .is_ok_and(|mut backend| backend.renderer().import_dmabuf(dma, None).is_ok())
+    }
+}
 
 /// Backend hook for `MindeState::apply_output_configuration` under winit.
 /// The host window fixes the output size, so a differing mode is refused;
@@ -84,6 +132,20 @@ impl RedrawPacing {
         self.pending.set(false);
         self.last_redraw.set(Instant::now());
     }
+
+    fn service(&self, state: &mut MindeState, backend: &mut WinitGraphicsBackend<GlesRenderer>) {
+        // Decide at the deadline, so a client commit, lock or indicator
+        // change can promote a capture wakeup to a full repaint. Host
+        // Redraw events themselves always render the desktop.
+        if !state.winit_display_pending
+            && let Some((output, _)) = state.winit_redraw_ping.clone()
+            && state.capture_windows_offscreen(backend.renderer(), &output)
+        {
+            self.redrawn(&state.handle);
+        } else {
+            backend.window().request_redraw();
+        }
+    }
 }
 
 pub fn init_winit(
@@ -130,6 +192,12 @@ pub fn init_winit(
     // renderer inside an input/commit callback. A pending redraw coalesces
     // bursts; pacing also bounds clients that commit undamaged frames.
     let backend = Rc::new(RefCell::new(backend));
+    if std::env::var("MINDE_WINIT_DMABUF").as_deref() == Ok("1") {
+        state.winit_dmabuf = Some(
+            WinitDmabuf::new(state, &backend)
+                .ok_or("nested DMA-BUF requested without a usable EGL render node")?,
+        );
+    }
     let pacing = Rc::new(RedrawPacing::new());
     let interval = Duration::from_nanos(1_000_000_000 / 60);
     let (ping, source) = make_ping()?;
@@ -144,17 +212,18 @@ pub fn init_winit(
             }
             let deadline = requested.last_redraw.get() + interval;
             if deadline <= Instant::now() {
-                redraw_backend.borrow().window().request_redraw();
+                requested.service(state, &mut redraw_backend.borrow_mut());
             } else {
                 let backend = redraw_backend.clone();
                 let fired = requested.clone();
-                match state
-                    .handle
-                    .insert_source(Timer::from_deadline(deadline), move |_, _, _| {
+                match state.handle.insert_source(
+                    Timer::from_deadline(deadline),
+                    move |_, _, state| {
                         fired.timer.take();
-                        backend.borrow().window().request_redraw();
+                        fired.service(state, &mut backend.borrow_mut());
                         TimeoutAction::Drop
-                    }) {
+                    },
+                ) {
                     Ok(token) => requested.timer.set(Some(token)),
                     // Keep a failed timer registration from stranding the scene.
                     Err(_) => redraw_backend.borrow().window().request_redraw(),
@@ -175,6 +244,7 @@ pub fn init_winit(
                 .then(|| crate::timing::Measurement::start(crate::timing::Probe::Render));
             let mut backend = backend.borrow_mut();
             if matches!(&event, WinitEvent::Redraw) {
+                state.winit_display_pending = false;
                 pacing.redrawn(&state.handle);
             }
             match event {
@@ -456,7 +526,8 @@ fn render_frame(
         .for_output(output)
         .iter()
         .any(|c| c.draw_cursor && c.origin == (0, 0).into());
-    let elements;
+    let mut elements;
+    let shown;
     let damage = {
         let (renderer, mut framebuffer, age) = bind_window(backend, same && supports_age)?;
         elements = desktop.elements(
@@ -464,6 +535,11 @@ fn render_frame(
             None,
             capture_cursor.then_some((&mut state.cursor_state, state.pointer_location)),
             border_buffers,
+        );
+        shown = desktop.show_indicator(
+            &mut elements,
+            &mut *renderer,
+            state.window_sources.indicator.as_ref(),
         );
         damage
             .tracker
@@ -485,6 +561,7 @@ fn render_frame(
             .map_err(|error| ("submit", error))?;
     }
 
+    elements.remove_indicator(shown);
     // Update shared capture images and satisfy queued buffers for this output.
     if !state.pending_captures.for_output(output).is_empty() {
         let time = Clock::<Monotonic>::new().now();

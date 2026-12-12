@@ -38,6 +38,7 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl query state --json
        mindectl subscribe --json
        mindectl subscribe --events
+       mindectl doctor screencast
        mindectl report --output DIRECTORY
 
 For buttons, fields and menus inside an application, start with mindectl a11y --help.
@@ -567,6 +568,7 @@ impl Client<'_> {
                 [_, "--json"] => self.delegate_all(),
                 _ => self.usage(false),
             },
+            "doctor" if words == ["doctor", "screencast"] => self.delegate_all(),
             "report" => {
                 if words.len() == 3 && words[1] == "--output" {
                     self.delegate_all()

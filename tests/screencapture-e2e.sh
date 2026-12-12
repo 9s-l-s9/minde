@@ -40,6 +40,8 @@ nested_wayland timeout 20 "$NESTED_PROTOCOL_CLIENT" capture-clock >"$OUT/capture
 }
 cat "$OUT/capture-clock.log"
 
+nested_wayland timeout 30 "$NESTED_PROTOCOL_CLIENT" capture-window
+
 nested_wayland timeout 30 "$NESTED_PROTOCOL_CLIENT" capture-damage >"$OUT/capture-damage.log" 2>&1 || {
     cat "$OUT/capture-damage.log" >&2
     exit 1

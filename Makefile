@@ -44,7 +44,7 @@ SCHEME_TESTS := \
 	tests/event-stream-test.scm \
 	tests/api-introspect-test.scm
 
-.PHONY: compile-scheme bench-scheme check check-tools check-rust check-cli check-control check-control-e2e check-scheme check-api check-config check-keymaps check-foundation check-ui check-static check-e2e check-stress check-soak \
+.PHONY: compile-scheme bench-scheme check check-tools check-rust check-cli check-control check-control-e2e check-scheme check-api check-config check-keymaps check-foundation check-ui check-static check-screencast check-e2e check-stress check-soak \
 	check-apps check-apps-all check-apps-core check-apps-toolkits check-apps-desktop check-apps-layer check-apps-strict check-docs check-package check-all check-hardware demos \
 	docs check-generated-docs check-demos check-foundation-package check-ui-package \
 	release-archives check-release-archives release clean-test-output
@@ -140,6 +140,9 @@ check-ui: compile-scheme
 		$(GUILE) tests/ui-prompt-test.scm
 	env -u DISPLAY -u WAYLAND_DISPLAY \
 		$(GUILE) tests/menu-test.scm
+
+check-screencast:
+	sh tests/screencast-e2e.sh
 
 check-e2e:
 	@command -v Xvfb >/dev/null 2>&1 || { \

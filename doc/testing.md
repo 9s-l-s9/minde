@@ -62,6 +62,7 @@ Every target below is declared `.PHONY` in `Makefile`. Run
 | `make check-keymaps` | - |
 | `make check-foundation` | - |
 | `make check-ui` | - |
+| `make check-screencast` | - |
 | `make check-e2e` | - |
 | `make check-stress` | - |
 | `make check-apps` | - |

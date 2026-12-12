@@ -203,6 +203,7 @@ impl MindeState {
     /// A window's title/app-id changed. Called from map and
     /// `report_title_if_changed`.
     pub fn foreign_toplevel_title(&mut self, id: u64, title: &str, app_id: &str) {
+        self.window_sources.rename(id, title, app_id);
         let Some(entry) = self.foreign_toplevel.toplevels.get_mut(&id) else {
             return;
         };

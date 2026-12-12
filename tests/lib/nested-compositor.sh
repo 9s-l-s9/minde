@@ -3,7 +3,7 @@
 # Shared nested-compositor lifecycle used by application and soak scenarios.
 
 # Ownership belongs to this driver, never to an inherited shell environment.
-NESTED_WM_PID='' NESTED_XVFB_PID='' NESTED_RT='' NESTED_WAYLAND_DISPLAY=''
+NESTED_WM_PID='' NESTED_XVFB_PID='' NESTED_HOST_PID='' NESTED_RT='' NESTED_WAYLAND_DISPLAY=''
 NESTED_OUT_AUTOMATIC='' NESTED_OUT_KEEP='' NESTED_CLEANUP=nested_stop
 
 nested_install_cleanup() {
@@ -60,8 +60,8 @@ nested_locker_unavailable() {
 }
 
 nested_stop() {
-    set -- "${NESTED_WM_PID:-}" "${NESTED_XVFB_PID:-}"
-    NESTED_WM_PID='' NESTED_XVFB_PID=''
+    set -- "${NESTED_WM_PID:-}" "${NESTED_XVFB_PID:-}" "${NESTED_HOST_PID:-}"
+    NESTED_WM_PID='' NESTED_XVFB_PID='' NESTED_HOST_PID=''
     for nested_pid do
         if [ -n "$nested_pid" ]; then
             kill "$nested_pid" 2>/dev/null || true
@@ -75,10 +75,14 @@ nested_stop() {
 }
 
 nested_start_xvfb() {
+    nested_start_xserver Xvfb "$NESTED_DISPLAY" -screen 0 1280x800x24
+}
+
+nested_start_xserver() {
     # Only our server can acknowledge readiness through this descriptor.
     # A socket probe could instead reach an existing server on a busy display.
     : >"$NESTED_OUT/xvfb-ready" || return 1
-    Xvfb "$NESTED_DISPLAY" -displayfd 3 -screen 0 1280x800x24 \
+    "$@" -displayfd 3 \
         3>"$NESTED_OUT/xvfb-ready" >"$NESTED_OUT/xvfb.log" 2>&1 &
     NESTED_XVFB_PID=$!
     nested_attempt=0
@@ -113,16 +117,21 @@ nested_start() {
             return 127
         }
     fi
-    command -v Xvfb >/dev/null 2>&1 || {
-        echo "error: Xvfb is required; add xorg-server" >&2
-        return 127
-    }
     command -v jq >/dev/null 2>&1 || {
         echo "error: jq is required for structured scenario assertions" >&2
         return 127
     }
 
-    nested_start_xvfb || return 1
+    if [ -n "${3:-}" ]; then
+        . tests/lib/nested-gpu.sh
+        nested_start_gpu "$3" || return 1
+    else
+        command -v Xvfb >/dev/null 2>&1 || {
+            echo "error: Xvfb is required; add xorg-server" >&2
+            return 127
+        }
+        nested_start_xvfb || return 1
+    fi
 
     export DISPLAY="$NESTED_DISPLAY"
     export XDG_RUNTIME_DIR="$NESTED_RT"

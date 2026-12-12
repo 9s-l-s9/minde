@@ -47,13 +47,15 @@ stop)
     wait() { printf '%s\n' "$*" >>"$scratch/waits"; }
     NESTED_WM_PID=111
     NESTED_XVFB_PID=222
+    NESTED_HOST_PID=333
     NESTED_RT=$(mktemp -d "$scratch/runtime.XXXXXX")
     old_runtime=$NESTED_RT
     nested_stop
     nested_stop
-    [ "$(wc -l <"$scratch/signals")" -eq 2 ] || fail 'teardown signals retired PIDs again'
-    [ "$(wc -l <"$scratch/waits")" -eq 2 ] || fail 'teardown waits on retired PIDs again'
-    [ -z "$NESTED_WM_PID$NESTED_XVFB_PID$NESTED_RT" ] || fail 'teardown retains owned resources'
+    printf '111\n222\n333\n' >"$scratch/order"
+    cmp "$scratch/order" "$scratch/signals" || fail 'incorrect teardown signals'
+    cmp "$scratch/order" "$scratch/waits" || fail 'incorrect teardown waits'
+    [ -z "$NESTED_WM_PID$NESTED_XVFB_PID$NESTED_HOST_PID$NESTED_RT" ] || fail 'teardown retains owned resources'
     [ ! -d "$old_runtime" ] || fail 'runtime directory survived teardown'
     ;;
 output)

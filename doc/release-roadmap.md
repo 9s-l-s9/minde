@@ -100,8 +100,8 @@ Known follow-ups:
 
 `ext-image-copy-capture-v1` + `ext-image-capture-source-v1` are wired on
 both backends (`src/handlers/screencopy.rs`): shm capture everywhere and
-GPU copies into client dmabufs on udev; output capture only, with no cursor
-sessions or toplevel sources advertised. Captures are queued and satisfied
+GPU copies into client dmabufs on udev; output and isolated toplevel sources with embedded
+cursor support. A frame presentation follows one selected leaf. Captures are queued and satisfied
 after a real composited frame. Matching output, cursor and region requests
 share a cached image. Persistent damage tracking avoids unchanged drawing
 and limits shm readback to the changed area. Client buffer repair is tracked
@@ -116,10 +116,9 @@ gate (`tests/screencapture-e2e.sh`, part of `make check-e2e`) validates
 format, dimensions against the queried output mode, and non-flat content,
 and proves a bounded `wf-recorder` recording nested.
 
-Portal status: `xdg-desktop-portal-wlr` bridges `wlr-screencopy` to
-PipeWire for browser screen sharing, the same approach sway and river
-use. The longer-term path is a portal backend speaking
-`ext-image-copy-capture-v1`.
+The 0.8.2 wlr portal backend prefers ext-image-copy-capture and supports
+individual toplevels. Run `make check-screencast` on a private session bus
+and follow the [screen sharing procedure](screen-sharing.md) on hardware.
 
 ## 1.0 acceptance gates
 

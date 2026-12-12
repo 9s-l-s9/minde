@@ -359,11 +359,14 @@ This inventory enumerates the live exports of the public modules. It currently c
 | `set-head-mode!` | `(mode)` | `output` | Select per-head or spanning frame trees. | `non-visual` |
 | `set-window-floating!` | `(window enabled)` | `control` | Set floating state; focus the target when changing it. | `non-visual` |
 | `set-window-fullscreen!` | `(window enabled)` | `control` | Set fullscreen in the target's group; enabling a changed state focuses the target. | `non-visual` |
+| `share-frame!` | `()` | `frame` | Offer this frame and its future window changes in the screen sharing picker. | `non-visual` |
 | `show-frame-labels!` | `()` | `frame` | Show frame labels briefly. | `non-visual` |
 | `show-windows!` | `()` | `window` | Show the group window list. | `non-visual` |
 | `split-frame!` | `(group head frame direction)` | `control` | Split an explicitly selected manual frame. | `non-visual` |
 | `split-frame-horizontal!` | `()` | `frame` | Split the frame into columns. | `frame-split-horizontal` |
 | `split-frame-vertical!` | `()` | `frame` | Split the frame into rows. | `frame-split-vertical` |
+| `stop-sharing!` | `()` | `frame` | Stop active image-copy sessions and withdraw the frame presentation. | `non-visual` |
+| `stop-sharing-frame!` | `()` | `frame` | Stop sharing the frame and remove its presentation from the picker. | `non-visual` |
 | `suspend!` | `()` | `session` | Suspend after the session locks. | `non-visual` |
 | `switch-group!` | `(group)` | `control` | Switch to an existing group, ignoring surrounding whitespace. Returns its stored name. | `non-visual` |
 | `switch-to-last-group!` | `()` | `group` | Return to the last focused group. | `group-last` |

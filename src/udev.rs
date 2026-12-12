@@ -56,7 +56,7 @@ use smithay::{
     backend::{
         SwapBuffersError,
         allocator::{
-            Fourcc,
+            Fourcc, Modifier,
             format::FormatSet,
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
@@ -150,6 +150,29 @@ const SUPPORTED_FORMATS: &[Fourcc] = &[
     Fourcc::Abgr8888,
     Fourcc::Argb8888,
 ];
+
+/// Capture scenes are ARGB8888. Keep the four compatible 8-bit RGB
+/// layouts in a stable order across streams and size changes. EGL's list
+/// can also include 10-bit textures that fail as blit targets (XB30 on
+/// Intel Skylake). This does not limit scanout or client imports.
+fn capture_formats(targets: &FormatSet) -> Vec<(Fourcc, Vec<Modifier>)> {
+    [
+        Fourcc::Argb8888,
+        Fourcc::Abgr8888,
+        Fourcc::Xrgb8888,
+        Fourcc::Xbgr8888,
+    ]
+    .into_iter()
+    .filter_map(|code| {
+        let modifiers: Vec<_> = targets
+            .iter()
+            .filter(|f| f.code == code)
+            .map(|f| f.modifier)
+            .collect();
+        (!modifiers.is_empty()).then_some((code, modifiers))
+    })
+    .collect()
+}
 
 enum RedrawTargets<'a> {
     All,
@@ -517,6 +540,9 @@ impl DrmSyncobjHandler for MindeState {
 
 impl DmabufHandler for MindeState {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
+        if let Some(nested) = &mut self.winit_dmabuf {
+            return &mut nested.protocol.0;
+        }
         &mut self
             .udev_data
             .as_mut()
@@ -533,14 +559,19 @@ impl DmabufHandler for MindeState {
         dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: ImportNotifier,
     ) {
-        let udev = self.udev_data.as_mut().unwrap();
-        if udev
-            .gpus
-            .single_renderer(&udev.primary_gpu)
-            .and_then(|mut renderer| renderer.import_dmabuf(&dmabuf, None))
-            .is_ok()
-        {
-            dmabuf.set_node(udev.primary_gpu);
+        let imported = if let Some(nested) = &self.winit_dmabuf {
+            nested.import(&dmabuf).then_some(nested.node)
+        } else {
+            self.udev_data.as_mut().and_then(|udev| {
+                udev.gpus
+                    .single_renderer(&udev.primary_gpu)
+                    .and_then(|mut renderer| renderer.import_dmabuf(&dmabuf, None))
+                    .is_ok()
+                    .then_some(udev.primary_gpu)
+            })
+        };
+        if let Some(node) = imported {
+            dmabuf.set_node(node);
             let _ = notifier.successful::<MindeState>();
         } else {
             notifier.failed();
@@ -791,20 +822,25 @@ fn setup_dmabuf_global(state: &mut MindeState) {
     let Ok(renderer) = udev.gpus.single_renderer(&udev.primary_gpu) else {
         return;
     };
-    let dmabuf_formats = renderer.dmabuf_formats();
-    let Some(default_feedback) =
-        DmabufFeedbackBuilder::new(udev.primary_gpu.dev_id(), dmabuf_formats)
-            .build()
-            .ok()
-    else {
-        return;
-    };
-    let mut dmabuf_state = DmabufState::new();
-    let global = dmabuf_state.create_global_with_default_feedback::<MindeState>(
+    udev.dmabuf_state = dmabuf_global(
         &state.display_handle,
-        &default_feedback,
+        udev.primary_gpu,
+        renderer.dmabuf_formats(),
     );
-    udev.dmabuf_state = Some((dmabuf_state, global));
+}
+
+pub(crate) fn dmabuf_global(
+    dh: &smithay::reexports::wayland_server::DisplayHandle,
+    node: DrmNode,
+    formats: FormatSet,
+) -> Option<(DmabufState, DmabufGlobal)> {
+    let default_feedback = DmabufFeedbackBuilder::new(node.dev_id(), formats)
+        .build()
+        .ok()?;
+    let mut dmabuf_state = DmabufState::new();
+    let global =
+        dmabuf_state.create_global_with_default_feedback::<MindeState>(dh, &default_feedback);
+    Some((dmabuf_state, global))
 }
 
 fn device_added(state: &mut MindeState, node: DrmNode, path: &Path) -> Result<(), DeviceAddError> {
@@ -1949,6 +1985,7 @@ impl MindeState {
                 }
             };
             if wake {
+                self.winit_display_pending = true;
                 ping.ping();
             }
         }
@@ -2033,33 +2070,37 @@ impl MindeState {
 
     /// wlr advertises a single fixed format when the primary renderer is available.
     pub(crate) fn dmabuf_capture_available(&mut self) -> bool {
+        if let Some(nested) = &self.winit_dmabuf {
+            return nested.targets.iter().any(|f| f.code == Fourcc::Xrgb8888);
+        }
         self.udev_data
             .as_mut()
             .is_some_and(|udev| udev.gpus.single_renderer(&udev.primary_gpu).is_ok())
     }
 
     /// Dmabuf capture constraints for `ext-image-copy-capture-v1`: the
-    /// primary render node plus its supported format/modifier pairs. Offered
-    /// so a future zero-copy screen-cast path can allocate GPU buffers; shm
-    /// capture (grim) needs none of this. `None` if no renderer is available.
+    /// selected render node plus its supported format/modifier pairs.
     pub(crate) fn dmabuf_capture_constraints(
         &mut self,
     ) -> Option<smithay::wayland::image_copy_capture::DmabufConstraints> {
-        let udev = self.udev_data.as_mut()?;
-        let node = udev.primary_gpu;
-        let renderer = udev.gpus.single_renderer(&node).ok()?;
-        let mut grouped: HashMap<Fourcc, Vec<smithay::backend::allocator::Modifier>> =
-            HashMap::new();
-        for format in renderer.dmabuf_formats().iter() {
-            grouped
-                .entry(format.code)
-                .or_default()
-                .push(format.modifier);
+        // Capture writes a framebuffer. Importable textures can include
+        // external-only formats which cannot be bound as render targets.
+        let (node, formats) = if let Some(nested) = &self.winit_dmabuf {
+            (nested.node, nested.targets.clone())
+        } else {
+            let udev = self.udev_data.as_mut()?;
+            let node = udev.primary_gpu;
+            let renderer = udev.gpus.single_renderer(&node).ok()?;
+            let formats = smithay::backend::renderer::Bind::<
+                smithay::backend::allocator::dmabuf::Dmabuf,
+            >::supported_formats(&renderer)?;
+            (node, formats)
+        };
+        let formats = capture_formats(&formats);
+        if formats.is_empty() {
+            return None;
         }
-        Some(smithay::wayland::image_copy_capture::DmabufConstraints {
-            node,
-            formats: grouped.into_iter().collect(),
-        })
+        Some(smithay::wayland::image_copy_capture::DmabufConstraints { node, formats })
     }
 
     /// Forced repaint (session resume): whatever the loop was doing is
@@ -2661,11 +2702,16 @@ impl MindeState {
             border_color: self.border_color,
             appearance: &self.appearance,
         };
-        let elements = desktop.elements(
+        let mut elements = desktop.elements(
             &mut renderer,
             None,
             Some((&mut self.cursor_state, self.pointer_location)),
             &mut output_surface.border_buffers,
+        );
+        let shown = desktop.show_indicator(
+            &mut elements,
+            &mut renderer,
+            self.window_sources.indicator.as_ref(),
         );
 
         let render_result = output_surface
@@ -2750,6 +2796,7 @@ impl MindeState {
         // A translated capture assembles layers again. Release the RefCell
         // guard before dispatching it.
         drop(layer_map);
+        elements.remove_indicator(shown);
         if !self.pending_captures.for_output(&output).is_empty() {
             let time = Clock::<Monotonic>::new().now();
             crate::handlers::screencopy::satisfy_output_captures(
@@ -2781,6 +2828,37 @@ mod scheduler_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_targets_preserve_modifiers_and_prefer_compatible_formats() {
+        use smithay::backend::allocator::Format;
+        let targets = [
+            Format {
+                code: Fourcc::Xbgr2101010,
+                modifier: Modifier::Linear,
+            },
+            Format {
+                code: Fourcc::Xrgb8888,
+                modifier: Modifier::Linear,
+            },
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Invalid,
+            },
+        ];
+        assert!(capture_formats(&targets[..1].iter().copied().collect()).is_empty());
+        assert_eq!(
+            capture_formats(&targets.into_iter().collect()),
+            [
+                (Fourcc::Argb8888, vec![Modifier::Linear, Modifier::Invalid]),
+                (Fourcc::Xrgb8888, vec![Modifier::Linear]),
+            ]
+        );
+    }
 
     pub(super) fn monitor() -> Output {
         Output::new(

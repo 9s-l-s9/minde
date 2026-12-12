@@ -14,6 +14,8 @@ mod layer;
 mod lock;
 mod outputs;
 mod popup;
+#[path = "../../../src/portal.rs"]
+mod portal;
 mod render;
 mod scene;
 mod selection;
@@ -52,6 +54,15 @@ fn main() {
         Some("scene-cursor") => scene::cursor(),
         Some("virtual-pointer") => virtual_pointer::run(),
         Some("virtual-pointer-errors") => virtual_pointer::errors(),
+        Some("portal-publish") => {
+            let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+            assert_eq!(std::env::var("MINDE_PRIVATE_PORTAL_TEST").unwrap(), runtime);
+            assert!(portal::publish(
+                &std::env::var_os("WAYLAND_DISPLAY").unwrap()
+            ));
+        }
+        Some("portal-pattern") => capture::portal_pattern(),
+        Some("capture-window") => capture::windows(),
         Some("capture-clock") => capture::clock(),
         Some("capture-damage") => capture::damage::run(),
         Some("capture-lifecycle") => capture::run(&args[1..]),

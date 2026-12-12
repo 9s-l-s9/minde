@@ -267,6 +267,7 @@ applicable release checks rather than treating their absence as a pass.
   the result and verify changing frames, dimensions and clean termination.
   On X1 and T450s, retain the [capture timing comparison](performance.md#reference-laptop-capture-comparison)
   with and without recording for issue #155.
+- Follow the [screen sharing matrix](screen-sharing.md) for window and frame isolation.
 - Share an output from a browser through `xdg-desktop-portal-wlr` and
   PipeWire. Verify the remote view updates and that stopping sharing ends the
   stream. See [capture and portal status](release-roadmap.md#screen-capture-and-desktop-portal).
