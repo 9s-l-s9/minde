@@ -30,7 +30,7 @@ nested_start_gpu() {
             return $?
         done
         gpu_attempt=$((gpu_attempt+1))
-        [ "$gpu_attempt" -lt 50 ] || return 1
+        [ "$gpu_attempt" -lt 150 ] || return 1
         sleep .1
     done
 }

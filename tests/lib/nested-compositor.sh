@@ -95,7 +95,10 @@ nested_start_xserver() {
             return 0
         fi
         nested_attempt=$((nested_attempt + 1))
-        [ "$nested_attempt" -le 20 ] || return 1
+        # Xwayland can wait for the headless host to finish EGL setup
+        # after its Wayland socket already exists. Still require our
+        # own server's displayfd acknowledgement on every run.
+        [ "$nested_attempt" -le 150 ] || return 1
         sleep 0.1
     done
 }

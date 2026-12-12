@@ -13,10 +13,10 @@ if [ "${1:-}" = --private ]; then
     [ "$XDG_RUNTIME_DIR" = "$MINDE_PRIVATE_PORTAL_TEST" ]
     export WAYLAND_DISPLAY="$TEST_SOCKET" NESTED_WAYLAND_DISPLAY="$TEST_SOCKET" XDG_CURRENT_DESKTOP=minde:wlroots
     "$NESTED_PROTOCOL_CLIENT" portal-publish
-    broker='' client='' browser=''
+    broker='' client='' browser='' picker=''
     # shellcheck disable=SC2317 # EXIT trap
     cleanup() {
-        for pid in "$browser" "$client" "$broker"; do
+        for pid in "$picker" "$browser" "$client" "$broker"; do
             [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
         done
         wait || true
@@ -45,10 +45,42 @@ if [ "${1:-}" = --private ]; then
     fi
     export G_DEBUG=fatal-criticals
     : >"$XDG_RUNTIME_DIR/source"
+    # Fuzzel may still be loading fonts when the first request arrives.
+    # Wait for this chooser's keyboard focus before sending any input.
+    picker_input() {
+        : >"$XDG_RUNTIME_DIR/fuzzel.log"
+        (
+            tries=0
+            until grep -Eq 'wl_keyboard[@#][0-9]+\.enter\(' "$XDG_RUNTIME_DIR/fuzzel.log"; do
+                tries=$((tries+1))
+                if [ "$tries" -ge 100 ]; then
+                    echo "Fuzzel did not receive keyboard focus" >&2
+                    tail -n 10 "$XDG_RUNTIME_DIR/fuzzel.log" >&2
+                    exit 1
+                fi
+                sleep .05
+            done
+            if [ -z "$1" ]; then
+                wtype -k Escape
+            else
+                wtype "$1"
+                sleep .3
+                wtype -k Return
+            fi
+        ) &
+        picker=$!
+    }
+    wait_picker() {
+        if [ -n "$picker" ]; then
+            wait "$picker"
+            picker=''
+        fi
+    }
     if [ "$MINDE_PORTAL_PICKER" = fuzzel ]; then
-        (sleep 1; wtype -k Escape) &
+        picker_input ""
     fi
     timeout 15 "$TEST_LOG/receiver" cancel
+    wait_picker
     # Allow the portal to unpublish the stream asynchronously. Test browser
     # release before terminating the browser, which could hide leaked tracks.
     wait_video_closed() {
@@ -74,13 +106,14 @@ if [ "${1:-}" = --private ]; then
                     *pattern*) search=pattern ;;
                     *) search="Minde Frame" ;;
                 esac
-                (sleep 1; wtype "$search"; sleep .3; wtype -k Return) &
+                picker_input "$search"
             fi
             case $match in
                 *Frame*) timeout "$((20 + 10 * ${MINDE_PORTAL_RESIZES:-1}))" \
                     "$TEST_LOG/receiver" frame "$pattern" "$slide" ;;
                 *) timeout 15 "$TEST_LOG/receiver" "$type" ;;
             esac
+            wait_picker
             wait_video_closed
         done
         cycle=$((cycle + 1))
@@ -320,7 +353,7 @@ case $MINDE_PORTAL_PICKER in
             echo "Run the interactive picker separately from client tests" >&2
             exit 2
         fi
-        chooser="fuzzel --dmenu --only-match --no-run-if-empty --prompt 'Freigabe > '"
+        chooser="WAYLAND_DEBUG=client fuzzel --dmenu --only-match --no-run-if-empty --prompt 'Freigabe > ' 2>\"\$XDG_RUNTIME_DIR/fuzzel.log\""
         ;;
     *) echo "Unsupported MINDE_PORTAL_PICKER" >&2; exit 2 ;;
 esac
