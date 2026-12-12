@@ -9,6 +9,11 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- Screen sharing through the wlr portal now offers individual windows.
+  Use `share-frame!` for a presentation that follows one frame, and
+  `stop-sharing!` to end active ext captures. Locking ends these sessions.
+  See [screen sharing](doc/screen-sharing.md) and `mindectl doctor screencast`.
+
 - `wm-button-press`, `wm-button-release` and `wm-drag` complete the synthetic
   pointer API. `(wm-drag x1 y1 x2 y2 [steps])` presses the left button at the
   start, sends paced intermediate motion events (default 10) and releases at

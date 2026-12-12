@@ -26,6 +26,7 @@ pub struct CaptureHistory(Arc<Mutex<Option<Stamp>>>);
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Key {
+    pub content: Option<ContentKey>,
     pub output: Output,
     pub geometry: CaptureGeometry,
     pub output_geo: Rectangle<i32, Logical>,
@@ -384,6 +385,12 @@ impl Scene {
                 return FillOutcome::UnsupportedBuffer;
             }
             self.copy_dma(renderer, &mut dma.clone(), &repair.rects)
+                .inspect(|_| {
+                    if !repair.rects.is_empty() {
+                        tracing::trace!(target: "minde::capture_transfer", size = ?self.key.size,
+                        format = ?dma.format(), "DMA-BUF blit");
+                    }
+                })
         } else {
             // Read immutable buffer metadata once, outside the GPU readback.
             // Only the destination write below needs to map the pool again.
@@ -742,6 +749,7 @@ mod tests {
             },
         );
         Key {
+            content: None,
             geometry: capture_geometry(&output),
             output,
             output_geo: Rectangle::from_size((w, h).into()),

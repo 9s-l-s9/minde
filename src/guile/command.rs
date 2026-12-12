@@ -17,6 +17,12 @@ pub enum WmCommand {
         id: u64,
     },
     ClearFocus,
+    PresentFrame {
+        start: bool,
+        selected: Option<u64>,
+    },
+    WithdrawFrame,
+    StopSharing,
     Close {
         id: u64,
     },
@@ -170,6 +176,9 @@ impl WmCommand {
         match self {
             Self::Place { .. } => "Place",
             Self::Focus { .. } => "Focus",
+            Self::PresentFrame { .. } => "PresentFrame",
+            Self::WithdrawFrame => "WithdrawFrame",
+            Self::StopSharing => "StopSharing",
             Self::ClearFocus => "ClearFocus",
             Self::Close { .. } => "Close",
             Self::FocusRect { .. } => "FocusRect",

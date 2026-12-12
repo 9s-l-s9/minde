@@ -36,7 +36,40 @@
 ;; Publish the versioned status document after every policy synchronization.
 ;; publish-status! suppresses unchanged states and keeps the historical
 ;; one-line file updated for existing eww configurations.
-(set-sync-hook! publish-status!)
+;; The leaf record is the identity. Never follow a frame number, a rectangle,
+;; the current focus, or a new group which happens to reuse the same name.
+(define %presented-frame #f)
+
+(define (stop-sharing-frame!)
+  "Withdraw the frame from the portal picker and terminate its streams."
+  (set! %presented-frame #f)
+  (rust-call 'wm-present-frame))
+
+(define (stop-sharing!)
+  "Stop current ext capture sessions and withdraw the presentation."
+  (set! %presented-frame #f)
+  (rust-call 'wm-stop-sharing))
+
+(define (share-frame!)
+  "Offer the selected frame in the portal picker, following its window changes."
+  (let ((frame (current-frame)))
+    (and (not (rust-call-if-bound 'wm-session-locked?))
+         (rust-call 'wm-present-frame #t (frame-current-window frame))
+         (begin
+           (set! %presented-frame (cons (current-group) frame))
+           (echo "Select Minde Frame (live) to share this frame and future window changes")
+           #t))))
+
+(define (sync-presentation!)
+  (when %presented-frame
+    (let ((group (car %presented-frame)) (leaf (cdr %presented-frame)))
+      (if (and ((@@ (minde groups) resolve-target) group)
+               (any (lambda (tree) (memq leaf (frame-leaves tree)))
+                    (group-all-trees group)))
+          (rust-call 'wm-present-frame #f (frame-current-window leaf))
+          (stop-sharing-frame!)))))
+
+(set-sync-hook! (lambda () (sync-presentation!) (publish-status!)))
 
 (define (call-with-scheme-backtrace context thunk handler)
   "Runs THUNK and logs a Guile backtrace before invoking HANDLER on error."
@@ -1066,6 +1099,12 @@ refresh)."
 ;; set the title only after mapping). After load-placement-rules!, which
 ;; replaces the rule list wholesale.
 (add-placement-rule! #:title "Picture-in-Picture" #:float? #t)
+;; Chromium creates a separate, app-id-less stop bar. Keep it out of the
+;; presented frame so it cannot replace the shared application. Legacy
+;; matchers check title substrings only for windows with no app-id.
+(for-each (lambda (title) (add-placement-rule! title #:float? #t))
+          '(" is sharing a window." " is sharing your screen."
+            " gibt ein Fenster frei." " gibt Ihren Bildschirm frei."))
 
 ;; ---------------------------------------------------------------------
 ;; Keys & help parity (StumpWM parity)

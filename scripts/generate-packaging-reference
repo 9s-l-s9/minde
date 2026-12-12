@@ -211,21 +211,10 @@ session_desktop_exec=$(sed -n 's/^Exec=//p' guix.scm)
         echo "\`ext-image-copy-capture-v1\`) is the reference screenshot client."
     fi
     echo
-    echo "**Portal-based screen sharing is now expected to work, pending"
-    echo "owner hardware verification.** minde serves the legacy"
-    echo "\`wlr-screencopy-unstable-v1\` (v3) protocol alongside"
-    echo "\`ext-image-copy-capture-v1\`, so the screen-cast portal backend"
-    echo "packaged in Guix, \`xdg-desktop-portal-wlr\` (0.8.2) -- which speaks"
-    echo "\`wlr-screencopy\` only -- can now capture minde's outputs, which"
-    echo "is the path browser screen sharing uses. \`wf-recorder\`, another"
-    echo "pure \`wlr-screencopy\` client, is exercised by the nested e2e gate."
-    echo "The portal path itself has been wired but not yet verified on real"
-    echo "hardware/PipeWire; a portal backend speaking"
-    echo "\`ext-image-copy-capture-v1\` directly (such as"
-    echo "\`xdg-desktop-portal-luminous\`) remains an alternative but is not"
-    echo "currently packaged in Guix. See"
-    echo "[\`../release-roadmap.md\`](../release-roadmap.md#screen-capture-and-desktop-portal)"
-    echo "for the tracked follow-up."
+    echo "The 0.8.2 wlr portal backend prefers ext-image-copy-capture for"
+    echo "outputs and individual windows. The standalone session publishes"
+    echo "its Wayland socket to D-Bus before application startup."
+    echo "See [screen sharing](../screen-sharing.md) for setup and testing."
     echo
 
     echo "## Support boundary"

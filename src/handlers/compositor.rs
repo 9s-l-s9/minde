@@ -221,6 +221,9 @@ impl CompositorHandler for MindeState {
             self.special_surface_outputs(&root, role)
                 .unwrap_or_else(|| output.into_iter().collect())
         };
+        if let Some(window) = &window {
+            self.captured_commit(window);
+        }
         if outputs.is_empty()
             && let Some(window) = &window
         {

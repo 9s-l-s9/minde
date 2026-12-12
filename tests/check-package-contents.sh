@@ -31,8 +31,17 @@ if printf '%s\n' "$closure" | grep -Ei -- '-(python|pygobject|at-spi2-core)'; th
     fail "unexpected accessibility or interpreter dependency in the runtime closure"
 fi
 
+# Winit loads the X11 libraries dynamically. A transitive dependency alone
+# would not put them on the compositor's search path.
+references=$(guix gc --references "$out")
+for library in libx11 libxcb libxi libxcursor libxrandr; do
+    printf '%s\n' "$references" | grep -Eq -- "-$library-[0-9]" ||
+        fail "missing direct reference to $library for the nested backend"
+done
+
 for file in \
     share/wayland-sessions/minde.desktop \
+    share/xdg-desktop-portal/minde-portals.conf \
     share/minde/default-config.scm \
     share/minde/scheme/init.scm \
     share/guile/site/3.0/minde/foundation/geometry.scm \
@@ -42,6 +51,7 @@ for file in \
     share/guile/site/3.0/minde/control-json.scm \
     share/guile/site/3.0/minde/keysyms.scm \
     share/doc/minde/doc/agent-control.md \
+    share/doc/minde/doc/screen-sharing.md \
     share/doc/minde/README.md \
     share/doc/minde/CHANGELOG.md \
     share/doc/minde/COPYING \
@@ -49,6 +59,12 @@ for file in \
     share/doc/minde/LICENSES/MIT.txt \
     share/doc/minde/doc/generated/manual.html; do
     [ -s "$out/$file" ] || fail "missing $file"
+done
+
+for interface in ScreenCast Screenshot; do
+    grep -Fxq "org.freedesktop.impl.portal.$interface=wlr" \
+        "$out/share/xdg-desktop-portal/minde-portals.conf" ||
+        fail "missing wlr routing for $interface"
 done
 
 actual=$("$out/bin/minde" --version)

@@ -493,6 +493,8 @@ pub struct MindeState {
     pub session: Option<smithay::backend::session::libseat::LibSeatSession>,
     /// Backend-private state for the udev/DRM backend; `None` under winit.
     pub udev_data: Option<crate::udev::UdevBackendData>,
+    /// Optional GPU buffer import for an accelerated nested session.
+    pub(crate) winit_dmabuf: Option<crate::winit::WinitDmabuf>,
 
     /// Screencopy (`ext-image-copy-capture-v1`) delegate state and the
     /// `ext-image-capture-source-v1` source managers. `capture_sessions`
@@ -504,6 +506,7 @@ pub struct MindeState {
     pub output_capture_source_state:
         smithay::wayland::image_capture_source::OutputCaptureSourceState,
     pub image_copy_capture_state: smithay::wayland::image_copy_capture::ImageCopyCaptureState,
+    pub window_sources: crate::handlers::screencopy::WindowSources,
     pub capture_sessions: Vec<smithay::wayland::image_copy_capture::Session>,
     pub pending_captures: crate::handlers::screencopy::PendingCaptures,
     pub capture_cache: crate::handlers::screencopy::CaptureCache,
@@ -538,6 +541,9 @@ pub struct MindeState {
     /// power comes back. Never set under udev (which drops the head's
     /// render surface instead).
     pub winit_powered_off: bool,
+    /// A desktop repaint takes precedence over an offscreen-only capture
+    /// when both requests arrive during the same winit pacing interval.
+    pub(crate) winit_display_pending: bool,
     /// Coalesced wake-up for the nested backend; absent on DRM.
     pub winit_redraw_ping: Option<(
         smithay::output::Output,
@@ -681,10 +687,8 @@ impl MindeState {
         // every client; a lock client (swaylock &c.) binds it to lock.
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
 
-        // Screencopy: the copy-capture manager plus the output image-capture
-        // source manager (both admit every client). We deliberately do NOT
-        // register the foreign-toplevel source manager or a cursor session --
-        // see `handlers::screencopy`.
+        // Both output and isolated window sources share ext-image-copy-capture.
+        let window_sources = crate::handlers::screencopy::WindowSources::new(&dh);
         let image_capture_source_state =
             smithay::wayland::image_capture_source::ImageCaptureSourceState::new();
         let output_capture_source_state =
@@ -933,9 +937,11 @@ impl MindeState {
             cursor_state: crate::render::CursorState::default(),
             session: None,
             udev_data: None,
+            winit_dmabuf: None,
             image_capture_source_state,
             output_capture_source_state,
             image_copy_capture_state,
+            window_sources,
             capture_sessions: Vec::new(),
             pending_captures: Default::default(),
             capture_cache: Default::default(),
@@ -946,6 +952,7 @@ impl MindeState {
             wake_on_input: true,
             winit_powered_off: false,
             winit_redraw_ping: None,
+            winit_display_pending: false,
             pointer_constraints_state,
             relative_pointer_manager_state,
             fractional_scale_manager_state,
@@ -1056,6 +1063,9 @@ impl MindeState {
             }
             WmCommand::Focus { id } => self.focus_window(id),
             WmCommand::ClearFocus => self.clear_focus(),
+            WmCommand::PresentFrame { start, selected } => self.present_frame(start, selected),
+            WmCommand::WithdrawFrame => self.withdraw_frame(),
+            WmCommand::StopSharing => self.stop_sharing(),
             WmCommand::FocusRect { x, y, w, h } => {
                 self.focus_rect = Some(Rectangle::new((x, y).into(), (w, h).into()));
                 self.schedule_redraw();
@@ -2519,6 +2529,7 @@ impl MindeState {
         self.windows.insert(id, window);
         self.reported_titles
             .insert(id, (title.clone(), app_id.clone()));
+        self.window_sources.register(id, &title, &app_id);
         self.foreign_toplevel_created(id, title, app_id);
         id
     }
@@ -2608,6 +2619,7 @@ impl MindeState {
         self.reported_titles.remove(&id);
         self.forget_geometry_events(id);
         crate::automation_observe::set_window_geometry(id, None);
+        self.close_window_source(id);
         self.foreign_toplevel_closed(id);
         Some(id)
     }

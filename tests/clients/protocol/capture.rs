@@ -309,27 +309,28 @@ impl Capture {
         captures
     }
 }
+fn scene_counts() -> Vec<i32> {
+    super::input::numbers(&ipc(
+        "(map (lambda (p) (cadr (assq p (wm-timing-stats)))) '(render scene-assembly))",
+    ))
+}
+
 /// Batch requests in one socket write so the backend sees both cursor choices
 /// on the same redraw. An unsolicited host redraw also assembles exactly once.
 pub fn scene_sharing() {
     let mut capture = Capture::new();
-    let counts = || {
-        super::input::numbers(&ipc(
-            "(map (lambda (p) (cadr (assq p (wm-timing-stats)))) '(render scene-assembly))",
-        ))
-    };
     for cursors in [&[false][..], &[false, false], &[false, true]] {
         let frames: Vec<_> = cursors
             .iter()
             .map(|&cursor| capture.prepare_with_cursor(false, None, cursor))
             .collect();
         let requests: Vec<_> = frames.iter().map(|f| f.request.clone().unwrap()).collect();
-        let before = counts();
+        let before = scene_counts();
         capture.send_batch(&requests);
         for frame in frames {
             capture.result(frame, true, None);
         }
-        let after = counts();
+        let after = scene_counts();
         let renders = after[0] - before[0];
         let assemblies = after[1] - before[1];
         assert!(renders > 0);
@@ -391,14 +392,20 @@ fn lock(c: &mut Capture) {
         .map(|f| c.result(f, false, None))
         .collect();
     c.event(lock, 0);
+    let stopped = c.session;
+    c.event(stopped, 5);
     for _ in 0..8 {
-        for ext in [true, false] {
-            frames.push(c.capture(ext, false, None));
-        }
+        frames.push(c.capture(false, false, None));
     }
+    let source = c.alloc();
+    let rejected = c.alloc();
+    c.send(c.sources, 0, &words(&[source, c.output]));
+    c.send(c.ext, 0, &words(&[rejected, source, 0]));
+    c.event(rejected, 5);
     let path = file_capture("locked-capture.png", "");
     c.send(lock, 2, &[]);
     c.roundtrip();
+    c.session = c.new_session();
     for ext in [true, false] {
         c.capture(ext, true, None);
     }
@@ -584,4 +591,193 @@ pub fn run(selected: &[String]) {
             _ => panic!("unknown capture case {name}"),
         }
     }
+}
+
+impl Capture {
+    fn window_session(&mut self, title: &str) -> u32 {
+        let list = self.bind("ext_foreign_toplevel_list_v1", 1);
+        let manager = self.bind("ext_foreign_toplevel_image_capture_source_manager_v1", 1);
+        self.roundtrip();
+        let handle = self
+            .events
+            .iter()
+            .filter(|e| e.is(list, 0))
+            .map(|e| e.word(0))
+            .find(|id| {
+                self.events
+                    .iter()
+                    .any(|e| e.is(*id, 2) && text(&e.data, 0) == title)
+            })
+            .unwrap_or_else(|| panic!("missing source {title}"));
+        let source = self.alloc();
+        let session = self.alloc();
+        self.send(manager, 0, &words(&[source, handle]));
+        self.send(self.ext, 0, &words(&[session, source, 0]));
+        self.event(session, 4);
+        session
+    }
+    fn solid(&mut self, session: u32, color: u32) {
+        self.session = session;
+        let image = self.image(true, None);
+        assert!(
+            image.pixels.iter().all(|p| *p == color),
+            "wanted {color:x}, center {:x}, first unexpected pixel {:x?}",
+            image.pixel(image.width / 2, image.height / 2),
+            image.pixels.iter().find(|p| **p != color)
+        );
+    }
+}
+
+pub fn portal_pattern() {
+    // Use real Wayland buffers with deterministic colors. Never touch a host
+    // window or borrow its content to validate a portal stream.
+    // A second member with different geometry lets the receiver tell a
+    // presentation following its frame from an ordinary window capture.
+    let mut slide = Client::new("Minde blue slide");
+    slide.toplevel(true);
+    slide.map_on_configure = false;
+    slide.paint(slide.surface, 640, 360, 0x0000ff);
+    slide.roundtrip();
+    let mut client = Client::new("Minde portal pattern");
+    client.toplevel(true);
+    client.map_on_configure = false;
+    let (width, height) = client.configured_size;
+    let dma = env::var("MINDE_SCREENCAST_DMABUF").as_deref() == Ok("1");
+    let interval = if dma { 33 } else { 160 };
+    // At 30 Hz a receiver sampling every other frame could see only red.
+    // Encode an eight-step sequence in the top third for the OBS decoder.
+    // Reverse the middle pairs so a receiver sampling every second
+    // or fourth frame still sees both colors in the unmarked rows.
+    let phases = if dma { 4 } else { 1 };
+    let mut buffers = Vec::new();
+    for phase in 0..phases {
+        let mut colors = [0xff0000u32, 0x00ff00];
+        if matches!(phase, 1 | 2) {
+            colors.reverse();
+        }
+        for color in colors {
+            if phase == 0 {
+                buffers.push(client.buffer_for(width, height, color));
+                continue;
+            }
+            let mut pixels = color.to_ne_bytes().repeat((width * height) as usize);
+            let marker = (color | (phase * 64)).to_ne_bytes();
+            for pixel in pixels[..(4 * width * (height / 3)) as usize].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&marker);
+            }
+            let file = memfile(pixels.len(), 0);
+            file.write_all_at(&pixels, 0).unwrap();
+            buffers.push(client.buffer_from(width, height, &file));
+        }
+    }
+    for buffer in buffers.into_iter().cycle() {
+        client.send(client.surface, 1, &words(&[buffer, 0, 0]));
+        client.send(client.surface, 2, &words(&[0, 0, width, height]));
+        client.send(client.surface, 6, &[]);
+        client.roundtrip();
+        slide.roundtrip();
+        std::thread::sleep(std::time::Duration::from_millis(interval));
+    }
+}
+
+pub fn windows() {
+    use super::input::evaluate;
+    let mut a = Client::new("share-A");
+    a.toplevel(true);
+    a.map_on_configure = false;
+    a.paint(a.surface, 320, 240, 0x114488);
+    a.roundtrip();
+    let a_id = token(&ipc("(current-frame-window)"));
+    let mut c = Capture::new();
+    let direct = c.window_session("share-A");
+    c.solid(direct, 0x114488);
+    evaluate("(share-frame!)", "#t");
+    let frame = c.window_session("Minde Frame (live)");
+    c.solid(frame, 0x114488);
+    let mut b = Client::new("private-B");
+    b.toplevel(true);
+    b.map_on_configure = false;
+    b.paint(b.surface, 320, 240, 0xbb2200);
+    b.roundtrip();
+    let b_id = token(&ipc("(current-frame-window)"));
+    assert_ne!(a_id, b_id);
+    c.solid(frame, 0xbb2200);
+    let before = scene_counts();
+    c.solid(direct, 0x114488);
+    // Hidden surfaces must get callbacks even with no visible damage.
+    let start = std::time::Instant::now();
+    for _ in 0..4 {
+        let callback = a.alloc();
+        a.send(a.surface, 3, &words(&[callback]));
+        a.send(a.surface, 6, &[]);
+        a.event(callback, 0);
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "shared window throttled"
+    );
+    a.paint(a.surface, 320, 240, 0x123456);
+    a.roundtrip();
+    c.solid(direct, 0x123456);
+    let after = scene_counts();
+    // Unsolicited host repaints increment both counters. At least one
+    // isolated capture must have skipped desktop assembly entirely.
+    assert!(
+        after[0] - before[0] > after[1] - before[1],
+        "hidden window capture always rebuilt the desktop"
+    );
+    evaluate(&format!("(begin (focus-window-by-id! {a_id}) #t)"), "#t");
+    c.solid(frame, 0x123456);
+    a.paint(a.surface, 280, 190, 0x334455);
+    a.roundtrip();
+    c.roundtrip();
+    c.solid(direct, 0x334455);
+    assert_eq!(c.size(), (280, 190));
+    c.solid(frame, 0x334455);
+    evaluate(
+        r#"(begin (create-group! "capture-other") (switch-to-group! "capture-other") #t)"#,
+        "#t",
+    );
+    let mut other = Client::new("other group");
+    other.toplevel(true);
+    other.paint(other.surface, 280, 190, 0xffddaa);
+    other.roundtrip();
+    c.solid(frame, 0x334455);
+    c.solid(direct, 0x334455);
+    drop(other);
+    evaluate(r#"(begin (switch-to-group! " I ") #t)"#, "#t");
+    evaluate("(begin (clear-current-frame!) #t)", "#t");
+    c.solid(frame, 0);
+    c.solid(direct, 0x334455);
+    evaluate("(share-frame!)", "#t");
+    c.event(frame, 5);
+    let next = c.window_session("Minde Frame (live)");
+    c.solid(next, 0);
+    evaluate("(stop-sharing-frame!)", "#t");
+    c.event(next, 5);
+    drop(a);
+    c.event(direct, 5);
+    evaluate(&format!("(begin (focus-window-by-id! {b_id}) #t)"), "#t");
+    for lock_session in [false, true] {
+        evaluate("(share-frame!)", "#t");
+        let monitor = c.new_session();
+        let direct = c.window_session("private-B");
+        let frame = c.window_session("Minde Frame (live)");
+        c.solid(direct, 0xbb2200);
+        c.solid(frame, 0xbb2200);
+        let lock = if lock_session {
+            Some(c.lock(true))
+        } else {
+            evaluate("(stop-sharing!)", "#t");
+            None
+        };
+        for session in [monitor, direct, frame] {
+            c.event(session, 5);
+        }
+        if let Some(lock) = lock {
+            c.send(lock, 2, &[]);
+            c.roundtrip();
+        }
+    }
+    println!("ok - isolated live window, presentation switch, blank, stop and lock");
 }

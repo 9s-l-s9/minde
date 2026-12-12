@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<title>Minde · Lokaler Freigabetest</title>
+<style>
+body{max-width:70rem;background:#122233;color:#eee;font:18px system-ui;margin:2em auto;padding:0 1em}
+button{font:inherit;padding:.6em 1em;margin-right:1em}
+video{width:100%;max-height:65vh;background:#101419}
+</style>
+<h1>Minde · Lokaler Freigabetest</h1>
+<p>Wähle einen Bildschirm, ein Fenster oder den vorbereiteten Minde-Frame. Das Video zeigt den Empfang über eine lokale WebRTC-Verbindung. Für ein eindeutiges Ergebnis ein anderes Fenster mit Bewegung wählen.</p>
+<button id="start">Freigabe starten</button><button id="stop" disabled>Beenden</button>
+<p id="status" role="status">Bereit</p>
+<video id="remote" autoplay muted playsinline></video>
+<script>
+const startButton=document.querySelector('#start'), stopButton=document.querySelector('#stop'),
+    video=document.querySelector('video'), info=document.querySelector('#status');
+let stream, sender, receiver, timer;
+const fixture=location.hash.slice(1);
+function stop() {
+    clearInterval(timer);
+    stream?.getTracks().forEach(track=>{
+        track.onended=null;
+        track.stop();
+    });
+    sender?.close();
+    receiver?.close();
+    stream=sender=receiver=null;
+    video.srcObject=null;
+    startButton.disabled=false;
+    stopButton.disabled=true;
+    info.textContent='Beendet';
+}
+stopButton.onclick=stop;
+startButton.onclick=async()=>{
+    startButton.disabled=true;
+    try {
+        stream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
+        const [track]=stream.getVideoTracks();
+        if(fixture==='monitor') document.title='Minde monitor streaming';
+        track.onended=stop;
+        const a=sender=new RTCPeerConnection({iceServers:[]});
+        const b=receiver=new RTCPeerConnection({iceServers:[]});
+        function relay(from,to) {
+            const pending=[];
+            from.onicecandidate=async({candidate})=>{
+                if(!candidate) return;
+                if(!to.remoteDescription) pending.push(candidate);
+                else await to.addIceCandidate(candidate);
+            };
+            return async()=>{
+                for(const candidate of pending.splice(0)) await to.addIceCandidate(candidate);
+            };
+        }
+        const flushOffer=relay(a,b), flushAnswer=relay(b,a);
+        b.ontrack=e=>video.srcObject=e.streams[0];
+        a.addTrack(track,stream);
+        await a.setLocalDescription(await a.createOffer());
+        await b.setRemoteDescription(a.localDescription);
+        await flushOffer();
+        await b.setLocalDescription(await b.createAnswer());
+        await a.setRemoteDescription(b.localDescription);
+        await flushAnswer();
+        if(sender!==a) return;
+        stopButton.disabled=false;
+        timer=setInterval(async()=>{
+            if(receiver!==b) return;
+            info.textContent=b.connectionState+' · '+b.iceGatheringState+' · '+b.iceConnectionState+' · '+track.readyState+' · '+video.readyState;
+            for(const report of (await b.getStats()).values())
+                if(receiver===b && report.type==='inbound-rtp' && report.kind==='video')
+                    info.textContent=video.videoWidth+' × '+video.videoHeight+' · '+report.framesDecoded+' Bilder empfangen';
+        },500);
+    } catch(error) {
+        stop();
+        info.textContent=error.message;
+    }
+};
+window.onpagehide=stop;
+
+// The isolated test driver supplies an alternating red/green Wayland window.
+// Keep normal manual runs independent of the test pattern.
+if(['window','monitor','frame'].includes(fixture)) {
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=1;
+    const context=canvas.getContext('2d',{willReadFrequently:true});
+    function colorAt(x) {
+        context.drawImage(video,Math.floor(video.videoWidth*x),Math.floor(video.videoHeight*.375),1,1,0,0,1,1);
+        const [r,g,b]=context.getImageData(0,0,1,1).data;
+        if(r>170 && g<70 && b<70) return 1;
+        if(g>170 && r<70 && b<70) return 2;
+        if(b>170 && r<70 && g<70) return 4;
+        if(Math.max(r,g,b)<35) return 8;
+        return 0;
+    }
+    // Each title acknowledges pixels decoded by the receiving peer. The
+    // driver advances the original presentation only after observing it.
+    const stages=fixture==='frame' ?
+        [[3,'Minde frame moving'],[4,'Minde frame blue'],[8,'Minde frame empty']] : [];
+    stages.push([3,'Minde pattern received']);
+    let seen=0;
+    function inspect() {
+        const [wanted,title]=stages[0];
+        const color=colorAt(.125);
+        if(fixture!=='monitor' || colorAt(.75)!==color) seen|=color & wanted;
+        if(seen===wanted) {
+            document.title=title+' '+video.videoWidth+'x'+video.videoHeight;
+            stages.shift();
+            seen=0;
+        }
+        if(!stages.length) {
+            stop();
+        } else video.requestVideoFrameCallback(inspect);
+    }
+    video.requestVideoFrameCallback(inspect);
+    startButton.focus();
+    document.title='Minde pattern ready';
+}
+
+</script>
+</html>
