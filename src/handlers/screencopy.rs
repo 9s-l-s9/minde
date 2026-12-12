@@ -432,6 +432,7 @@ pub(crate) fn window_render_origin<E: smithay::desktop::space::SpaceElement + Pa
 /// Region captures use the same stacking and eligibility rules, translating
 /// logical positions before rounding them to the destination's pixel grid.
 pub(crate) struct OutputScene<'a> {
+    pub caret: Option<&'a crate::caret::Caret>,
     pub output: &'a Output,
     pub output_geo: Rectangle<i32, Logical>,
     pub scale: Scale<f64>,
@@ -518,6 +519,9 @@ impl OutputScene<'_> {
         }
 
         let cursor_end = all.len();
+        if let Some(caret) = self.caret {
+            caret.append(&mut all, base, output_geo, scale);
+        }
 
         // Centered message overlay.
         if let Some(msg) = self.message {

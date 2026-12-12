@@ -16,6 +16,7 @@ mod guile;
 mod handlers;
 mod idle_notify;
 
+mod caret;
 mod grabs;
 mod input;
 mod ipc;

@@ -2650,6 +2650,7 @@ impl MindeState {
                 .and_then(|w| self.space.element_geometry(w))
         });
         let desktop = crate::handlers::screencopy::OutputScene {
+            caret: self.caret.as_ref(),
             output: &output,
             output_geo,
             scale,

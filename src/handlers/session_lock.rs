@@ -129,6 +129,7 @@ impl SessionLockHandler for MindeState {
         // so a release cannot leak from a consumed desktop shortcut to the locker.
         self.cancel_key_repeat();
         self.enforce_lock_focus();
+        self.caret_leave(false);
         self.set_text_input_focus(None);
         self.update_keyboard_shortcuts_inhibitors(None);
         self.clear_pointer_focus();

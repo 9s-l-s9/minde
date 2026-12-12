@@ -438,6 +438,7 @@ fn render_frame(
     });
 
     let desktop = crate::handlers::screencopy::OutputScene {
+        caret: state.caret.as_ref(),
         output,
         output_geo,
         scale,

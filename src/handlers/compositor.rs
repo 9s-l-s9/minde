@@ -177,6 +177,9 @@ impl CompositorHandler for MindeState {
         }
         let root = subsurface_root(surface);
         let role = get_role(&root);
+        if let Some(caret) = &mut self.caret {
+            caret.surface_committed(&root);
+        }
         let mut committed_window = crate::state::window_for_surface(&root);
         if &root == surface && role == Some(XDG_TOPLEVEL_ROLE) {
             committed_window = self.handle_toplevel_commit(surface, committed_window);

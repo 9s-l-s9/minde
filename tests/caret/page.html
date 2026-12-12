@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Minde caret probe</title>
+<style>
+body { background:#151b27; color:#e4ebf6; margin:60px; font:22px sans-serif }
+input, textarea {display:block; background:#242d40; color:white; padding:16px;
+  width:80%; font:24px monospace; margin:26px 0; border:1px solid #53627a }
+</style>
+<h2>Minde · cursor position</h2>
+<input autofocus value="The cursor jumps between words.">
+<textarea rows="3">First line
+Another line of text</textarea>
+<input type="password" placeholder="Empty password field">
+<script>
+const field = document.querySelector("input[autofocus]");
+field.addEventListener("input", () => {
+  if (field.value === field.defaultValue + "x") document.title = "Minde edit OK";
+});
+</script>

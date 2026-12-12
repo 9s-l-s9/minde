@@ -10,6 +10,10 @@
 //! no changes to the untracked vendor tree are needed.
 
 use std::any::Any;
+use smithay::reexports::{
+    wayland_protocols::wp::text_input::zv3::server::{zwp_text_input_v3 as ti,zwp_text_input_manager_v3 as tm},
+    wayland_protocols_misc::zwp_input_method_v2::server::{zwp_input_method_manager_v2 as im,zwp_input_method_v2::ZwpInputMethodV2},
+};
 use smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
 use smithay::{
@@ -40,6 +44,28 @@ where
         dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        let mut new_input = false;
+        if state.caret.is_some() {
+            let req = &request as &dyn Any;
+            new_input = matches!(
+                req.downcast_ref::<tm::Request>(),
+                Some(tm::Request::GetTextInput { .. })
+            );
+            if matches!(
+                req.downcast_ref::<im::Request>(),
+                Some(im::Request::GetInputMethod { .. })
+            ) {
+                state.caret_leave(false);
+                if let Some(c) = &mut state.caret {
+                    c.methods += 1;
+                }
+            }
+            if let Some(ti) = (resource as &dyn Any).downcast_ref::<ti::ZwpTextInputV3>()
+                && let Some(r) = req.downcast_ref::<ti::Request>()
+            {
+                state.caret_request(ti, r);
+            }
+        }
         let bound_pointer = if state.locked
             && matches!(
                 (&request as &dyn Any).downcast_ref::<wl_seat::Request>(),
@@ -129,6 +155,9 @@ where
         } else {
             data.request(state, client, resource, request, dhandle, data_init);
         }
+        if new_input {
+            state.caret_enter();
+        }
         // An input-method client can install a keyboard grab in a protocol
         // request, even without text-input focus. Desktop grabs must never
         // survive to the next key delivery while locked (including virtual keys).
@@ -144,10 +173,22 @@ where
     }
 
     fn destroyed(state: &mut Self, client: ClientId, resource: &I, data: &UserData) {
+        if let Some(c) = &mut state.caret {
+            if (resource as &dyn Any).is::<ti::ZwpTextInputV3>() {
+                c.forget(&resource.id());
+            }
+            if (resource as &dyn Any).is::<ZwpInputMethodV2>() {
+                c.methods = c.methods.saturating_sub(1);
+                c.reset();
+            }
+        }
         state.tablet_clients.destroyed(&client, resource);
         let constraint = state.remove_pointer_constraint_record(&resource.id());
         if constraint.as_ref().is_none_or(|(current, _)| *current) {
             data.destroyed(state, client, resource);
+            if state.caret.is_some() && (resource as &dyn Any).is::<ZwpInputMethodV2>() {
+                state.caret_enter();
+            }
         }
         if let Some((_, Some(position))) = constraint {
             state.warp_pointer(position);

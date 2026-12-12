@@ -304,6 +304,7 @@ fn screenshot_output_index(
 /// Compositor state. Adapted from Smithay's `smallvil` example
 /// (https://github.com/Smithay/Smithay, MIT licensed); see NOTICE for details.
 pub struct MindeState {
+    pub(crate) caret: Option<crate::caret::Caret>,
     pub(crate) transfers: crate::transfer::Transfers,
     owned_selections: [Option<crate::transfer::Payload>; 2],
     pub start_time: std::time::Instant,
@@ -897,6 +898,7 @@ impl MindeState {
             message_generation: 0,
             message_timer: None,
             overlays: Vec::new(),
+            caret: crate::caret::Caret::from_env(),
             observed_heads: Vec::new(),
             observed_output_geometry: Vec::new(),
             applying_output_config: false,

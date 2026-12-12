@@ -80,9 +80,11 @@ impl KeyboardTarget<MindeState> for KeyboardFocusTarget {
         serial: Serial,
     ) {
         self.target().enter(seat, data, keys, serial);
+        data.caret_enter();
     }
 
     fn leave(&self, seat: &Seat<MindeState>, data: &mut MindeState, serial: Serial) {
+        data.caret_leave(true);
         self.target().leave(seat, data, serial);
     }
 

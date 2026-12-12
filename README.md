@@ -17,6 +17,10 @@ layer. What you learn about the running system becomes code you can use every da
 - **Shape your workspace.** Combine manual frame trees, dynamic master/stack
   layouts, groups, multiple heads and floating windows. The window model follows
   StumpWM, with native Wayland clients and experimental Xwayland support.
+- **Animate the text cursor.** Set `MINDE_CARET_TRAIL=1` before starting
+  Minde to try the optional Kitty-style trail within and between compatible
+  Wayland applications. See [recordings and setup](tests/caret/README.md)
+  for browser requirements and the isolated demo.
 - **Develop behavior live.** Compose Scheme procedures, hooks and keybindings;
   inspect state and evaluate expressions through the command prompt or IPC.
   Keep useful experiments in your configuration and reload it atomically.
