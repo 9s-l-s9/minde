@@ -9,9 +9,9 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
-- A [19-second demo](https://9s-l-s9.github.io/minde/#demo) and
-  [hands-on tutorial](doc/tutorial.md#pair-two-windows) show how to
-  combine three frame commands into one shortcut in a running session.
+- A [short demo](https://9s-l-s9.github.io/minde/#demo) shows how to bring
+  field notes alongside a draft. The [tutorial](doc/tutorial.md#pair-two-windows)
+  walks through defining the shortcut in a running session.
 
 - Screen sharing through the wlr portal now offers individual windows.
   Use `share-frame!` for a presentation that follows one frame, and
