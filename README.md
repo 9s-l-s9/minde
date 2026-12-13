@@ -8,23 +8,24 @@ A self-documenting, programmable Wayland desktop for humans and agents.
 [![Guix build](https://img.shields.io/github/actions/workflow/status/9s-l-s9/minde/guix-binary.yml?branch=main&label=Guix)](https://github.com/9s-l-s9/minde/actions/workflows/guix-binary.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](COPYING)
 
-[![GNU Emacs showing pair! beside a terminal running Minde’s Scheme prompt](site/assets/pair.png)](https://9s-l-s9.github.io/minde/#demo)
+Minde is a window manager for Linux. You choose how to divide the screen
+and which window to show in each part.
 
-[Watch the 19-second demo](https://9s-l-s9.github.io/minde/#demo).
-Emacs starts alone. A custom shortcut, `C-t b`, brings a hidden terminal
-alongside it.
+[![A draft in GNU Emacs beside field notes identifying the bird at the bridge](site/assets/field-notes.png)](https://9s-l-s9.github.io/minde/#demo)
+
+*Fig. 1. Checking a detail in the field notes without losing your place in
+the draft.* [Watch the demo (10 s)](https://9s-l-s9.github.io/minde/#demo)
 
 ## Why Minde?
 
-- **Keep your layout.** Leave Emacs on the left. In the right
-  [frame](doc/concepts.md), press `C-t p` to bring in a hidden window
-  without moving Emacs.
-- **Program Minde live.** Run `(describe-api "focus")` in `mindectl repl`.
-  [Combine three GNU Guile Scheme procedures](doc/tutorial.md#pair-two-windows)
-  into the shortcut from the demo.
-- **Let agents inspect commands.** In the Scheme prompt, type
-  `,help focus-window!`. An [agent](doc/agent-control.md#discover-and-inspect)
-  can read the same arguments and effects with `mindectl help focus-window! --json`.
+- **Keep a reference in view.** Read a paper on the left. On the right,
+  switch between your notes and a browser. The paper stays put.
+- **Make your own shortcuts.** If you often put a terminal next to your
+  editor, [teach Minde to do it](doc/tutorial.md#pair-two-windows) in
+  GNU Guile Scheme. Try the new shortcut while your programs are running.
+- **Let an agent check its work.** A [script or agent](doc/agent-control.md)
+  can ask Minde which windows are open, bring your browser to the front
+  and check which window now has focus.
 
 ## Getting started
 
@@ -51,9 +52,10 @@ Read the [contributor guide](CONTRIBUTING.md) and run
 
 ## Inspiration
 
-Minde brings the frames and prefix keys of
-[StumpWM](https://stumpwm.github.io/) to Wayland. Like buffers in [GNU Emacs](https://www.gnu.org/software/emacs/),
-windows can come and go while the splits stay in place.
+Minde takes its [frames](doc/concepts.md) and prefix keys from
+[StumpWM](https://stumpwm.github.io/). If you use
+[GNU Emacs](https://www.gnu.org/software/emacs/), switching windows in
+a frame will feel like switching buffers.
 
 ## Further reading
 

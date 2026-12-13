@@ -42,60 +42,58 @@
           (a (@ (href ,%source)) "Source")))
         (main
          (h1 ,%tagline)
-         (p "Minde is a tiling compositor with GNU Guile built in. "
-            "The commands behind your keys are Scheme procedures you can call and combine.")
+         (p "Minde is a window manager for Linux. You choose how to divide the screen "
+            "and which window to show in each part.")
          (figure (@ (id "demo"))
           (video (@ (controls "controls") (playsinline "playsinline")
-                    (width "920") (height "516") (preload "none")
-                    (poster "assets/pair.png") (aria-label "Pairing Emacs with a terminal in Minde")
+                    (width "920") (height "460") (preload "none")
+                    (poster "assets/field-notes.png") (aria-label "Writing with field notes beside the draft")
                     (aria-describedby "caption"))
-           (source (@ (src "assets/pair.webm") (type "video/webm")))
-           (a (@ (href "assets/pair.webm")) "Watch the recording"))
+           (source (@ (src "assets/field-notes.webm") (type "video/webm")))
+           (a (@ (href "assets/field-notes.webm")) "Watch the recording"))
           (figcaption
-           (span (@ (id "caption")) "Emacs starts alone. The custom shortcut "
-                 (kbd "C-t b") " brings a hidden terminal alongside it.")
-           (button (@ (type "button") (hidden "hidden")) "Play demo · 19 s")
-           (a (@ (href "assets/pair.webm")) "WebM · 19 s")))
-         (details
-          (summary "Read the demo transcript")
-          (p "The recording starts with two windows in one frame. Emacs shows the definition of "
-             (code "pair!") ". The other window runs " (code "mindectl repl") ".")
-          (p "After " (kbd "C-t f h") ", " (kbd "C-t l") " and " (kbd "C-t p")
-             ", the terminal appears on the right. Evaluating " (code "(window-title 1)")
-             " returns " (code "\"Emacs\"") ".")
-          (p (kbd "C-t h") " focuses Emacs. " (kbd "C-t f o") " restores a single frame. "
-             (kbd "C-t b") " runs the example binding and brings the same terminal back."))
+           (span (@ (id "caption")) (b "Fig. 1. ") "Checking a detail in the field notes "
+                 "without losing your place in the draft.")
+           (button (@ (type "button") (hidden "hidden")) "Play demo · 10 s")
+           (a (@ (href "assets/field-notes.webm")) "WebM · 10 s")))
          (section (@ (id "why"))
           (h2 "Why Minde?")
           (ul (@ (class "benefits"))
            (li (@ (id "frames"))
-            (p (strong "Keep your layout. ") "Leave Emacs on the left. In the right "
-               ,(manual "concepts.md" "frame") ", press " (kbd "C-t p")
-               " to bring in a hidden window without moving Emacs.")
+            (p (strong "Keep a reference in view. ") "Read a paper on the left. On the right, "
+               "switch between your notes and a browser. The paper stays put.")
             (details
-             (summary "See the steps from the demo")
+             (summary "How the windows fit together")
+             (p "Each part of the screen is a " ,(manual "concepts.md" "frame")
+                ". A frame can hold several windows and show one at a time. "
+                "Here’s how to bring a second window into view using the default keys.")
              (ol (@ (class "steps"))
-              ,(step "split" "C-t f h" "Split the frame into two columns.")
+              ,(step "split" "C-t f h" "Split the screen into two columns.")
               ,(step "right" "C-t l" "Focus the empty frame on the right.")
-              ,(step "right pair" "C-t p" "Pull the hidden terminal into it."))))
+              ,(step "right pair" "C-t p" "Bring a hidden window into it."))))
            (li (@ (id "scheme"))
-            (p (strong "Program Minde live. ") "In " (code "mindectl repl") ", type "
-               (code "(describe-api \"focus\")") " to find " (code "focus-next-frame!")
-               ", the second step of the shortcut.")
+            (p (strong "Make your own shortcuts. ") "If you often put a terminal next to your editor, "
+               "you can teach Minde to do that with a single shortcut. "
+               "Try it while your programs are running.")
             (details
-             (summary "Read the Scheme behind C-t b")
+             (summary "See the shortcut in GNU Guile Scheme")
+             (p "In the demo, " (kbd "C-t b") " brings up the field notes. "
+                "The same code works with any two windows sharing a frame.")
              (pre (code "(define (pair!)\n  (split-frame-horizontal!)\n  (focus-next-frame!)\n  (pull-hidden-next!))\n\n(bind-prefix-key! \"b\" pair!\n  \"Show both windows\")"))
-             (p "The binding takes effect immediately. "
+             (p "To explore the available commands, run " (code "mindectl repl")
+                " and type " (code "(describe-api \"focus\")") ". "
                 ,(manual "tutorial.md#pair-two-windows" "Try it with two terminals") ".")))
            (li (@ (id "agents"))
-            (p (strong "Let agents inspect commands. ") "Type " (code ",help focus-window!")
-               " at the Scheme prompt. An agent can read the command’s arguments and effects as JSON.")
+            (p (strong "Let an agent check its work. ") "A script or agent can ask Minde which windows "
+               "are open, bring your browser to the front and check which window now has focus.")
             (details
-             (summary "Inspect a window command")
+             (summary "How an agent finds the right command")
+             (p "Type " (code ",help focus-window!") " at the Scheme prompt. "
+                "An agent can read the same help as JSON.")
              (pre (code "mindectl help focus-window! --json"))
-             (p "The command takes a window ID. An agent can "
-                ,(manual "agent-control.md#call-an-action-and-check-its-result" "check which window received focus")
-                " and pass the desktop revision to reject stale requests.")))))
+             (p "The help tells the agent to supply a window ID. Minde "
+                ,(manual "agent-control.md#call-an-action-and-check-its-result" "reports which window received focus")
+                " so the agent can compare the two IDs.")))))
          (section (@ (id "try"))
           (h2 "Getting started")
           (p "With Git and GNU Guix installed, try Minde in a window on your current Wayland or X11 desktop.")
@@ -104,7 +102,7 @@
              "Press " (kbd "Ctrl+t") ", release both keys, then press " (kbd "Return")
              ". Type " (code "foot") " and press " (kbd "Return") " to open a terminal.")
           (p "Use " (kbd "C-t ?") " for help or " (kbd "C-t s q") " to quit. "
-             "To reproduce the demo, follow the " ,(manual "tutorial.md" "first session guide") "."))
+             "To try the shortcut with two terminals, follow the " ,(manual "tutorial.md" "first session guide") "."))
          (section
           (h2 "Contributing")
           (p "Read the " (a (@ (href ,(string-append %source "/blob/main/CONTRIBUTING.md"))) "contributor guide")

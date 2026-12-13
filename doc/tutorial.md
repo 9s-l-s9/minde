@@ -43,9 +43,10 @@ The complete table is generated from the loaded keymaps in
 
 ## Pair two windows
 
-The [demo](https://9s-l-s9.github.io/minde/#demo) pairs Emacs with a
-terminal. You can try the same shortcut with the two terminals above.
-Start with both running and just one frame visible.
+In the [demo](https://9s-l-s9.github.io/minde/#demo), the writer brings
+field notes alongside a draft in Emacs. You can try the same shortcut
+with the two terminals above. Start with both running and just one
+frame visible.
 
 Run `scripts/mindectl repl` from the checkout in a terminal **inside
 Minde**. Like [Hyprland’s `hyprctl repl`](https://wiki.hypr.land/configuring/core/advanced-configuration/using-hyprctl/),
