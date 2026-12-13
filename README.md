@@ -8,23 +8,55 @@ A self-documenting, programmable Wayland desktop for humans and agents.
 [![Guix build](https://img.shields.io/github/actions/workflow/status/9s-l-s9/minde/guix-binary.yml?branch=main&label=Guix)](https://github.com/9s-l-s9/minde/actions/workflows/guix-binary.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](COPYING)
 
-[![GNU Emacs showing pair! beside a terminal running Minde’s Scheme prompt](site/assets/pair.png)](https://9s-l-s9.github.io/minde/#demo)
-
-[Watch the 19-second demo](https://9s-l-s9.github.io/minde/#demo).
-Emacs starts alone. A custom shortcut, `C-t b`, brings a hidden terminal
-alongside it.
+Minde is a tiling window manager for Linux. You can program the running
+desktop in GNU Guile Scheme much as you would extend Emacs in Lisp.
 
 ## Why Minde?
 
-- **Keep your layout.** Leave Emacs on the left. In the right
-  [frame](doc/concepts.md), press `C-t p` to bring in a hidden window
-  without moving Emacs.
-- **Program Minde live.** Run `(describe-api "focus")` in `mindectl repl`.
-  [Combine three GNU Guile Scheme procedures](doc/tutorial.md#pair-two-windows)
-  into the shortcut from the demo.
-- **Let agents inspect commands.** In the Scheme prompt, type
-  `,help focus-window!`. An [agent](doc/agent-control.md#discover-and-inspect)
-  can read the same arguments and effects with `mindectl help focus-window! --json`.
+### Edit the layout from inside Emacs
+
+Change `1/2` to `2/3` in a Scheme expression and evaluate it.
+The window you’re typing in grows to fill two thirds of the screen.
+Change `hsplit` to `vsplit` to put the terminal underneath.
+
+<a href="https://9s-l-s9.github.io/minde/#demo-layout">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" srcset="site/assets/layout.webp">
+    <img src="site/assets/layout.png" alt="Emacs grows from half to two thirds of the screen and the terminal moves below it.">
+  </picture>
+</a>
+
+*Fig. 1.* [Watch the layout change (13 s)](https://9s-l-s9.github.io/minde/#demo-layout) · [Try it](doc/tutorial.md#edit-a-live-layout)
+
+### Teach Minde a command
+
+Define `solo!` to hide the other windows and leave a margin around
+your editor. It appears immediately in the command palette with the
+description you wrote. Scripts can read it too, through `mindectl help`.
+
+<a href="https://9s-l-s9.github.io/minde/#demo-solo">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" srcset="site/assets/solo.webp">
+    <img src="site/assets/solo.png" alt="The new solo! command appears in the palette with the same description shown by mindectl.">
+  </picture>
+</a>
+
+*Fig. 2.* [Watch a command appear (13 s)](https://9s-l-s9.github.io/minde/#demo-solo) · [Define it](doc/tutorial.md#add-a-command-to-the-palette)
+
+### Choose what an agent can do
+
+Agents can query Minde for windows, available actions and their results.
+Here `minde-agent` may only change focus. Two windows match “focus editor”,
+so it leaves both alone. “Focus tests.scm” brings the right editor forward.
+
+<a href="https://9s-l-s9.github.io/minde/#demo-agent">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" srcset="site/assets/agent.webp">
+    <img src="site/assets/agent.png" alt="minde-agent declines an ambiguous request and then focuses tests.scm.">
+  </picture>
+</a>
+
+*Fig. 3.* [Watch the agent choose a window (12 s)](https://9s-l-s9.github.io/minde/#demo-agent) · [Run the example](doc/agent-control.md#choose-between-two-editors)
 
 ## Getting started
 
@@ -51,9 +83,10 @@ Read the [contributor guide](CONTRIBUTING.md) and run
 
 ## Inspiration
 
-Minde brings the frames and prefix keys of
-[StumpWM](https://stumpwm.github.io/) to Wayland. Like buffers in [GNU Emacs](https://www.gnu.org/software/emacs/),
-windows can come and go while the splits stay in place.
+Minde takes its [frames](doc/concepts.md) and prefix keys from
+[StumpWM](https://stumpwm.github.io/). If you use
+[GNU Emacs](https://www.gnu.org/software/emacs/), switching windows in
+a frame will feel like switching buffers.
 
 ## Further reading
 

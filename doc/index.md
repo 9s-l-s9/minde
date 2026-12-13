@@ -12,8 +12,8 @@ The project is unreleased and breaking changes remain intentional before
 
 - [First session](tutorial.md) — a walkthrough from a cold checkout to a
   running nested compositor.
-- [Pair two windows](tutorial.md#pair-two-windows) — add the shortcut
-  from the demo to a running session.
+- [Edit a live layout](tutorial.md#edit-a-live-layout) — try the Scheme
+  expression from the first demo and bind a shortcut to arrange two windows.
 - [Concepts](concepts.md) — the groups/frames/window model.
 - [Configuration](configuration.md) — the Guile init file and reload;
   includes [outputs and multiple monitors](configuration.md#outputs-and-multiple-monitors).
