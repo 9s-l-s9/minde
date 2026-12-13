@@ -361,6 +361,44 @@ An `automation` completion requires a positive signed-64-bit `token` in the
 returned alist; `window-disappeared` requires a nonnegative integer `window`.
 Malformed completion data becomes a terminal `invalid-result` receipt.
 
+## Choose between two editors
+
+The [agent demo](https://9s-l-s9.github.io/minde/#demo-agent) gives
+`minde-agent` permission to run just one action, `focus-window!`. Its
+default selector runs locally and matches the request against the
+current window titles and application IDs.
+
+To try it inside a [nested session](tutorial.md), run these commands
+from the checkout. The recording uses Emacs in two foot terminals.
+Both have the application ID `editor` and each has a different title.
+Any two long-running terminal programs work for this exercise.
+
+```sh
+foot --app-id=editor --title=tests.scm emacs -Q -nw tests.scm &
+foot --app-id=editor --title=math.scm emacs -Q -nw math.scm &
+```
+
+From a third terminal inside Minde, try the two requests below. Omit
+`--execute` for a dry run. The first request returns `ambiguous` and
+leaves focus alone. The second matches the window titled `tests.scm`.
+
+```sh
+scripts/minde-agent select 'focus editor' --execute --allow 'focus-window!'
+scripts/minde-agent select 'focus tests.scm' --execute --allow 'focus-window!'
+```
+
+The terminal in the recording uses a small shell loop to display the
+agent’s JSON replies. It shows the reason for abstaining or the action
+and its result. To check the outcome yourself, compare the selected
+`.arguments.window` with the focused ID in a fresh desktop snapshot.
+
+```sh
+scripts/mindectl query desktop --json | jq '.["focused-window"]'
+```
+
+The allowlist applies to this invocation of `minde-agent`. It does
+not restrict other clients with access to the compositor socket.
+
 ## Optional classifier adapter
 
 `minde-agent` is a Guile Scheme client, with curl for optional HTTP providers.

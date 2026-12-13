@@ -9,9 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
-- A [short demo](https://9s-l-s9.github.io/minde/#demo) shows how to bring
-  field notes alongside a draft. The [tutorial](doc/tutorial.md#pair-two-windows)
-  walks through defining the shortcut in a running session.
+- Three [recordings](https://9s-l-s9.github.io/minde/#why) show how to
+  [edit a live layout](doc/tutorial.md#edit-a-live-layout),
+  [extend the command palette](doc/tutorial.md#add-a-command-to-the-palette)
+  and [let an agent choose between two editors](doc/agent-control.md#choose-between-two-editors).
 
 - Screen sharing through the wlr portal now offers individual windows.
   Use `share-frame!` for a presentation that follows one frame, and
