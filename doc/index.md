@@ -12,6 +12,8 @@ The project is unreleased and breaking changes remain intentional before
 
 - [First session](tutorial.md) — a walkthrough from a cold checkout to a
   running nested compositor.
+- [Pair two windows](tutorial.md#pair-two-windows) — add the shortcut
+  from the demo to a running session.
 - [Concepts](concepts.md) — the groups/frames/window model.
 - [Configuration](configuration.md) — the Guile init file and reload;
   includes [outputs and multiple monitors](configuration.md#outputs-and-multiple-monitors).
@@ -30,9 +32,13 @@ The project is unreleased and breaking changes remain intentional before
   opt-in/local; see [demonstrations](demonstrations.md)).
 - [IPC and Eww](ipc-eww.md) — the schema-v1 status contract external tools
   consume.
+- [Control client and REPL](agent-control.md) — inspect a session and
+  call commands from scripts or agents.
 
 ## Operating it
 
+- [Guix packages](releasing.md#package-entry-points) and [SDDM setup](guix-system.scm)
+- [Screen sharing](screen-sharing.md)
 - [Debugging](debugging.md)
 - [Diagnostics](diagnostics.md)
 - [Testing](testing.md) and [application testing](application-testing.md)
