@@ -12,9 +12,25 @@
 (define (manual path text)
   `(a (@ (href ,(string-append %source "/blob/main/doc/" path))) ,text))
 
-(define (step state keys action)
-  `(li (span (@ (class ,(string-append "frames " state)) (aria-hidden "true")))
-       (kbd ,keys) (span ,action)))
+(define (demo name number duration heading text guide link)
+  (let ((id (string-append "demo-" name))
+        (label (string-append "caption-" name))
+        (poster (string-append "assets/" name ".png"))
+        (clip (string-append "assets/" name ".webm")))
+    `(section (@ (id ,id))
+      (h3 ,heading)
+      (p (@ (id ,label)) ,@text)
+      (figure
+       (video (@ (controls "controls") (playsinline "playsinline")
+                 (width "1020") (height "510") (preload "none")
+                 (poster ,poster) (aria-label ,heading) (aria-describedby ,label))
+        (source (@ (src ,clip) (type "video/webm")))
+        (a (@ (href ,clip)) ,heading))
+       (figcaption
+        (span (b "Fig. " ,number ". ") ,(manual guide link))
+        (button (@ (type "button") (hidden "hidden") (aria-describedby ,label))
+                "Play · " ,duration)
+        (a (@ (href ,clip)) "WebM · " ,duration))))))
 
 (define (landing-page site posts)
   (list
@@ -42,58 +58,26 @@
           (a (@ (href ,%source)) "Source")))
         (main
          (h1 ,%tagline)
-         (p "Minde is a window manager for Linux. You choose how to divide the screen "
-            "and which window to show in each part.")
-         (figure (@ (id "demo"))
-          (video (@ (controls "controls") (playsinline "playsinline")
-                    (width "920") (height "460") (preload "none")
-                    (poster "assets/field-notes.png") (aria-label "Writing with field notes beside the draft")
-                    (aria-describedby "caption"))
-           (source (@ (src "assets/field-notes.webm") (type "video/webm")))
-           (a (@ (href "assets/field-notes.webm")) "Watch the recording"))
-          (figcaption
-           (span (@ (id "caption")) (b "Fig. 1. ") "Checking a detail in the field notes "
-                 "without losing your place in the draft.")
-           (button (@ (type "button") (hidden "hidden")) "Play demo · 10 s")
-           (a (@ (href "assets/field-notes.webm")) "WebM · 10 s")))
+         (p "Minde is a tiling window manager for Linux. You can program the running "
+            "desktop in GNU Guile Scheme much as you would extend Emacs in Lisp.")
          (section (@ (id "why"))
           (h2 "Why Minde?")
-          (ul (@ (class "benefits"))
-           (li (@ (id "frames"))
-            (p (strong "Keep a reference in view. ") "Read a paper on the left. On the right, "
-               "switch between your notes and a browser. The paper stays put.")
-            (details
-             (summary "How the windows fit together")
-             (p "Each part of the screen is a " ,(manual "concepts.md" "frame")
-                ". A frame can hold several windows and show one at a time. "
-                "Here’s how to bring a second window into view using the default keys.")
-             (ol (@ (class "steps"))
-              ,(step "split" "C-t f h" "Split the screen into two columns.")
-              ,(step "right" "C-t l" "Focus the empty frame on the right.")
-              ,(step "right pair" "C-t p" "Bring a hidden window into it."))))
-           (li (@ (id "scheme"))
-            (p (strong "Make your own shortcuts. ") "If you often put a terminal next to your editor, "
-               "you can teach Minde to do that with a single shortcut. "
-               "Try it while your programs are running.")
-            (details
-             (summary "See the shortcut in GNU Guile Scheme")
-             (p "In the demo, " (kbd "C-t b") " brings up the field notes. "
-                "The same code works with any two windows sharing a frame.")
-             (pre (code "(define (pair!)\n  (split-frame-horizontal!)\n  (focus-next-frame!)\n  (pull-hidden-next!))\n\n(bind-prefix-key! \"b\" pair!\n  \"Show both windows\")"))
-             (p "To explore the available commands, run " (code "mindectl repl")
-                " and type " (code "(describe-api \"focus\")") ". "
-                ,(manual "tutorial.md#pair-two-windows" "Try it with two terminals") ".")))
-           (li (@ (id "agents"))
-            (p (strong "Let an agent check its work. ") "A script or agent can ask Minde which windows "
-               "are open, bring your browser to the front and check which window now has focus.")
-            (details
-             (summary "How an agent finds the right command")
-             (p "Type " (code ",help focus-window!") " at the Scheme prompt. "
-                "An agent can read the same help as JSON.")
-             (pre (code "mindectl help focus-window! --json"))
-             (p "The help tells the agent to supply a window ID. Minde "
-                ,(manual "agent-control.md#call-an-action-and-check-its-result" "reports which window received focus")
-                " so the agent can compare the two IDs.")))))
+          (div (@ (id "demo"))
+           ,(demo "layout" "1" "13 s" "Edit the layout from inside Emacs"
+                  '("Change " (code "1/2") " to " (code "2/3") " in a Scheme expression and evaluate it. "
+                    "The window you’re typing in grows to fill two thirds of the screen. "
+                    "Change " (code "hsplit") " to " (code "vsplit") " to put the terminal underneath.")
+                  "tutorial.md#edit-a-live-layout" "Try the layout")
+           ,(demo "solo" "2" "13 s" "Teach Minde a command"
+                  '("Define " (code "solo!") " to hide the other windows and leave a margin around "
+                    "your editor. It appears immediately in the command palette with the "
+                    "description you wrote. Scripts can read it too, through " (code "mindectl help") ".")
+                  "tutorial.md#add-a-command-to-the-palette" "Define the command")
+           ,(demo "agent" "3" "12 s" "Choose what an agent can do"
+                  '("Agents can query Minde for windows, available actions and their results. "
+                    "Here " (code "minde-agent") " may only change focus. Two windows match “focus editor”, "
+                    "so it leaves both alone. “Focus tests.scm” brings the right editor forward.")
+                  "agent-control.md#choose-between-two-editors" "Run the agent example")))
          (section (@ (id "try"))
           (h2 "Getting started")
           (p "With Git and GNU Guix installed, try Minde in a window on your current Wayland or X11 desktop.")
@@ -102,7 +86,7 @@
              "Press " (kbd "Ctrl+t") ", release both keys, then press " (kbd "Return")
              ". Type " (code "foot") " and press " (kbd "Return") " to open a terminal.")
           (p "Use " (kbd "C-t ?") " for help or " (kbd "C-t s q") " to quit. "
-             "To try the shortcut with two terminals, follow the " ,(manual "tutorial.md" "first session guide") "."))
+             "Follow the " ,(manual "tutorial.md" "first session guide") " to try a layout with two terminals."))
          (section
           (h2 "Contributing")
           (p "Read the " (a (@ (href ,(string-append %source "/blob/main/CONTRIBUTING.md"))) "contributor guide")

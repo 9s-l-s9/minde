@@ -26,7 +26,6 @@
 .cyberspace {
   --gutter: 16px;
   --muted: #4d4d4d;
-  --rule: #c9c9c9;
   --accent: #286963;
   font: 17px/1.5 "CM Seite", "Latin Modern Roman", "CMU Serif", serif;
   color: #000;
@@ -57,12 +56,14 @@ h2 { margin: 2rem 0 .6rem; font-size: 1.176rem; line-height: 1.3 }
 p { margin: 0 }
 p + p { text-indent: 1.5em }
 main > p { text-wrap: pretty }
-figure { margin: 1.25rem 0 1.5rem }
+h3 { margin: 0 0 .35rem; font-size: 1rem }
+#demo section + section { margin-top: 1.8rem }
+#demo figure { margin: .8rem 0 0 }
 video { display: block; width: 100%; height: auto; background: #171820 }
 video:not([controls]) { cursor: pointer }
 figcaption, footer { font-size: .86rem; line-height: 1.4 }
 figcaption { margin-top: .55rem; gap: .35rem 1rem }
-figcaption span { flex: 1 1 18rem }
+figcaption span { flex: 1 1 11rem }
 figcaption button {
   padding: 0;
   border: none;
@@ -82,9 +83,6 @@ figcaption button::before {
   margin-right: .55em;
 }
 figcaption button:hover { text-decoration-thickness: 1.5px }
-.benefits { margin: 0; padding: 0; list-style: none }
-.benefits > li + li { margin-top: 1rem }
-.benefits details { margin-top: .2rem; font-size: .9rem }
 code, kbd, pre { font-family: "CM Schreibmaschine", "Latin Modern Mono", monospace; word-spacing: 0 }
 code, kbd { font-size: .95em }
 kbd { white-space: nowrap }
@@ -96,23 +94,6 @@ pre {
   line-height: 1.38;
   white-space: pre-wrap;
 }
-.steps { margin: 1.1rem 0; padding: 0; list-style: none }
-.steps li {
-  display: grid;
-  grid-template-columns: 2.2rem 4rem 1fr;
-  align-items: center;
-  gap: .8rem;
-  padding: .5rem 0;
-  border-bottom: 1px solid var(--rule);
-}
-.steps li:first-child { border-top: 1px solid var(--rule) }
-.frames { display: flex; height: 1.32rem; gap: 4px }
-.frames::before, .frames::after { content: ""; flex: 1; border: 1px solid }
-.frames::before, .pair::after { background: currentColor }
-.frames:not(.right)::before, .right::after { outline: 2px solid var(--accent); outline-offset: 1px }
-details { margin-top: 1.2rem; font-size: .94rem }
-summary { cursor: pointer; text-decoration: underline .5px; text-underline-offset: .15em }
-details[open] summary { margin-bottom: .65rem }
 dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem 1.5rem; margin: .85rem 0 0 }
 dt { font-style: italic; color: var(--muted) }
 dd { margin: 0 }
@@ -127,7 +108,6 @@ footer { margin-top: 2.3rem; padding-top: .8rem; border-top: 1px solid }
 }
 @media (max-width: 420px) {
   .site, nav { column-gap: .7rem }
-  .steps li { gap: .5rem; grid-template-columns: 1.8rem 3.7rem 1fr }
   dl { column-gap: .85rem }
 }
 @media screen and (prefers-color-scheme: dark) {
@@ -136,14 +116,12 @@ footer { margin-top: 2.3rem; padding-top: .8rem; border-top: 1px solid }
     color: #e8e6e1;
     background: #151515;
     --muted: #c6c3bd;
-    --rule: #575757;
     --accent: #85c7c3;
   }
   .name img { filter: invert(1) }
 }
 @media print {
-  .site nav, figcaption button, figcaption > a { display: none }
+  nav, figcaption button, figcaption > a { display: none }
   figure, pre, li { break-inside: avoid }
   h2 { break-after: avoid }
-  .frames { print-color-adjust: exact }
 }
