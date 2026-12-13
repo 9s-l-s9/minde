@@ -58,43 +58,34 @@ p { margin: 0 }
 p + p { text-indent: 1.5em }
 main > p { text-wrap: pretty }
 figure { margin: 1.25rem 0 1.5rem }
-.player { position: relative }
 video { display: block; width: 100%; height: auto; background: #171820 }
-.player button {
-  position: absolute;
-  inset: 0;
-  width: 100%;
+video:not([controls]) { cursor: pointer }
+figcaption, footer { font-size: .86rem; line-height: 1.4 }
+figcaption { margin-top: .55rem; gap: .35rem 1rem }
+figcaption span { flex: 1 1 18rem }
+figcaption button {
   padding: 0;
   border: none;
   background: transparent;
   cursor: pointer;
   font: inherit;
+  color: inherit;
+  text-decoration: underline .5px;
+  text-underline-offset: .15em;
 }
-.player button span {
-  position: absolute;
-  top: 48%;
-  left: 75%;
-  transform: translate(-50%, -50%);
-  white-space: nowrap;
-  background: #f6f4eb;
-  color: #080819;
-  padding: .15em .65em;
-  font-size: .85rem;
-  line-height: 1.4;
-}
-.player button span::before {
+figcaption button::before {
   content: "";
   display: inline-block;
   border: .29em solid transparent;
   border-right: 0;
-  border-left: .5em solid;
+  border-left: .5em solid var(--accent);
   margin-right: .55em;
 }
-.player button:is(:hover, :focus-visible) span { background: #ffd481 }
-figcaption, footer { font-size: .86rem; line-height: 1.4 }
-figcaption { margin-top: .55rem; gap: .25rem .5rem }
-figcaption b { margin-right: .25em }
-figcaption > a { white-space: nowrap }
+figcaption button:hover { text-decoration-thickness: 1.5px }
+figure + details { margin-top: -.8rem; font-size: .86rem }
+.benefits { margin: 0; padding: 0; list-style: none }
+.benefits > li + li { margin-top: 1rem }
+.benefits details { margin-top: .2rem; font-size: .9rem }
 code, kbd, pre { font-family: "CM Schreibmaschine", "Latin Modern Mono", monospace; word-spacing: 0 }
 code, kbd { font-size: .95em }
 kbd { white-space: nowrap }
@@ -152,7 +143,7 @@ footer { margin-top: 2.3rem; padding-top: .8rem; border-top: 1px solid }
   .name img { filter: invert(1) }
 }
 @media print {
-  .site nav, .player button, figcaption > a { display: none }
+  .site nav, figcaption button, figcaption > a { display: none }
   figure, pre, li { break-inside: avoid }
   h2 { break-after: avoid }
   .frames { print-color-adjust: exact }
