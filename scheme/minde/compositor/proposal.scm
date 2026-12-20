@@ -4,6 +4,7 @@
 (define-module (minde compositor proposal)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
+  #:use-module (ice-9 copy-tree)
   #:use-module (ice-9 match)
   #:use-module (minde compositor frames)
   #:use-module (minde groups)
