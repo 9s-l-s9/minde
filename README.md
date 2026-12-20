@@ -75,7 +75,10 @@ guix shell -m manifest.scm -- scripts/run-nested
 
 Focus the empty window. Press **Ctrl+t**, release both keys, then press
 **Return**. Type `foot` and press Return to open a terminal. Use `C-t ?`
-for help or `C-t s q` to quit.
+for help. To quit, press `C-t s q`. Check that the logout question is
+inside the nested window, type `yes` and press Return. If the host
+intercepts Ctrl+t, press Escape and use the
+[nested session commands](doc/guidance.md#from-a-host-terminal).
 
 Development version: `1.0.0-rc1`. Xwayland support is experimental.
 See the [capability matrix](doc/capability-matrix.md) before switching sessions.

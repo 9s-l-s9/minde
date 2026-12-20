@@ -28,6 +28,34 @@ scripts/mindectl guide preview '("main-stack")' --json
 These features work locally. A helper can send final text from a
 dictation tool. Minde itself does not listen to the microphone.
 
+To finish, press Ctrl+t, then s, then q. Check that the logout prompt
+appears **inside the nested window**. Type `yes` and press Return there.
+Escape cancels the prompt.
+
+### From a host terminal
+
+If the host intercepts Ctrl+t, press Escape to dismiss its prompt.
+Open a second terminal on the host in this checkout. Check the path
+printed by `scripts/run-nested`. Each command below uses that directory
+for one invocation only.
+
+Read the nested desktop, then start a terminal there.
+
+```sh
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/minde-nested" \
+  scripts/mindectl query desktop --json
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/minde-nested" \
+  scripts/mindectl eval '(wm-spawn "foot")'
+```
+
+When finished, request the logout prompt from the same host terminal.
+Confirm only in the nested window.
+
+```sh
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/minde-nested" \
+  scripts/mindectl eval '(logout!)'
+```
+
 ## Point at a visible window
 
 To try an arrow without finding coordinates, run this in the nested
