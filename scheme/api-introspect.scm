@@ -68,6 +68,8 @@
      "Return whether HANDLE still names a live batch with valid targets.")
     (wm-hints-shown? "(wm-hints-shown? handle)"
      "Return whether HANDLE is active and has appeared in a submitted frame on every target output.")
+    (wm-map-surface-rect "(wm-map-surface-rect id x y width height surface-width surface-height)"
+     "Translate a root-surface rectangle to (geometry-revision x y width height) in global logical pixels. Return #f unless the committed native surface size, visibility and hit target agree.")
     (wm-border-color "(wm-border-color hex)"
      "Set the focus-border color from a \"#rrggbb\" string.")
     (wm-configure-appearance! "(wm-configure-appearance! settings)"

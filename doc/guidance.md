@@ -47,6 +47,22 @@ batches. A change to content inside a window, such as scrolling, may leave
 its geometry intact. Use short timeouts and resolve the target again after
 such changes.
 
+## Point at a widget
+
+For applications supporting accessibility, first look up the widget.
+Use the panel name to distinguish two buttons with the same label.
+
+```sh
+scripts/mindectl a11y locate 7 --within-name General --role push-button --name Duplicate
+```
+
+Only if the [mapping](api.md#accessible-widgets) is `verified`, use the
+returned logical rectangle in a short-lived hint. For example, for
+`x=5, y=110, width=103, height=34` on window 7, use
+`(wm-show-hints '((7 5 110 103 34 "Copy this entry")) 3000)`. Look it
+up again after moving the window or scrolling. If mapping is unavailable,
+describe the widget by name and omit the arrow.
+
 ## Preview a preset
 
 On the current output of a manual group, try the following command.

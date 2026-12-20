@@ -4,7 +4,7 @@ use crate::{sexp::Datum, transport};
 use std::path::Path;
 use std::time::Instant;
 
-fn reply(path: &Path, expr: &str, end: Instant) -> Res<Datum> {
+pub(super) fn reply(path: &Path, expr: &str, end: Instant) -> Res<Datum> {
     let path = path
         .canonicalize()
         .map_err(|e| Failure::transport(e.to_string()))?;

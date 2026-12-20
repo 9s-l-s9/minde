@@ -96,6 +96,36 @@ for backend in wayland x11; do
         echo "Ambiguous button unexpectedly accepted" >&2; exit 1
     fi
     jq -e '.error == "ambiguous"' "$out/duplicate.json"
+    if a11y locate --role push-button --name Duplicate >"$out/ambiguous.json"; then
+        echo "Ambiguous mapping unexpectedly accepted" >&2; exit 1
+    fi
+    jq -e '.error == "ambiguous"' "$out/ambiguous.json"
+    locate() {
+        a11y locate --within-name "$1" --role push-button --name Duplicate
+    }
+    if [ "$backend" = wayland ]; then
+        for placement in tiled floating resized; do
+            case $placement in
+                floating) scripts/mindectl eval "(float-window! $id '(290 205 640 370))" ;;
+                resized) scripts/mindectl eval "(begin (set-float-geometry! $id '(450 85 510 480)) (sync-frames!))" ;;
+            esac
+            sleep 0.5
+            for scope in General Geräteeinstellungen; do
+                json="$out/$placement-$scope.json"
+                locate "$scope" >"$json"
+                jq -e '.result.bounds.space == "window" and .result.mapping.status == "verified"
+                       and .result.mapping.bounds.space == "logical"' "$json"
+                x=$(jq '.result.mapping.bounds | .x + (.width / 2 | floor)' "$json")
+                y=$(jq '.result.mapping.bounds | .y + (.height / 2 | floor)' "$json")
+                scripts/mindectl eval "(begin (wm-warp-pointer $x $y) (wm-click 'left))" >/dev/null
+                sleep 0.2
+            done
+        done
+        expected='["General","Geräteeinstellungen","General","Geräteeinstellungen","General","Geräteeinstellungen"]'
+    else
+        locate General | jq -e '.result.mapping.status == "unavailable"'
+        expected='[]'
+    fi
     a11y batch >"$out/$backend-batch.json" <<'OPS'
 [{"op":"select","role":"combo-box","name":"Model time units","value":"hours"},
  {"op":"set-text","role":"text","name":"Capacity","value":"3"},
@@ -116,7 +146,8 @@ OPS
         [ -s "$result_dir/submitted.json" ] && break
         sleep 0.1
     done
-    jq -e '. == ["hours", "3", ["Geräteeinstellungen"], true]' "$result_dir/submitted.json"
+    jq -e --argjson expected "$expected" \
+        '. == ["hours", "3", ($expected + ["Geräteeinstellungen"]), true]' "$result_dir/submitted.json"
     wait "$fixture_pid"
     fixture_pid=
     echo "$backend GTK3 semantic form actions passed"

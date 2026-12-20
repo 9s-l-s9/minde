@@ -191,6 +191,9 @@ impl State {
                     "NActions" => V::I32(1),
                     "CharacterCount" => V::I32(5000),
                     "CurrentValue" => V::Double(1.5),
+                    "ToolkitName" if self.case == "unknown-toolkit" => s("Other"),
+                    "ToolkitName" => s("gtk"),
+                    "Version" => s("3.24.51"),
                     _ => panic!("{prop}"),
                 }))
             }
@@ -199,6 +202,7 @@ impl State {
                 s("visible")
             }
             "GetState" if self.case == "inspect" => array("u", [V::U32(1 << 8), V::U32(1 << 11)]),
+            "GetState" if self.case.starts_with("locate") => words((1 << 25) | (1 << 30)),
             "GetRoleName" => s(self.role(path).1),
             "GetRole" => V::U32(self.role(path).0),
             "GetState" => words(if self.case == "disabled" { 0 } else { 1 << 8 }),
@@ -226,6 +230,7 @@ impl State {
                 };
                 V::Struct(r.map(V::I32).into())
             }
+            "GetExtents" if path == "/frame" => V::Struct([0, 0, 350, 240].map(V::I32).into()),
             "GetExtents" => V::Struct([12, 19, 25, 40].map(V::I32).into()),
             "GetName" => s("click"),
             "DoAction" | "GrabFocus" | "SetTextContents" | "SelectChild" => {
@@ -453,6 +458,17 @@ impl Fixture {
                                 if locked { "(ok #t)" } else { "(ok #f)" }
                             } else if locked {
                                 "(ok locked)"
+                            } else if expr.contains("wm-map-surface-rect") {
+                                assert!(
+                                    expr.contains("(wm-map-surface-rect 42 12 19 25 40 350 240)")
+                                );
+                                match state.case {
+                                    "locate-hidden" => "(ok #f)",
+                                    "locate-move" if state.queries.len() >= 3 => {
+                                        "(ok (8 -14 42 25 40))"
+                                    }
+                                    _ => "(ok (7 -14 42 25 40))",
+                                }
                             } else if state.case == "retarget" && state.queries.len() == 3 {
                                 "(ok (24 (65)))"
                             } else {
@@ -1116,6 +1132,36 @@ fn select_focus_invoke_bounds_and_declined_actions() {
         )
     );
 }
+#[test]
+fn locate_requires_an_unchanged_root_and_real_window_extents() {
+    let args = ["locate", "42", "--name", "OK"];
+    let f = Fixture::new("locate");
+    let body = status(f.call(&args, ""), 0);
+    assert!(body.contains(r#""status": "verified""#));
+    assert!(body.contains(r#""x": -14, "y": 42, "width": 25, "height": 40, "space": "logical""#));
+    for (case, reason) in [
+        ("screen", "screen-fallback"),
+        ("unknown-toolkit", "unsupported-toolkit"),
+        ("locate-move", "changed"),
+        ("locate-hidden", "unverified-surface"),
+    ] {
+        let f = Fixture::new(case);
+        let body = status(f.call(&args, ""), 0);
+        assert!(
+            body.contains(r#""status": "unavailable""#) && body.contains(reason),
+            "{body}"
+        );
+        assert!(!body.contains("logical"));
+        assert!(f.state.lock().unwrap().mutations.is_empty());
+    }
+    let missing = status(f.call(&["locate", "42", "--name", "Übersicht"], ""), 0);
+    assert!(missing.contains("no-bounds"));
+    let f = Fixture::new("duplicate-widget");
+    err(&f, &args, "ambiguous");
+    assert_eq!(f.count("/org/a11y/atspi/cache", "GetItems"), 0);
+    assert!(f.state.lock().unwrap().mutations.is_empty());
+}
+
 #[test]
 fn native_calls_are_independent_of_old_daemon_and_pid_mode_needs_no_compositor() {
     let f = Fixture::new("");

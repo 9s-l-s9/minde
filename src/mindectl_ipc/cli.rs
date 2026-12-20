@@ -30,7 +30,7 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
        mindectl batch
-       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
+       mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
        mindectl browser OP WINDOW-ID [OPTIONS]
        mindectl surfaces [WINDOW-ID] [--json]
        mindectl repl

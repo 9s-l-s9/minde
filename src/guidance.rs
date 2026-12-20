@@ -5,6 +5,7 @@
 
 use crate::{MindeState, render::hints::Drawing, state::SurfaceOwner};
 use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
     output::Output,
     reexports::calloop::{
         RegistrationToken,
@@ -125,6 +126,47 @@ impl MindeState {
             && [(w / 2, h / 2), (0, 0), (0, h), (w, 0), (w, h)]
                 .into_iter()
                 .all(|offset| self.window_at((rect.loc + Point::from(offset)).to_f64()) == Some(id))
+    }
+
+    /// WINDOW coordinates in a verified GTK3 frame refer to the committed
+    /// root surface. Space instead positions the inset xdg window geometry.
+    pub(crate) fn map_surface_rect(
+        &self,
+        id: u64,
+        [x, y, w, h]: [i32; 4],
+        [sw, sh]: [i32; 2],
+    ) -> Option<[i32; 4]> {
+        let window = self.windows.get(&id)?;
+        let root = window.toplevel()?.wl_surface();
+        let size = with_renderer_surface_state(root, |s| s.surface_size())??;
+        if [size.w, size.h] != [sw, sh]
+            || x < 0
+            || y < 0
+            || w < 1
+            || h < 1
+            || x.checked_add(w)? > sw
+            || y.checked_add(h)? > sh
+        {
+            return None;
+        }
+        let at = self.space.element_location(window)?;
+        let inset = window.geometry().loc;
+        let x = at.x.checked_sub(inset.x)?.checked_add(x)?;
+        let y = at.y.checked_sub(inset.y)?.checked_add(y)?;
+        x.checked_add(w)?;
+        y.checked_add(h)?;
+        let rect = Rect::new((x, y).into(), (w, h).into());
+        let center = rect.loc + Point::from((w / 2, h / 2));
+        (self.hint_target(id, rect)
+            && self.surface_hit(center.to_f64())?.target.0 == *root
+            && self.space.outputs().any(|out| {
+                self.capture_output_available(out)
+                    && self
+                        .space
+                        .output_geometry(out)
+                        .is_some_and(|g| g.contains_rect(rect))
+            }))
+        .then_some([x, y, w, h])
     }
 
     fn make_mark(&self, request: Request) -> Option<Mark> {

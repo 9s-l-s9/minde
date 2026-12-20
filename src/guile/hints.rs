@@ -3,6 +3,36 @@
 use super::*;
 use crate::guidance::{MAX_MARKS, Request};
 
+pub(super) unsafe extern "C" fn wm_map_surface_rect(
+    id: Scm,
+    x: Scm,
+    y: Scm,
+    w: Scm,
+    h: Scm,
+    sw: Scm,
+    sh: Scm,
+) -> Scm {
+    let (Some(id), Some(rect), Some(sw), Some(sh)) = (
+        to_id(id),
+        geometry_args([x, y, w, h]),
+        to_i32(sw),
+        to_i32(sh),
+    ) else {
+        return ffi::SCM_BOOL_F;
+    };
+    let Some(rect) = with_state(|s| s.map_surface_rect(id, rect, [sw, sh])).flatten() else {
+        return ffi::SCM_BOOL_F;
+    };
+    let [x, y, w, h] = rect.map(|n| from_i64(i64::from(n)));
+    scm_list(&[
+        from_i64(crate::automation_observe::geometry_revision() as i64),
+        x,
+        y,
+        w,
+        h,
+    ])
+}
+
 /// Bound both spines, including cyclic or improper lists from Scheme.
 fn pop(pair: &mut Scm) -> Option<Scm> {
     if !to_bool(unsafe { ffi::scm_pair_p(*pair) }) {

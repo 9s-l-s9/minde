@@ -5,6 +5,7 @@ mod atspi;
 mod dbus;
 mod ipc;
 mod json;
+mod mapping;
 mod names;
 mod selector;
 mod snapshot;
@@ -20,7 +21,7 @@ const MAX_BODY: usize = 16 << 20;
 const USAGE: &str = "usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]\n";
 const STANDALONE: &str = "usage: minde-a11y OPERATION (--window ID [--ipc-socket PATH] | --pid PID --title TITLE) [OPTIONS]\n";
 const OPS: &[&str] = &[
-    "tree", "find", "inspect", "focus", "invoke", "click", "set-text", "select", "batch",
+    "tree", "find", "locate", "inspect", "focus", "invoke", "click", "set-text", "select", "batch",
 ];
 type Res<T> = Result<T, Failure>;
 #[derive(Debug)]
@@ -97,7 +98,7 @@ struct Options {
 }
 impl Options {
     fn read_only(&self) -> bool {
-        matches!(self.op.as_str(), "tree" | "find" | "inspect")
+        matches!(self.op.as_str(), "tree" | "find" | "locate" | "inspect")
     }
     fn field(&mut self, key: &str) -> Option<&mut Option<String>> {
         match key {
@@ -485,7 +486,12 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
         }
         let bus = bus.as_mut().unwrap();
 
-        selector::request(bus, &target, op, snapshot, &mut recheck)
+        let mapper = mapping::Mapper {
+            socket: &socket,
+            window: args.window.as_deref(),
+            deadline,
+        };
+        selector::request(bus, &target, op, snapshot, &mapper, &mut recheck)
     };
     if !batch {
         let value = request(o)?;

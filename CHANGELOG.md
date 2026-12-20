@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [`mindectl a11y locate`](doc/api.md#accessible-widgets) reports global
+  widget bounds for verified GTK3 Wayland surfaces and explains when
+  the coordinates cannot be verified.
+
 - [Layout previews](doc/guidance.md#preview-a-preset) show which windows
   and stacks will occupy a manual group's frames. Enter applies the
   displayed proposal once. Escape leaves the desktop as it was.

@@ -2,6 +2,7 @@ usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]
 
 tree                   List widget roles and names (--depth N).
 find                   Return the unique widget and its window-relative bounds.
+locate                 Also map verified widget bounds to global logical pixels.
 inspect                Read widget state, text, value and advertised actions.
 focus                  Ask the widget to take keyboard focus.
 invoke --action NAME   Perform an advertised action by its exact name.

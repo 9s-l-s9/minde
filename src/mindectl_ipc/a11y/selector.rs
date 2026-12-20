@@ -4,6 +4,7 @@ use super::{
     atspi::*,
     dbus::Bus,
     json::{quote, strings},
+    mapping::{Bounds, Mapper},
     names::{ROLES, STATES},
     snapshot::Snapshot,
     wire::{Value as V, malformed},
@@ -189,9 +190,9 @@ fn lookup(
     })?;
     found.ok_or_else(|| Failure::missing(label))
 }
-fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<String> {
+fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<Option<Bounds>> {
     if !has(&node.interfaces(b)?, "Component") {
-        return Ok("null".into());
+        return Ok(None);
     }
     // Some bridges only implement screen coordinates or return the invalid
     // rectangle sentinel for WINDOW. Translate valid screen extents against
@@ -200,23 +201,17 @@ fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<String> {
         Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
         other => other,
     };
-    let rect = if let Some(rect) = extents(b, node, 1)? {
-        Some(rect)
+    if let Some(rect) = extents(b, node, 1)? {
+        Ok(Some(Bounds::Window(rect)))
     } else if let Some([x, y, w, h]) = extents(b, node, 0)?
         && let Some([fx, fy, _, _]) = extents(b, frame, 0)?
     {
-        x.checked_sub(fx)
+        Ok(x.checked_sub(fx)
             .zip(y.checked_sub(fy))
-            .map(|(x, y)| [x, y, w, h])
+            .map(|(x, y)| Bounds::ScreenFallback([x, y, w, h])))
     } else {
-        None
-    };
-    Ok(rect.map_or_else(
-        || "null".into(),
-        |[x, y, w, h]| {
-            format!(r#"{{"x": {x}, "y": {y}, "width": {w}, "height": {h}, "space": "window"}}"#)
-        },
-    ))
+        Ok(None)
+    }
 }
 fn inspect(b: &mut Bus, node: &Node, desc: &str) -> Res<String> {
     let states = node.states(b)?;
@@ -387,6 +382,7 @@ pub fn request(
     target: &(u32, String),
     o: &Options,
     use_cache: bool,
+    mapper: &Mapper<'_>,
     recheck: &mut impl FnMut() -> Res<()>,
 ) -> Res<String> {
     let mut window = super::atspi::window(b, target.0, &target.1)?;
@@ -446,19 +442,28 @@ pub fn request(
         if o.op == "inspect" {
             inspect(b, &node, &desc)
         } else {
-            Ok(format!(
-                r#"{{{desc}, "bounds": {}}}"#,
-                bounds(b, &node, window)?
-            ))
+            let rect = bounds(b, &node, window)?;
+            let relative = rect.map_or_else(|| "null".into(), Bounds::json);
+            let mapping = if o.op == "locate" {
+                let result = mapper.locate(b, &node, window, rect)?;
+                recheck()?;
+                format!(r#", "mapping": {result}"#)
+            } else {
+                String::new()
+            };
+            Ok(format!(r#"{{{desc}, "bounds": {relative}{mapping}}}"#))
         }
     };
-    if use_cache && o.read_only() && o.depth.is_some_and(|d| d > 0) {
+    // A cached tree can omit a new sibling. Require the same live
+    // uniqueness check for projected targets as for named actions.
+    let use_cache = use_cache && o.read_only() && o.op != "locate";
+    if use_cache && o.depth.is_some_and(|d| d > 0) {
         let result = run(b, &window, Traversal::Probe);
         if !matches!(&result, Err(e) if e.code == "load-cache") {
             return result;
         }
     }
-    let snapshot = if use_cache && o.read_only() && o.depth != Some(0) {
+    let snapshot = if use_cache && o.depth != Some(0) {
         match Snapshot::load(b, &window.bus, target.0) {
             Ok(snapshot) => snapshot,
             Err(_) => {
