@@ -17,6 +17,8 @@
 (define (wm-set-floating . args) #t)
 (define (wm-raise-window . args) #t)
 (define (wm-focus-rect . args) #t)
+(define label-clears 0)
+(define (wm-clear-overlays) (set! label-clears (1+ label-clears)) #t)
 (define (wm-message . args) #t)
 (define (wm-log . args) #t)
 (define (wm-outputs) '((0 0 0 1279 721 "left") (1 1279 0 900 600 "right")))
@@ -74,7 +76,7 @@
 (test-equal "prevent title from reordering the numeric label" "A B"
   (caption (string #\A (integer->char #x202e) #\B)))
 (define (ticket q) (list (assq-ref q 'session) (assq-ref q 'token)))
-(let* ((before (desktop-snapshot))
+(let* ((before (desktop-snapshot)) (clears label-clears)
        (first (guidance! "preview" '("one")))
        (second (guidance! "preview" (cons "main-stack" (ticket first)))))
   (test-equal "old token cannot cancel" 'stale-state
@@ -87,6 +89,7 @@
   (test-equal "Escape cancels the replacement" 'cancelled
     (assq-ref (guidance! "answer" (ticket second)) 'status))
   (test-assert "no stale prompt or batch" (not (or active (input-active?))))
+  (test-equal "preview and dismissal preserve frame labels" clears label-clears)
   (test-equal "cancel did not change desktop" before (desktop-snapshot)))
 (let* ((before (desktop-snapshot)) (start moves)
        (draft (preset-proposal "main-stack"))

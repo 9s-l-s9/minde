@@ -109,6 +109,12 @@ for client in native x11; do
     [ "$(reports "$client" | sort -u | wc -l)" -eq 1 ]
 done
 echo 'ok - both clients receive the same clicks through independent hints'
+# fselect keeps an independent set of generation-guarded frame labels.
+# Its first label starts eight pixels inside the first frame.
+check '(begin (define labels (show-frame-overlays!)) (integer? labels))'
+picture labelled
+label=$(pixel labelled 9 9)
+[ "$label" != "$(pixel none 9 9)" ]
 check '(begin
   (define old (wm-show-hints (list native-mark) 250))
   (define new (wm-show-hints (list native-mark x11-mark) 10000 old))
@@ -117,6 +123,14 @@ check '(begin
 sleep 0.5
 check '(and (wm-hints-active? new) (not (wm-hints-active? brief))
             (not (wm-show-hints (list native-mark) 2000 old)))'
+picture replaced
+[ "$(pixel replaced 9 9)" = "$label" ]
+[ "$(pixel replaced "$nx" "$ny")" = FFCA3E ]
+check '(begin (clear-frame-overlays! labels) (wm-hints-active? new))'
+picture unlabelled
+[ "$(pixel unlabelled 9 9)" = "$(pixel none 9 9)" ]
+[ "$(pixel unlabelled "$nx" "$ny")" = FFCA3E ]
+echo 'ok - replacing and expiring hints preserve frame labels and clearing labels preserves hints'
 wm "(float-window! 1 '(100 100 540 400))" >/dev/null
 sleep 0.4
 check '(and (not (wm-hints-active? new))

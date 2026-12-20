@@ -11,6 +11,7 @@
 (define (wm-focus-window . args) #t)
 (define (wm-clear-focus) #t)
 (define (wm-focus-rect . args) #t)
+(define (wm-clear-overlays) (set! changes (1+ changes)) #t)
 (define (wm-message . args) #t)
 (define (wm-log . args) #t)
 (define (wm-output-geometry) '(0 0 1279 721))
