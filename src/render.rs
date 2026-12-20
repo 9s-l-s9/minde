@@ -196,17 +196,21 @@ impl BorderBuffers {
             ((x + w - t, y + t), (t, h - 2 * t)), // right
         ];
         out.reserve(4);
-        for (buf, (loc, sz)) in self.buffers.iter_mut().zip(rects) {
-            buf.update(sz, color);
+        for (buf, (loc, size)) in self.buffers.iter_mut().zip(rects) {
+            // Round shared endpoints once. Rounding the position and width
+            // independently can leave a seam or spill onto the next client.
+            let edge = Rectangle::<i32, Logical>::new(loc.into(), size.into());
+            let pixels = Rectangle::<i32, Physical>::from_extremities(
+                edge.loc.to_physical_precise_round(scale),
+                (edge.loc + edge.size).to_physical_precise_round(scale),
+            );
+            if pixels.is_empty() {
+                continue;
+            }
+            buf.update(pixels.size.to_logical(1), color);
             out.push(
-                SolidColorRenderElement::from_buffer(
-                    buf,
-                    Point::<i32, Logical>::from(loc).to_physical_precise_round(scale),
-                    scale,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into(),
+                SolidColorRenderElement::from_buffer(buf, pixels.loc, 1.0, 1.0, Kind::Unspecified)
+                    .into(),
             );
         }
     }
@@ -964,6 +968,28 @@ mod tests {
             );
             assert_eq!(elements[i].id(), elements[i + 4].id());
         }
+    }
+
+    #[test]
+    fn fractional_border_edges_meet_inside_the_target() {
+        use smithay::backend::renderer::element::Element;
+        use smithay::backend::renderer::gles::GlesRenderer;
+        let geo = Rectangle::new((100, 80).into(), (100, 60).into());
+        let scale = Scale::from(1.5);
+        let mut elements: Vec<MindeRenderElements<GlesRenderer>> = Vec::new();
+        BorderBuffers::default().append_elements(&mut elements, geo, scale, BORDER_COLOR, 3);
+        assert_eq!(
+            elements
+                .iter()
+                .map(|e| e.geometry(scale))
+                .collect::<Vec<_>>(),
+            [
+                Rectangle::new((150, 120).into(), (150, 5).into()),
+                Rectangle::new((150, 206).into(), (150, 4).into()),
+                Rectangle::new((150, 125).into(), (5, 81).into()),
+                Rectangle::new((296, 125).into(), (4, 81).into()),
+            ]
+        );
     }
 
     #[test]

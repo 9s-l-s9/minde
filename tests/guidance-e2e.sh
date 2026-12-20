@@ -149,3 +149,23 @@ x11=''
 sleep 0.4
 check '(not (wm-hints-active? last))'
 echo 'ok - expiry, replacement, floating, fullscreen, group change and unmap'
+
+# The target is global and logical. At scale 1.5 its physical extent is
+# [150,300) x [120,210). Avoid the outermost pixels as grim resamples
+# a fractional logical output size when stitching the capture.
+wm '(collapse-to-one-frame!)' >/dev/null
+sleep 0.3
+check '(begin (define previous (wm-show-hints (list (target 0 "Before")) 10000))
+              (integer? previous))'
+nested_wayland timeout 10 wlr-randr --output winit --pos -200,120 --scale 1.5
+sleep 0.5
+check '(begin
+  (define scaled (wm-show-hints (list (list 0 -100 200 100 60 "Scaled")) 10000))
+  (and (not (wm-hints-active? previous)) (integer? scaled)))'
+nested_wayland timeout 10 grim -o winit -s 1.5 "$OUT/scaled.png"
+[ "$(pixel scaled 151 121)" = FFCA3E ]
+[ "$(pixel scaled 298 208)" = FFCA3E ]
+[ "$(pixel scaled 301 208)" != FFCA3E ]
+[ "$(pixel scaled 298 211)" != FFCA3E ]
+check '(and (wm-hints-shown? scaled) (wm-dismiss-hints scaled))'
+echo 'ok - guidance follows the output origin and fractional scale'
