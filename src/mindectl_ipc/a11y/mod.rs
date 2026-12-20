@@ -196,6 +196,7 @@ impl Options {
 struct Args {
     options: Options,
     window: Option<String>,
+    permit: Option<String>,
     socket: Option<PathBuf>,
     pid: Option<i64>,
     title: Option<String>,
@@ -219,12 +220,15 @@ impl Args {
                 .split_once('=')
                 .map_or((option, None), |(k, v)| (k, Some(v)));
             if (key == "window" && parsed.window.is_some())
+                || (key == "permit" && parsed.permit.is_some())
                 || (key == "ipc-socket" && parsed.socket.is_some())
             {
                 return Err(Failure::usage(format!("provide --{key} only once")));
             }
-            if !matches!(key, "window" | "ipc-socket" | "pid" | "title" | "depth")
-                && parsed.options.field(key).is_none()
+            if !matches!(
+                key,
+                "window" | "permit" | "ipc-socket" | "pid" | "title" | "depth"
+            ) && parsed.options.field(key).is_none()
             {
                 return Err(Failure::usage(format!("unknown option: --{key}")));
             }
@@ -264,6 +268,7 @@ impl Args {
                     );
                 }
                 "ipc-socket" => parsed.socket = Some(value.into()),
+                "permit" => parsed.permit = Some(value.into()),
                 "pid" => parsed.pid = Some(integer()?),
                 "title" => parsed.title = Some(value.into()),
                 "depth" => parsed.options.depth = Some(integer()?),
@@ -277,6 +282,18 @@ impl Args {
         }
         if parsed.pid.is_some() != parsed.title.is_some() {
             return Err(Failure::usage("--title belongs with --pid"));
+        }
+        let o = &parsed.options;
+        if parsed.permit.is_some()
+            && (parsed.window.is_none()
+                || !matches!(o.op.as_str(), "click" | "set-text")
+                || o.depth.is_some()
+                || o.action.is_some()
+                || o.within_role.is_some()
+                || o.role.is_none()
+                || o.name.is_none())
+        {
+            return Err(Failure::usage("--permit requires one named window action"));
         }
         Ok(parsed)
     }
@@ -460,6 +477,9 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
                     "unknown-window",
                     "window identity changed during request",
                 ));
+            }
+            if let Some(permit) = &args.permit {
+                ipc::claim(&socket, permit, id, o, deadline)?;
             }
         } else if guarded {
             ipc::lock(&socket, deadline)?;

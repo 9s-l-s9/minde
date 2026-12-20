@@ -10,6 +10,9 @@
   #:use-module (minde compositor rust)
   #:use-module (minde compositor proposal)
   #:use-module (minde control)
+  #:use-module (minde assistance)
+  #:use-module (minde assistance-policy)
+  #:use-module (minde hooks)
   #:use-module (minde pointing)
   #:use-module (minde ui prompt)
   #:export (guidance!))
@@ -50,6 +53,7 @@
   (feedback question-feedback set-question-feedback!))
 
 (define %question #f)
+(define %generation 0)
 ;; Retain only the most recent answer. A slow client can lose its answer but
 ;; can never accept a result from a different question or compositor.
 (define %answer #f)
@@ -123,7 +127,7 @@
                    (or (eq? kind (question-kind %question))
                        (and (eq? kind 'pair) (eq? (question-kind %question) 'point))))))
     (result 'stale-state))
-   ((and (not previous) (or %question (not (%idle?)))) (result 'busy))
+   ((and (not previous) (or %question (assistant-active?) (not (%idle?)))) (result 'busy))
    ((rust-call 'wm-show-hints rows ttl (and previous (question-handle %question)))
     => (lambda (handle)
          (letrec* ((submit (lambda (text) (submit! q text prompt accept)))
@@ -283,9 +287,65 @@
                (reply q (result 'clarify)))))
       (result 'stale-state)))
 
+(define (stop-helper!)
+  ;; Invalidate even a delayed selector that has not dispatched yet.
+  (set! %generation (1+ %generation))
+  (assistant-stop!)
+  (when %question (finish! %question (result 'cancelled)))
+  (result 'stopped))
+
+(define (begin-helper!)
+  (stop-helper!)
+  (%idle?))
+
+(add-event-hook! 'session-lock stop-helper!)
+
+(define (mode-status)
+  (when %question (refresh! %question))
+  (acons 'generation %generation
+         (if %question
+             (result 'waiting (cons 'mode 'preview)
+                     (cons 'action (case (question-kind %question)
+                                     ((widget) 'click) ((choose) 'focus-window!)
+                                     ((preview) 'apply-layout!) ((point pair) 'arrange-pair!)
+                                     (else (question-kind %question))))
+                     (cons 'target (case (question-kind %question)
+                                     ((widget) (question-draft %question))
+                                     ((preview pair) (assq-ref (question-draft %question) 'group))
+                                     (else 'null))))
+             (assistant-status))))
+
+(define (selector-action! generation session revision request name args)
+  (let ((state (mode-status)))
+    (if (and (eq? (assq-ref state 'status) 'idle)
+             (= generation %generation)
+             (not (rust-call 'wm-session-locked?))
+             (member name selector-actions))
+        (perform-action! (string->symbol name) args #:session session
+                         #:if-revision revision #:request-id request)
+        (result 'error (cons 'session session) (cons 'request-id request)
+                '(error (code . mode-changed) (stage . validation))))))
+
 (define (guidance! operation arguments)
   "Handle a bounded local request. Never evaluate text supplied by a caller."
   (match (cons operation arguments)
+    (("assist-status") (mode-status))
+    (("assist-status" (? string? permit)) (assistant-status permit))
+    (("assist-stop") (stop-helper!))
+    (("assist-stop" (? string? permit)) (assistant-stop! permit))
+    (("assist-start" (? natural? generation) . args)
+     (if (= generation %generation)
+         (assistant-start! args begin-helper! ask! %run-after)
+         (result 'stale-state)))
+    (("assist-step" (? string? permit)) (assistant-step! permit))
+    (("assist-choose" (? natural? generation) . args)
+     (if (= generation %generation)
+         (guidance! "choose" args)
+         (result 'stale-state)))
+    (("assist-claim" . args) (assistant-claim! args))
+    (("assist-select" (? natural? generation) (? string? session) (? natural? revision)
+      (? string? request) (? string? name) (? list? args))
+     (selector-action! generation session revision request name args))
     (("choose" (? string? session) (? natural? revision) (? duration? ttl)
       (? list? ids))
      (if (and (<= 2 (length ids) 32) (every natural? ids))

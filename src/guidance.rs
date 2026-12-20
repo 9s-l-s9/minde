@@ -234,6 +234,7 @@ impl MindeState {
                 Timer::from_duration(Duration::from_millis(ms)),
                 move |_, _, state| {
                     if state.guidance.remove(id).is_some() {
+                        state.check_takeover();
                         state.schedule_redraw();
                     }
                     TimeoutAction::Drop
@@ -246,6 +247,7 @@ impl MindeState {
         }
         self.guidance.next = id;
         self.guidance.batches.push(Batch { id, timer, marks });
+        self.check_takeover();
         self.schedule_redraw();
         Some(id)
     }
@@ -255,6 +257,7 @@ impl MindeState {
             return false;
         };
         self.handle.remove(timer);
+        self.check_takeover();
         self.schedule_redraw();
         true
     }
@@ -291,6 +294,7 @@ impl MindeState {
         });
         self.guidance.batches = batches;
         if self.guidance.batches.len() != before {
+            self.check_takeover();
             self.schedule_redraw();
         }
     }

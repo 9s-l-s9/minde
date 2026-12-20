@@ -415,6 +415,64 @@ normal session, revision and receipt checks run before focus changes.
 The interactive option requires a live deterministic focus request and
 explicit execution permission. Classifiers cannot start a prompt.
 
+## Choose how the helper can act
+
+Start with `minde-agent assist`. The default is a dry run in Guide mode.
+Each live request needs a window ID, `--execute` and an explicit
+`--allow` for the requested operation. The helper uses local code only.
+`minde-agent status` reports the mode, target and action.
+`minde-agent stop` cancels the active request, including a layout preview.
+
+| Mode | Allowed request | What happens |
+|---|---|---|
+| `guide` | `click` | Describe the button for the user. Point at it when its position is verified. |
+| `preview` | `click` | Show the named button. Enter authorizes one activation. Escape cancels. |
+| `background` | `click`, `set-text` | Use the window's accessibility interface, even in a hidden group. Read back the edited field. |
+| `control` | `click`, `move`, `type` | Require `--take-over`, the focused window and a visible indicator. The first physical input stops the helper. |
+
+For example, replace 7 with the ID of a GTK dialog. Each command below
+is a separate choice. Only run one at a time.
+
+```sh
+minde-agent assist click --window 7 --within-name General --name Duplicate
+minde-agent assist click --window 7 --within-name General --name Duplicate \
+  --mode guide --execute --allow click
+minde-agent assist click --window 7 --within-name General --name Duplicate \
+  --mode preview --execute --allow click
+minde-agent assist set-text --window 7 --name Capacity --value 17 \
+  --mode background --execute --allow set-text
+minde-agent assist move --window 7 --role push-button --within-name General --name Duplicate \
+  --mode control --take-over --execute --allow move
+```
+
+`click` targets a named push button. Add `--within-name` for a unique
+ancestor when two buttons have the same label. The helper spends a
+single-use permit for the same window, operation, scope, role, name and
+value just before calling AT-SPI. `accepted` means the application
+accepted the click. Check its effect before continuing. `verified` for
+`set-text` means the text field matched the requested value on readback.
+A missing target or unsupported interface ends the operation. Background
+mode never synthesizes input, switches groups or uses the clipboard.
+An application can itself open a dialog or request focus on activation.
+
+`move` needs a [verified widget position](api.md#accessible-widgets).
+It moves the pointer once and leaves the click to the user. All helper
+clicks use the named interface. For a focused text editor, use
+`minde-agent assist type --window 9 --mode control --take-over --value hello --execute --allow type`.
+The helper accepts up to 64 printable characters from the current keyboard
+layout. Type only when the intended text area has focus.
+
+The indicator must reach the display before dispatch. During takeover
+any physical key, button, motion or other input first cancels queued steps
+and releases helper-held keys. The original user event continues through
+normal input handling. The result is `stopped` on interruption. Input
+already delivered or an application call already sent cannot be recalled.
+Confirmation waits up to 15 seconds. Guide and control indicators expire
+after at most 20 seconds. Switching modes, stopping or locking revokes
+pending work. These are checks on this helper within Minde's
+[control socket trust model](security.md#control-socket). Other trusted
+clients retain their own direct Scheme and AT-SPI interfaces.
+
 ## Optional classifier adapter
 
 `minde-agent` is a Guile Scheme client, with curl for optional HTTP providers.

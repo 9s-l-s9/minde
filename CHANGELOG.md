@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Helper modes](doc/agent-control.md#choose-how-the-helper-can-act)
+  separate passive guidance, confirmed previews, background widget
+  actions and interruptible control of the focused window.
+
 - [Point at two windows](doc/guidance.md#point-at-two-windows) with F8
   and preview a split from a local transcript. Swap the two placements
   while keeping the requested share with its window.

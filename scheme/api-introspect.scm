@@ -70,6 +70,14 @@
      "Return whether HANDLE is active and has appeared in a submitted frame on every target output.")
     (wm-map-surface-rect "(wm-map-surface-rect id x y width height surface-width surface-height)"
      "Translate a root-surface rectangle to (geometry-revision x y width height) in global logical pixels. Return #f unless the committed native surface size, visibility and hit target agree.")
+    (wm-begin-takeover "(wm-begin-takeover indicator id)"
+     "Arm one interruptible operation for focused window ID. INDICATOR is a live hint handle. Dismissing it or receiving physical input stops the operation.")
+    (wm-takeover-status "(wm-takeover-status indicator)"
+     "Return waiting, ready, running, done or stopped. Dispatch requires that INDICATOR has appeared in a submitted frame.")
+    (wm-takeover-type "(wm-takeover-type indicator text)"
+     "Queue up to 64 printable characters from the current keyboard layout for a ready takeover. Physical input cancels remaining steps.")
+    (wm-takeover-move "(wm-takeover-move indicator revision x y)"
+     "Move the pointer once inside the takeover target if the global logical position and geometry revision still agree. Never click.")
     (wm-border-color "(wm-border-color hex)"
      "Set the focus-border color from a \"#rrggbb\" string.")
     (wm-configure-appearance! "(wm-configure-appearance! settings)"

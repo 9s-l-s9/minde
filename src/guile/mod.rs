@@ -26,7 +26,8 @@ pub use startup::init;
 
 use ffi::Scm;
 use hints::{
-    wm_dismiss_hints, wm_hints_active, wm_hints_shown, wm_map_surface_rect, wm_show_hints,
+    wm_begin_takeover, wm_dismiss_hints, wm_hints_active, wm_hints_shown, wm_map_surface_rect,
+    wm_show_hints, wm_takeover_move, wm_takeover_status, wm_takeover_type,
 };
 use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::calloop::channel::Sender;
@@ -1933,6 +1934,10 @@ fn register_primitives() {
         register_gsubr("wm-hints-active?", 1, 0, gsubr!(wm_hints_active, 1));
         register_gsubr("wm-hints-shown?", 1, 0, gsubr!(wm_hints_shown, 1));
         register_gsubr("wm-map-surface-rect", 7, 0, gsubr!(wm_map_surface_rect, 7));
+        register_gsubr("wm-begin-takeover", 2, 0, gsubr!(wm_begin_takeover, 2));
+        register_gsubr("wm-takeover-status", 1, 0, gsubr!(wm_takeover_status, 1));
+        register_gsubr("wm-takeover-type", 2, 0, gsubr!(wm_takeover_type, 2));
+        register_gsubr("wm-takeover-move", 4, 0, gsubr!(wm_takeover_move, 4));
         register_gsubr("wm-border-color", 1, 0, gsubr!(wm_border_color, 1));
         register_gsubr(
             "wm-configure-appearance!",

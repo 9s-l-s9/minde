@@ -12,6 +12,8 @@
   #:use-module (srfi srfi-13)
   #:use-module (srfi srfi-14)
   #:use-module (json)
+  #:use-module (minde agent-assist)
+  #:use-module (minde assistance-policy)
   #:export (agent-main load-json read-json candidates-from deterministic-select
             provider-request parse-provider-response provider-select select-action
             evaluate execute-action discover-catalog command-json ref object
@@ -20,7 +22,7 @@
 (define %model "jev-1.13.0")
 (define %endpoint "https://api.typesafe.ai/v1/systemone")
 (define %max-json (* 1024 1024))
-(define %supported '("focus-window!" "switch-group!"))
+(define %supported selector-actions)
 (define %research
   '(("checked" . "2026-10-02")
     ("sources" . #("https://docs.typesafe.ai/api" "https://docs.typesafe.ai/models"
@@ -298,12 +300,15 @@
                      (rmdir directory)))))))
       (parse-provider-response answer candidates model))))
 (define* (command-json binary arguments #:optional (timeout 5))
-  (let ((port (apply open-pipe* OPEN_READ "timeout" "--signal=KILL" (number->string timeout)
-                     binary (append arguments '("--json")))))
+  (let* ((a11y? (equal? (car arguments) "a11y"))
+         (port (apply open-pipe* OPEN_READ "timeout" "--signal=KILL" (number->string timeout)
+                      binary (if a11y? arguments (append arguments '("--json"))))))
     (let* ((value (catch #t (lambda () (read-json-port port)) (lambda _ #f)))
            (status (close-pipe port)))
       (unless value (fail "transport-outcome-unknown"))
-      (unless (or (zero? status) (equal? (ref value "status") "error")) (fail "desktop-request-failed"))
+      (unless (or (zero? status) (equal? (ref value "status") "error")
+                  (and a11y? (string? (ref value "error"))))
+        (fail "desktop-request-failed"))
       value)))
 (define (discover-catalog call allowed)
   (let* ((capabilities (call "capabilities")) (actions (ref capabilities "actions")))
@@ -411,11 +416,14 @@
                           (cons "latency-p95-ms" (list-ref times (- (ceiling (* n 95/100)) 1)))))
             (cons "cases" (list->vector rows)))))
 
+(define %assist-options '("--mode" "--window" "--name" "--within-name" "--role" "--value" "--take-over"))
+
 (define (agent-main arguments)
   (catch #t
     (lambda ()
       (when (or (null? arguments) (member "--help" arguments))
         (display "usage: minde-agent select REQUEST | evaluate --corpus FILE\nOptions: --provider deterministic|jev|local --threshold N --endpoint URL --model NAME\n         --allow ACTION --execute [--interactive] --snapshot FILE --catalog FILE --output FILE\n         --timeout SECONDS --mindectl PATH\nDry-run by default; offline inputs cannot execute.\n")
+        (display "       minde-agent assist click|set-text|move|type --window ID [--mode guide|preview|background|control]\n         [--within-name PANEL] [--role ROLE] [--name NAME] [--value TEXT] [--take-over]\n         --execute --allow ACTION\n       minde-agent status | stop\n")
         (throw 'agent-exit 0))
       (let ((mode (car arguments)) (request #f) (options '()) (allowed '()) (execute? #f) (interactive? #f))
         (let loop ((rest (cdr arguments)))
@@ -423,6 +431,10 @@
             (() #t)
             (("--execute" . tail) (set! execute? #t) (loop tail))
             (("--interactive" . tail) (set! interactive? #t) (loop tail))
+            (("--take-over" . tail) (set! options (acons "--take-over" #t options)) (loop tail))
+            (((? (lambda (k) (member k %assist-options)) k) v . tail)
+             (when (assoc k options) (fail "duplicate-option"))
+             (set! options (acons k v options)) (loop tail))
             (("--allow" value . tail) (set! allowed (cons value allowed)) (loop tail))
             (((? (lambda (x) (member x '("--provider" "--threshold" "--endpoint" "--model" "--snapshot" "--catalog"
                                          "--corpus" "--output" "--timeout" "--mindectl"))) key) value . tail)
@@ -438,8 +450,19 @@
                (call (lambda args (command-json binary args timeout))))
           (unless (and (real? timeout) (finite? timeout) (< 0 timeout) (<= timeout 60)) (fail "invalid-timeout"))
           (when (and interactive? (not (string=? mode "select"))) (fail "interactive-focus-required"))
+          (when (and (not (equal? mode "assist"))
+                     (any (lambda (s) (ref options s)) %assist-options)) (fail "invalid-mode"))
+          (when (and (member mode '("assist" "status" "stop"))
+                     (any (lambda (s) (ref options s))
+                          '("--snapshot" "--catalog" "--corpus" "--provider" "--threshold" "--model" "--endpoint")))
+            (fail "live-local-request-required"))
           (let* ((result
                   (cond
+                   ((string=? mode "assist")
+                    (assist call request options allowed execute? timeout))
+                   ((member mode '("status" "stop"))
+                    (when (or request execute? (pair? allowed)) (fail "invalid-arguments"))
+                    (guide-request call (string-append "assist-" mode)))
                    ((string=? mode "evaluate")
                     (unless (and (ref options "--corpus") (not execute?)) (fail "evaluation-requires-corpus-and-no-execution"))
                     (evaluate (read-json (ref options "--corpus")) #:provider provider #:threshold threshold
@@ -449,10 +472,11 @@
                     (let ((snapshot (ref options "--snapshot")) (catalog (ref options "--catalog")))
                       (when (or (not (eq? (and snapshot #t) (and catalog #t))) (and snapshot execute?))
                         (fail "offline-inputs-cannot-execute"))
-                      (select-action request (if snapshot (read-json snapshot) (call "query" "desktop"))
+                      (let ((guarded (if execute? (guarded-selector call) call)))
+                        (select-action request (if snapshot (read-json snapshot) (call "query" "desktop"))
                                      (if catalog (read-json catalog) (discover-catalog call (if (null? allowed) %supported allowed)))
                                      #:provider provider #:threshold threshold #:timeout timeout #:endpoint endpoint #:model model
-                                     #:allowed allowed #:execute? execute? #:call call #:interactive? interactive?)))
+                                     #:allowed allowed #:execute? execute? #:call guarded #:interactive? interactive?))))
                    (else (fail "invalid-arguments"))))
                  (rendered (string-append (scm->json-string result) "\n")))
             (when (ref options "--output") (call-with-output-file (ref options "--output") (lambda (p) (display rendered p))))

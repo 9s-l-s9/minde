@@ -458,6 +458,14 @@ impl Fixture {
                                 if locked { "(ok #t)" } else { "(ok #f)" }
                             } else if locked {
                                 "(ok locked)"
+                            } else if expr.contains("assist-claim") {
+                                if expr == r##"(eq? 'granted (assq-ref (guidance! "assist-claim" '("case:1" 42 "click" "push-button" "OK" #f #f)) 'status))"##
+                                    && state.queries.iter().filter(|e| e.contains("assist-claim")).count() == 1
+                                {
+                                    "(ok #t)"
+                                } else {
+                                    "(ok #f)"
+                                }
                             } else if expr.contains("wm-map-surface-rect") {
                                 assert!(
                                     expr.contains("(wm-map-surface-rect 42 12 19 25 40 350 240)")
@@ -664,6 +672,53 @@ fn cli_rejects_duplicate_targets_before_ipc() {
     let negative = f.call(&["tree", "--window", "-1"], "");
     assert!(status(negative, 2).contains("invalid-target"));
     assert!(f.state.lock().unwrap().queries.is_empty());
+}
+#[test]
+fn assistant_permit_is_consumed_at_the_last_identity_check() {
+    let f = Fixture::new("");
+    let args = [
+        "click",
+        "42",
+        "--role",
+        "push-button",
+        "--name",
+        "OK",
+        "--permit",
+        "case:1",
+    ];
+    // Widget discovery and ambiguity handling run before the permit
+    // check. An unavailable target cannot spend an authorized click.
+    let mut missing = args;
+    missing[5] = "Missing";
+    err(&f, &missing, "not-found");
+    assert!(
+        !f.state
+            .lock()
+            .unwrap()
+            .queries
+            .iter()
+            .any(|e| e.contains("assist-claim"))
+    );
+    status(f.call(&args, ""), 0);
+    err(&f, &args, "not-authorized");
+    let mut invalid = args;
+    invalid[7] = "case:1\") (error \"oops\"";
+    err(&f, &invalid, "not-authorized");
+    let state = f.state.lock().unwrap();
+    assert_eq!(state.mutations.len(), 1);
+    assert!(
+        state
+            .queries
+            .last()
+            .unwrap()
+            .contains(r#"case:1\") (error \"oops\""#)
+    );
+    drop(state);
+    status(f.call(&["batch", "42", "--permit", "case:1"], "[]"), 2);
+    status(
+        f.call(&["focus", "42", "--permit", "case:1", "--name", "OK"], ""),
+        2,
+    );
 }
 #[test]
 fn complete_partial_empty_and_invalid_cache_lists() {

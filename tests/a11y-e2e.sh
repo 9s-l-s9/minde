@@ -19,9 +19,14 @@ if [ "${1:-}" != --isolated ]; then
     exit $?
 fi
 . tests/lib/nested-compositor.sh
+. tests/lib/assist-gtk.sh
 out=${MINDE_A11Y_E2E_OUT:-$(mktemp -d /tmp/minde-a11y-e2e.XXXXXX)}
 fixture_pid=
+editor_pid='' helper_pid=''
 cleanup() {
+    for pid in "$editor_pid" "$helper_pid"; do
+        [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    done
     if [ -n "$fixture_pid" ]; then
         kill "$fixture_pid" 2>/dev/null || true
         wait "$fixture_pid" 2>/dev/null || true
@@ -141,14 +146,26 @@ OPS
     a11y inspect --within-name Geräteeinstellungen --role push-button --name Duplicate >"$out/actions.json"
     action=$(jq -er '.result.actions[] | select(. == "click")' "$out/actions.json")
     a11y invoke --within-name Geräteeinstellungen --role push-button --name Duplicate --action "$action"
+    expected=$(jq -cn --argjson list "$expected" '$list + ["Geräteeinstellungen"]')
+    capacity=3
+    if [ "$backend" = wayland ]; then
+        assist_gtk "$id" "$out"
+        expected=$(jq -cn --argjson list "$expected" '$list + ["General", "General", "General"]')
+        capacity=17
+    fi
     a11y click --role push-button --name Finish
     for _ in $(seq 1 50); do
         [ -s "$result_dir/submitted.json" ] && break
         sleep 0.1
     done
-    jq -e --argjson expected "$expected" \
-        '. == ["hours", "3", ($expected + ["Geräteeinstellungen"]), true]' "$result_dir/submitted.json"
+    jq -e --argjson expected "$expected" --arg capacity "$capacity" \
+        '. == ["hours", $capacity, $expected, true]' "$result_dir/submitted.json"
     wait "$fixture_pid"
     fixture_pid=
+    if [ -n "$editor_pid" ]; then
+        kill "$editor_pid" 2>/dev/null || true
+        wait "$editor_pid" 2>/dev/null || true
+        editor_pid=
+    fi
     echo "$backend GTK3 semantic form actions passed"
 done

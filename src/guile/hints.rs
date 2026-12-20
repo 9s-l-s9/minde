@@ -3,6 +3,36 @@
 use super::*;
 use crate::guidance::{MAX_MARKS, Request};
 
+pub(super) unsafe extern "C" fn wm_begin_takeover(handle: Scm, id: Scm) -> Scm {
+    let (Some(handle), Some(id)) = (to_i64(handle), to_id(id)) else {
+        return ffi::SCM_BOOL_F;
+    };
+    from_bool(with_state(|s| s.begin_takeover(handle, id)).unwrap_or(false))
+}
+
+pub(super) unsafe extern "C" fn wm_takeover_status(handle: Scm) -> Scm {
+    let status = to_i64(handle)
+        .and_then(|handle| with_state(|s| s.takeover_status(handle)))
+        .unwrap_or("stopped");
+    from_symbol(status)
+}
+
+pub(super) unsafe extern "C" fn wm_takeover_type(handle: Scm, text: Scm) -> Scm {
+    let (Some(handle), Some(text)) = (to_i64(handle), to_string_lossy(text)) else {
+        return ffi::SCM_BOOL_F;
+    };
+    from_bool(with_state(|s| s.takeover_type(handle, &text)).unwrap_or(false))
+}
+
+pub(super) unsafe extern "C" fn wm_takeover_move(handle: Scm, epoch: Scm, x: Scm, y: Scm) -> Scm {
+    let (Some(handle), Some(epoch), Some(x), Some(y)) =
+        (to_i64(handle), to_id(epoch), to_i32(x), to_i32(y))
+    else {
+        return ffi::SCM_BOOL_F;
+    };
+    from_bool(with_state(|s| s.takeover_move(handle, epoch, x, y)).unwrap_or(false))
+}
+
 pub(super) unsafe extern "C" fn wm_map_surface_rect(
     id: Scm,
     x: Scm,
