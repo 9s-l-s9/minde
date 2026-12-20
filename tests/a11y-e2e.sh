@@ -108,11 +108,15 @@ for backend in wayland x11; do
     locate() {
         a11y locate --within-name "$1" --role push-button --name Duplicate
     }
+    expected='[]'
     if [ "$backend" = wayland ]; then
-        for placement in tiled floating resized; do
+        for placement in tiled floating resized scaled; do
             case $placement in
                 floating) scripts/mindectl eval "(float-window! $id '(290 205 640 370))" ;;
                 resized) scripts/mindectl eval "(begin (set-float-geometry! $id '(450 85 510 480)) (sync-frames!))" ;;
+                scaled)
+                    nested_wayland timeout 10 wlr-randr --output winit --pos -200,-50 --scale 1.5
+                    scripts/mindectl eval "(begin (set-float-geometry! $id '(-80 20 580 370)) (sync-frames!))" ;;
             esac
             sleep 0.5
             for scope in General Geräteeinstellungen; do
@@ -122,14 +126,14 @@ for backend in wayland x11; do
                        and .result.mapping.bounds.space == "logical"' "$json"
                 x=$(jq '.result.mapping.bounds | .x + (.width / 2 | floor)' "$json")
                 y=$(jq '.result.mapping.bounds | .y + (.height / 2 | floor)' "$json")
+                if [ "$placement" = scaled ]; then [ "$x" -lt 0 ]; fi
                 scripts/mindectl eval "(begin (wm-warp-pointer $x $y) (wm-click 'left))" >/dev/null
+                expected=$(jq -cn --argjson list "$expected" --arg name "$scope" '$list + [$name]')
                 sleep 0.2
             done
         done
-        expected='["General","Geräteeinstellungen","General","Geräteeinstellungen","General","Geräteeinstellungen"]'
     else
         locate General | jq -e '.result.mapping.status == "unavailable"'
-        expected='[]'
     fi
     a11y batch >"$out/$backend-batch.json" <<'OPS'
 [{"op":"select","role":"combo-box","name":"Model time units","value":"hours"},
