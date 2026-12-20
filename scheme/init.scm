@@ -154,21 +154,24 @@ when the binding fires, or a nested keymap. Global binding, always active."
            (unless children
              (set! children (make-hash-table))
              (hash-set! %binding-submaps parent children))
-           (hash-set! children key child))
+           ;; A direct hash-set! in a personal configuration can bypass
+           ;; bind-prefix-key!. Never follow metadata for a replaced thunk.
+           (hash-set! children key (cons (hash-ref parent key) child)))
           (children (hash-remove! children key)))))
 
 (define (binding-submap parent key)
-  (let ((children (hash-ref %binding-submaps parent)))
-    (and children (hash-ref children key))))
+  (let* ((children (hash-ref %binding-submaps parent))
+         (entry (and children (hash-ref children key))))
+    (and entry (eq? (car entry) (hash-ref parent key)) (cdr entry))))
 
 (define (copy-binding-submaps! source target)
   (let ((children (hash-ref %binding-submaps source)))
     (when children
       (hash-for-each
-       (lambda (key child)
-         (when (and (hash-ref source key)
-                    (eq? (hash-ref source key) (hash-ref target key)))
-           (set-binding-submap! target key child)))
+       (lambda (key _)
+         (let ((child (binding-submap source key)))
+           (when (and child (eq? (hash-ref source key) (hash-ref target key)))
+             (set-binding-submap! target key child))))
        children))))
 
 (define (set-binding-doc! keymap key doc)
@@ -240,6 +243,7 @@ key: (bind-prefix-key! \"A\" (make-keymap \"c\" thunk1 \"d\" thunk2))."
 ;; (set-prefix-key (kbd "Print")) setup.
 (define %prefix-mods (mods->bitmask '(ctrl)))
 (define %prefix-key "t")
+(define %exit-key (cons 12 "BackSpace"))
 
 (define (set-prefix-key! mods key)
   "Set the prefix to KEY (an xkb keysym name string) with modifier list
@@ -352,6 +356,12 @@ same action belong to one modal operation and may transition without cleanup."
 ;; ("W"), so letter bindings don't need "S-".
 (define (key-spec mods-bitmask keysym-name)
   (key:key-notation mods-bitmask keysym-name))
+
+;; Read the live maps on every query. A reload replaces them wholesale.
+(define %compiled-bindings (make-weak-key-hash-table))
+((@@ (minde teaching) configure-teaching!)
+ (lambda () (list (cons %prefix-mods %prefix-key) %prefix-bindings %keybindings
+                  %exit-key binding-submap modifier-keysym? %compiled-bindings)))
 
 ;; Command mode (StumpWM command-mode): while on, the prefix map stays
 ;; armed for EVERY key -- no prefix needed -- until Return/C-g/Escape
@@ -1316,7 +1326,12 @@ reload baseline, including globals. Call once after adding imperative bindings."
     (let* ((command (command-ref (cadr action)))
            (arguments (validate-command-arguments (cadr action) (caddr action)))
            (proc (command-procedure command)))
-      (list (lambda () (apply proc arguments)) (command-summary command) #f)))
+      (if (null? arguments)
+          (list proc (command-summary command) #f)
+          (let ((thunk (lambda () (apply proc arguments))))
+            ;; A call with arguments is distinct from a palette action.
+            (hashq-set! %compiled-bindings thunk 'parameterized)
+            (list thunk (command-summary command) #f)))))
    (else
     (let* ((fields (cdr action))
            (child (make-hash-table)) (docs (make-hash-table))
@@ -1324,8 +1339,10 @@ reload baseline, including globals. Call once after adding imperative bindings."
       (apply-configuration-bindings! (cdr (assq 'bindings fields)) child docs #f)
       (hash-set! %binding-docs child docs)
       (list (if enter
-                (let ((proc (car (compile-configuration-action enter))))
-                  (lambda () (proc) child))
+                (let* ((proc (car (compile-configuration-action enter)))
+                       (thunk (lambda () (proc) child)))
+                  (hashq-set! %compiled-bindings thunk (hashq-ref %compiled-bindings proc proc))
+                  thunk)
                 child)
             (cadr (assq 'description fields)) child)))))
 
@@ -1375,6 +1392,8 @@ reload baseline, including globals. Call once after adding imperative bindings."
     (hash-set! %binding-docs candidate candidate-docs)
     (set! %keybindings globals)
     (set! %global-binding-docs global-docs)
+    (let ((exit (configuration-emergency-exit config)))
+      (set! %exit-key (and exit (cons (key:modifiers->bitmask (car exit)) (cadr exit)))))
     (set-prefix-key! (configuration-prefix-modifiers config)
                      (configuration-prefix-key config))))
 

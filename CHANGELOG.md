@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Shortcut help](doc/agent-control.md#learn-a-shortcut) reads live
+  keymaps, explains both ways to move a window to the next group and
+  can offer a session-only palette entry for approval.
+
 - [Helper modes](doc/agent-control.md#choose-how-the-helper-can-act)
   separate passive guidance, confirmed previews, background widget
   actions and interruptible control of the focused window.

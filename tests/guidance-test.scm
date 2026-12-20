@@ -231,5 +231,18 @@
       (assq-ref (guidance! "assist-select" (list gen (assq-ref r 'session) (assq-ref r 'revision)
                                                (assq-ref r 'request-id) "focus-window!" '((window . 0))))
                 'status))))
+(let* ((gen (generation))
+       (offer (guidance! "palette" (list gen "group:stay" "send-later" #t)))
+       (mine (lambda () 'untouched)))
+  (test-equal "previewing a name does not claim it" 'waiting (assq-ref offer 'status))
+  ((@ (minde commands) register-command!) 'send-later mine #:category 'test #:summary "Mine")
+  (input-handle-key! 0 "Return" "")
+  (test-assert "registration race leaves the user's procedure intact"
+    (and (memq (assq-ref (guidance! "answer" (ticket offer)) 'status) '(name-taken stale-state))
+         (eq? mine ((@ (minde commands) command-procedure)
+                    ((@ (minde commands) command-ref) 'send-later)))))
+  (guidance! "assist-stop" '())
+  (test-equal "stop invalidates a delayed registration request" 'stale-state
+    (assq-ref (guidance! "palette" (list gen "group:stay" "late" #t)) 'status)))
 (test-end "guidance")
 (exit (zero? (test-runner-fail-count runner)))

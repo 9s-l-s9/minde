@@ -82,6 +82,7 @@ check-control-e2e:
 	sh tests/guidance-e2e.sh
 	sh tests/guide-dialog-e2e.sh
 	sh tests/assist-e2e.sh
+	sh tests/teach-e2e.sh
 
 check-static:
 	@command -v shellcheck >/dev/null 2>&1 || { \
@@ -193,6 +194,7 @@ check-e2e:
 	sh tests/guidance-e2e.sh
 	sh tests/guide-dialog-e2e.sh
 	sh tests/assist-e2e.sh
+	sh tests/teach-e2e.sh
 	sh tests/session-lock-e2e.sh
 	sh tests/output-management-e2e.sh
 	sh tests/output-scheme-e2e.sh

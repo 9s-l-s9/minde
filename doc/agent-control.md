@@ -415,6 +415,51 @@ normal session, revision and receipt checks run before focus changes.
 The interactive option requires a live deterministic focus request and
 explicit execution permission. Classifiers cannot start a prompt.
 
+## Learn a shortcut
+
+Ask for the current keys from a running session. Use `--text` for a
+readable answer. Omit it for JSON. Add `--scheme` to see the expression.
+
+```sh
+minde-agent teach 'Wie verschiebe ich dieses Fenster in die nächste Gruppe?' --text
+minde-agent teach group:stay --scheme
+minde-agent teach group:follow --scheme
+minde-agent teach 'focus-next-window!' --text
+```
+
+The question has two answers. `group:stay` sends the active window to
+the next group and leaves you here. The portable configuration has no
+shortcut for this variant. `group:follow` takes you with the window.
+Its portable shortcut is `C-t g m`. Press Ctrl and t together, release
+them, then press g and m in sequence. Both operations require another
+group and a focused window.
+
+The helper reads the current prefix, nested maps and global bindings
+without pressing keys or invoking a command. You can also give it the
+exact name of a registered zero-argument command. The JSON `keys` list
+contains only matches by procedure identity. `entry-hooks` lists paths
+that also run a command on the way into a keymap. `opens-map` lists
+sequences that leave a keymap active. `binding` is `unbound`
+when no binding exists, or `unknown` when an opaque custom procedure or
+an incomplete map traversal prevents a definite answer. Similar help
+text never counts as a match.
+
+### Use the palette later
+
+```sh
+minde-agent palette group:follow
+minde-agent palette group:stay --name send-on
+minde-agent palette group:stay --name send-on --execute --allow 'register-command!'
+```
+
+An existing palette command is returned by name. For an operation without
+an entry, the second example previews a new name in the terminal. The
+third opens a confirmation prompt. Enter adds the entry for this session
+only. Escape, an intervening change, or a timeout discards the proposal.
+An existing name is never overwritten. Nothing edits the configuration.
+Open the palette (`C-t space` by default), type `send-on` and press Enter.
+It moves whichever window has focus when you invoke the command.
+
 ## Choose how the helper can act
 
 Start with `minde-agent assist`. The default is a dry run in Guide mode.

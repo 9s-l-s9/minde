@@ -11,7 +11,7 @@
   #:use-module (minde compositor frames)
   #:use-module (minde compositor rust)
   #:use-module (minde control)
-  #:export (assistant-active? assistant-start! assistant-stop! assistant-status
+  #:export (assistant-active? assistant-start! assistant-stop! assistant-status assistant-banner
             assistant-step! assistant-claim!))
 
 (define-record-type <run>
@@ -90,16 +90,18 @@
              (if name (string-append "  " name) "")
              (if (equal? mode "control") "   Any input stops" "")))))
 
+(define (assistant-banner description)
+  ;; Mark a strip on the user's output, never switch to a hidden target.
+  (match (assv (current-head-id) (heads))
+    ((_ x y w h)
+     (let ((width (min 560 w)))
+       (list (list #f (+ x (quotient (- w width) 2)) y width (min 100 h) description))))
+    (_ '())))
+
 (define (marks id description mapping)
   (if mapping
       (list (append (list id) (cdr mapping) (list description)))
-      ;; A hidden background target cannot be used to position a label.
-      ;; Mark a strip on the user's output, never switch to the target.
-      (match (assv (current-head-id) (heads))
-        ((_ x y w h)
-         (let ((width (min 560 w)))
-           (list (list #f (+ x (quotient (- w width) 2)) y width (min 100 h) description))))
-        (_ '()))))
+      (assistant-banner description)))
 
 (define (activate! session revision mode id action selector mapping rows later)
   (let ((handle (rust-call 'wm-show-hints rows (if (equal? mode "preview") 4000 20000) #f)))

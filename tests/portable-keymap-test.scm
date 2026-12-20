@@ -214,6 +214,56 @@
 
 (check "portable startup does not capture the optional legacy map"
        (and (not %configuration-base-bindings) (not (hash-ref %prefix-bindings "M-G"))))
+(define (lesson task) (guidance! "teach" (list task #f)))
+(define (keys-for task) (assq-ref (lesson task) 'keys))
+(let* ((task "Wie verschiebe ich dieses Fenster in die nächste Gruppe?")
+       (choices (assq-ref (lesson task) 'choices)))
+  (check "explain both focus outcomes, Scheme only on request"
+         (and (equal? (map (lambda (c) (assq-ref c 'focus)) choices) '(stay follow))
+              (equal? (map (lambda (c) (assq-ref c 'keys)) choices) '(() ("C-t g m")))
+              (eq? (assq-ref (car choices) 'binding) 'unbound)
+              (not (any (lambda (c) (assq 'scheme c)) choices))))
+  (check "distinguish map entry hooks without running them"
+         (equal? (assq-ref (lesson "focus-next-window!") 'entry-hooks) '("C-t w n"))))
+(let ((calls 0))
+  (define (my-action!) (set! calls (1+ calls)))
+  (register-command! 'my-action! my-action!
+                     #:category 'test #:parameters '()
+                     #:summary "Move the window to the next group and follow.")
+  (apply-configuration!
+   (validate-configuration
+    '(minde-config (version 1) (prefix () "Print")
+      (global-bindings ("s-F6" my-action!) ("Print" my-action!)
+                       ("C-M-BackSpace" my-action!))
+      (bindings
+       ("g" #f)
+       ("z" (keymap (description "new map") (enter my-action!)
+              (bindings ("n" (keymap (description "inner map")
+                                (bindings ("C-m" move-current-window-to-next-group-and-follow!)
+                                          ("k" (call my-action! ()))))))))))))
+  (check "override and deeply nested modified key"
+         (equal? (keys-for "group:follow") '("Print z n C-m")))
+  (check "do not suggest shadowed globals or rely on duplicate summaries"
+         (equal? (keys-for "my-action!") '("Print z" "Print z n k" "s-F6")))
+  (check "identify the command run on entering a map"
+         (equal? (assq-ref (lesson "my-action!") 'opens-map) '("Print z")))
+  (check "lookups never enter maps or run a command" (zero? calls))
+  (hash-set! %prefix-bindings "z" (lambda () (set! calls (1+ calls))))
+  (check "raw replacement discards stale submap metadata"
+         (and (not (binding-submap %prefix-bindings "z"))
+              (eq? 'unknown (assq-ref (lesson "group:follow") 'binding))
+              (null? (keys-for "group:follow"))))
+  (let ((cycle (make-keymap)))
+    (hash-set! cycle "x" cycle)
+    (hash-set! cycle "question" my-action!)
+    (hash-set! cycle "Control_L" my-action!)
+    (bind-prefix-key! "t" cycle)
+    (check "cycles and reserved keys do not create suggested bindings"
+           (equal? (keys-for "my-action!") '("s-F6"))))
+  (bind-prefix-key! "m" move-window-to-next-group!)
+  (check "direct override uses the actual non-following procedure"
+         (and (equal? (keys-for "group:stay") '("Print m"))
+              (null? (keys-for "group:follow")) (zero? calls))))
 (define %recorded-actions '())
 (register-command! 'record-key! (lambda (value) (set! %recorded-actions (cons value %recorded-actions)))
                    #:category 'test

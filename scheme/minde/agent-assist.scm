@@ -8,7 +8,7 @@
   #:use-module (srfi srfi-14)
   #:use-module (minde assistance-policy)
   #:use-module ((minde control-client) #:select (read-one-datum))
-  #:export (assist guarded-selector guide-request))
+  #:export (assist guarded-selector guide-request palette-request teach-text))
 
 (define (fail code) (throw 'agent-error code))
 (define (guide-request call op . args) (call "guide" op (format #f "~s" args)))
@@ -105,6 +105,54 @@
 (define (deadline seconds)
   (let ((end (+ (get-internal-real-time) (* seconds internal-time-units-per-second))))
     (lambda () (>= (get-internal-real-time) end))))
+
+(define (palette-request call task name allowed execute?)
+  (when (and (or execute? (pair? allowed)) (not (member "register-command!" allowed)))
+    (fail "execution-not-authorized"))
+  (let* ((epoch (generation (guide-request call "assist-status")))
+         (reply (guide-request call "palette" epoch task name execute?))
+         (session (assoc-ref reply "session")) (token (assoc-ref reply "token")))
+    (wait-for reply (lambda () (guide-request call "answer" session token)) (deadline 16)
+              (lambda () (guide-request call "cancel" session token)))))
+
+(define (teach-text request result)
+  (define german? (string-contains-ci request "fenster"))
+  (define (local de en) (if german? de en))
+  (define (explain info)
+    (let ((keys (vector->list (assoc-ref info "keys")))
+          (scheme (assoc-ref info "scheme")))
+      (string-append
+       (match (assoc-ref info "focus")
+         ("stay" (local "Verschiebe das aktive Fenster in die nächste Gruppe. Du bleibst hier."
+                        (assoc-ref info "summary")))
+         ("follow" (local "Verschiebe das aktive Fenster in die nächste Gruppe und folge ihm."
+                          (assoc-ref info "summary")))
+         (_ (assoc-ref info "summary")))
+       "\n  " (assoc-ref info "operation") "   "
+       (cond ((pair? keys) (string-join keys ", "))
+             ((equal? (assoc-ref info "binding") "unknown")
+              (local "Keine sicher erkannte Belegung." "No binding could be verified."))
+             (else (local "Keine Taste belegt." "No key bound.")))
+       (if (assoc-ref info "unidentified?")
+           (local "\n  Einige Belegungen lassen sich nicht sicher zuordnen."
+                  "\n  Some bindings could not be identified.") "")
+       (if (positive? (vector-length (assoc-ref info "entry-hooks")))
+           (string-append (local "\n  Führt unterwegs einen weiteren Befehl aus   "
+                                 "\n  Also runs an entry command   ")
+                          (string-join (vector->list (assoc-ref info "entry-hooks")) ", ")) "")
+       (if (positive? (vector-length (assoc-ref info "opens-map")))
+           (string-append (local "\n  Öffnet ein Tastenmenü   " "\n  Opens a keymap   ")
+                          (string-join (vector->list (assoc-ref info "opens-map")) ", ")) "")
+       (if scheme (string-append "\n  " scheme) "")
+       (if (member (assoc-ref info "focus") '("stay" "follow"))
+           (string-append "\n  minde-agent palette " (assoc-ref info "operation")
+                          (if (assoc-ref info "palette") "" " --name send-on")) ""))))
+  (match (assoc-ref result "status")
+    ("clarify" (string-join (map explain (vector->list (assoc-ref result "choices"))) "\n\n"))
+    ("explained" (explain result))
+    ("arguments-required" "This command requires arguments.")
+    ("unknown-command" "Unknown task or command.")
+    (other other)))
 
 (define (assist call action options allowed execute? timeout)
   (define (option name) (assoc-ref options name))
