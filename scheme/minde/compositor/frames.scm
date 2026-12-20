@@ -1857,6 +1857,48 @@ encloses the current frame. Ratio is clamped to [1/10, 9/10]."
         (apply resize-subtree! split rect)
         (sync-frames!)))))
 
+;; A voice step changes the selected leaf's width, independently of
+;; which side of the nearest horizontal split it occupies. Use its actual
+;; integer width. Odd initial splits need not equal round(span * ratio).
+(define %width-step 32)
+
+(define (frame-width-plan wanted)
+  ;; Return the exact achievable width and a deferred commit, or #f.
+  ;; Plan the entire subtree first. Do not disturb vertical divisions or
+  ;; apply a partial change if a deeply nested sibling would disappear.
+  (let ((split (find-oriented-ancestor %current-frame 'horizontal)))
+    (and split
+         (let* ((rect (subtree-rect split)) (span (caddr rect))
+                (left? (memq %current-frame (frame-leaves (split-child-a split))))
+                (old (frame-w %current-frame))
+                (limit (max 1 (round (/ span 10))))
+                (width (or wanted (min (- span limit) (+ old %width-step))))
+                (divider (if left? width (- span width)))
+                (updates '()))
+           (define (plan node x w)
+             (cond
+              ((not (positive? w)) #f)
+              ((frame-node? node)
+               (set! updates (cons (list node x w) updates)) #t)
+              ((eq? (split-orientation node) 'vertical)
+               (and (plan (split-child-a node) x w) (plan (split-child-b node) x w)))
+              (else
+               (let ((a (inexact->exact (round (* w (split-ratio node))))))
+                 (and (plan (split-child-a node) x a)
+                      (plan (split-child-b node) (+ x a) (- w a)))))))
+           (and (<= limit old (- span limit)) (<= limit width (- span limit))
+                (<= 1 (abs (- width old)) %width-step)
+                (plan (split-child-a split) (car rect) divider)
+                (plan (split-child-b split) (+ (car rect) divider) (- span divider))
+                (cons width
+                      (lambda ()
+                        (set-split-ratio! split (min 9/10 (max 1/10 (/ divider span))))
+                        (for-each (lambda (update)
+                                    (set-frame-x! (car update) (cadr update))
+                                    (set-frame-w! (car update) (caddr update)))
+                                  updates)
+                        (sync-frames!))))))))
+
 (define (balance-frames!)
   "Resets every split's ratio so all leaf frames get equal shares
 (weighted by leaf count on each side), StumpWM's balance-frames."

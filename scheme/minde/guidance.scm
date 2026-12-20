@@ -15,6 +15,8 @@
   #:use-module (minde hooks)
   #:use-module (minde pointing)
   #:use-module (minde teaching)
+  #:use-module (minde voice)
+  #:use-module (minde voice-commands)
   #:use-module (minde ui prompt)
   #:export (guidance!))
 
@@ -133,6 +135,7 @@
     => (lambda (handle)
          (letrec* ((submit (lambda (text) (submit! q text prompt accept)))
                    (q (make-question session revision handle handle deadline submit kind draft #f)))
+           (clear-voice!)
            (set! %question q)
            (show-prompt! q prompt "")
            (watch! q)
@@ -291,6 +294,7 @@
 (define (stop-helper!)
   ;; Invalidate even a delayed selector that has not dispatched yet.
   (set! %generation (1+ %generation))
+  (clear-voice!)
   (assistant-stop!)
   (when %question (finish! %question (result 'cancelled)))
   (result 'stopped))
@@ -335,9 +339,23 @@
           15000 (string-append summary "\nEnter to add for this session, Esc to cancel ")
           accept #:kind 'palette #:draft name)))
 
+(define (voice-ready? generation)
+  (and (= generation %generation) (not (rust-call 'wm-session-locked?))
+       (eq? 'idle (assq-ref (mode-status) 'status)) (%idle?)))
+
 (define (guidance! operation arguments)
   "Handle a bounded local request. Never evaluate text supplied by a caller."
   (match (cons operation arguments)
+    (("voice" (? natural? generation) (? string? session) (? natural? revision)
+      (? symbol? intent) (? symbol? action) request utterance)
+     (cond ((not (and (or (not utterance) (utterance-id? utterance))
+                      (or (not request) (string? request)))) (result 'invalid-arguments))
+           ((voice-ready? generation)
+            (voice! session revision intent action request utterance %run-after))
+           (else (result 'abstained '(reason . mode-changed)))))
+    (("voice-ack" (? natural? generation) (? string? session) (? string? request))
+     (if (voice-ready? generation) (acknowledge-voice! session request)
+         (result 'abstained '(reason . mode-changed))))
     (("teach" (? string? text) (? boolean? scheme?))
      (if (rust-call 'wm-session-locked?) (result 'unavailable) (teach text scheme?)))
     (("palette" (? natural? generation) (? string? text) name (? boolean? execute?))

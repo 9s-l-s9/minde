@@ -121,7 +121,9 @@ The initial typed actions are:
 | `set-window-floating!` | `window`, `enabled` | State checked; changing it focuses the target |
 | `set-window-fullscreen!` | `window`, `enabled` | State checked in the target's group; enabling a changed state focuses the target |
 | `split-frame!` | `group`, `head`, `frame`, `direction` | Explicit manual frame split |
+| `resize-frame-width!` | `group`, `head`, `frame`, `width` | Set the selected manual frame to an absolute width within 32 logical pixels of its current width |
 | `apply-layout!` | `group`, `head`, `layout` | Named layout applied to a manual group head |
+| `arrange-pair!` | `group`, `head`, `left`, `right`, `larger` | Tile the chosen pair in the current group, with two thirds for the larger side or equal widths |
 | `close-window!` | `window` | Pending until the window disappears |
 | `screenshot` | `path`, optional `window` | Pending until capture succeeds or fails |
 
@@ -517,6 +519,55 @@ after at most 20 seconds. Switching modes, stopping or locking revokes
 pending work. These are checks on this helper within Minde's
 [control socket trust model](security.md#control-socket). Other trusted
 clients retain their own direct Scheme and AT-SPI interfaces.
+
+## Local voice commands
+
+Send a **final transcript** to `minde-agent voice` on a separate command
+shortcut. Leave ordinary dictation attached to your text editor. Your
+dictation tool owns the microphone and speech recognition. The local
+selector normalizes case and trailing punctuation, looks up a fixed
+intent, and sends only that intent and the authorization data to Minde.
+No provider, shell command or Scheme expression is selected by the text.
+
+| Transcript | Effect | Allow |
+|---|---|---|
+| Nächstes Fenster | Focus the next window in this group | `focus-window!` |
+| Etwas breiter | Widen the selected frame by up to 32 logical pixels | `resize-frame-width!` |
+| Noch mehr, Noch einmal | Widen the same frame once more | `resize-frame-width!` |
+| Zurück | Restore the width before the last step | `resize-frame-width!` |
+| Editor fokussieren, focus editor | Focus a unique editor, abstain on multiple matches | `focus-window!` |
+
+Try a dry run first. In a side-by-side split, use a distinct utterance
+ID for each new command. Reuse its ID if the same recording is delivered
+twice. The examples below use one recorder run called `mic7`.
+
+```sh
+minde-agent voice 'Etwas breiter'
+minde-agent voice 'Etwas breiter' --utterance mic7-1 --execute --allow 'resize-frame-width!'
+minde-agent voice 'Noch mehr' --utterance mic7-2 --execute --allow 'resize-frame-width!'
+minde-agent voice 'Zurück' --utterance mic7-3 --execute --allow 'resize-frame-width!'
+minde-agent voice 'Nächstes Fenster' --utterance mic7-4 --execute --allow 'focus-window!'
+```
+
+Execution requires an utterance ID, `--execute` and the matching
+`--allow`. Use a unique prefix when restarting a recorder. Minde
+remembers the last 256 delivered IDs in this session. Every execution
+gets a separate action receipt. If a reply is lost, inspect its
+`request-id` with `mindectl wait`. Never resend with a new utterance ID
+to guess whether an action ran.
+
+The divider moves toward the neighboring frame on either side. The
+nearest horizontal split must leave at least a tenth of the span to
+each side, with pixel rounding. The reported width includes the space
+for borders and gaps. After a successful resize the client observes
+committed window sizes for up to two seconds. Only `follow-up: true`
+allows another step. `settled-revision` includes those commits.
+
+Context lasts at most 20 seconds. A new selection, a layout change,
+another helper mode, a lock or `minde-agent stop` invalidates it. Undo
+reverses one successful step. If Minde returns `clarify` or `stale-state`,
+inspect the selection and give a fresh explicit command. For two editors,
+use the [interactive selector](#choose-between-two-editors).
 
 ## Optional classifier adapter
 

@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Local voice commands](doc/agent-control.md#local-voice-commands)
+  accept German transcripts, resize the selected frame on either side
+  of a split and support a short-lived repeat or undo.
+
 - [Shortcut help](doc/agent-control.md#learn-a-shortcut) reads live
   keymaps, explains both ways to move a window to the next group and
   can offer a session-only palette entry for approval.

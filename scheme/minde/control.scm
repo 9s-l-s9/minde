@@ -529,6 +529,28 @@ Null denotes unavailable information. Locking forces content redaction."
              (frame-leaves (current-tree)))))
   (and (not (eqv? left right)) (selected? left) (selected? right)))
 
+(define (selected-width-plan name head index width)
+  (and (eq? (require-group name) (current-group)) (eqv? head (current-head-id))
+       (not (or (fullscreen-window) (dynamic-group?) (group-float? (current-group))))
+       (current-tree)
+       (eqv? index (list-index (lambda (f) (eq? f (current-frame)))
+                               (frame-leaves (current-tree))))
+       (eqv? (focused-window-id) (frame-current-window (current-frame)))
+       ((@@ (minde compositor frames) frame-width-plan) width)))
+
+(define (resize-width-target! name head index width)
+  (let* ((group (current-group)) (frame (current-frame)) (before (frame-w frame))
+         (window (focused-window-id))
+         (plan (selected-width-plan name head index width)))
+    (unless plan (fail 'target-unavailable))
+    ((cdr plan))
+    (unless (and (eq? group (current-group)) (= head (current-head-id))
+                 (eq? frame (current-frame)) (eqv? window (focused-window-id))
+                 (= width (frame-w frame)))
+      (fail 'postcondition-failed))
+    (list (cons 'group (current-group-name)) (cons 'head head) (cons 'frame index)
+          (cons 'before before) (cons 'width width))))
+
 (define (pair-target! name head left right larger)
   (unless (and (equal? name (current-group-name)) (= head (current-head-id))
                (not (fullscreen-window)) (not (dynamic-group?))
@@ -613,6 +635,13 @@ Loading this module has no compositor side effects; call after legacy setup."
             (list group head '((name . layout) (type . string) (min-length . 1)))
             'head '(layout focus group head) 'immediate "Apply a named layout to a manual group's head."
             '(perform-action! 'apply-layout! '((group . "I") (head . 0) (layout . "wide"))))
+  (register 'resize-frame-width! resize-width-target!
+            (list group head '((name . frame) (type . integer) (minimum . 0))
+                  '((name . width) (type . integer) (minimum . 1)))
+            'frame '(layout geometry) 'immediate
+            "Set the selected manual frame's width by at most 32 logical pixels."
+            '(perform-action! 'resize-frame-width!
+               '((group . " I ") (head . 0) (frame . 0) (width . 672))))
   (register 'arrange-pair! pair-target!
             (list group head '((name . left) (type . integer) (minimum . 0))
                   '((name . right) (type . integer) (minimum . 0))
