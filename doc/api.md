@@ -133,11 +133,12 @@ is true; `%lock-restart?` disables automatic retries. See [session recovery](sec
 and accept an optional delay in milliseconds. Characters unavailable in the
 active layout use a temporary client keymap, with a balanced press/release.
 Native clients receive the configured keymap and modifiers again in the same
-event-loop step. Xwayland restoration waits briefly for its X11 client to
-consume the keystroke; focus changes, physical or virtual keyboard input,
-layout changes and session locking restore the map before proceeding.
-Xwayland uses at least 30 ms for each unmapped character; a larger requested
-delay also applies to restoration after the final character.
+event-loop step. For X11 clients, Minde flushes the temporary map and
+keystroke to Xwayland, then waits at least 120 ms before restoring the
+configured map. A longer requested delay applies even after the last
+character. Minde cannot tell when an X11 application finishes looking up
+the symbol. Focus changes, physical or virtual keyboard input, layout
+changes and session locking restore the map before proceeding.
 Typing does not read or replace either selection and does not send a paste
 shortcut. A focus change or session lock cancels the remaining text.
 `wm-click` accepts

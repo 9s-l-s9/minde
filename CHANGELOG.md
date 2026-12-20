@@ -132,6 +132,10 @@ Target version: `1.0.0-rc1`.
 
 ### Fixed
 
+- `wm-type` gives Xwayland and its clients more time to read a temporary
+  keymap. Rapid sequences of characters outside the active layout could
+  otherwise repeat a character or produce Escape in xterm.
+
 - Window-number shortcuts now account for floating windows when mapping or
   moving windows between groups. Renumbering a focused float swaps numbers
   with the window that already holds the requested number.

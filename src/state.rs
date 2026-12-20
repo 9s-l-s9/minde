@@ -2080,8 +2080,11 @@ impl MindeState {
 
         let delay = if self.pending_unicode.is_some() {
             // X11 clients look up keycodes in the server's current map.
-            // Let Xwayland and its client consume the stroke before restore.
-            queued.delay_after_ms.max(30)
+            // For consecutive strokes Xwayland has to load the restored
+            // map and the next override first. Flush before starting the
+            // timer so rendering does not shorten the lookup interval.
+            let _ = self.display_handle.flush_clients();
+            queued.delay_after_ms.max(120)
         } else {
             queued.delay_after_ms
         };

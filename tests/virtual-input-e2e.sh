@@ -194,11 +194,14 @@ if [ -z "${MINDE_NO_XWAYLAND+x}" ]; then
     XTERM_PID=$!
     nested_wait_for_window_after "$before" 10
     sleep 1
+    # Exercise adjacent temporary maps with and without caller pacing,
+    # then a longer final delay followed by the ordinary layout.
     scripts/mindectl eval '(begin (wm-type "🦀naïve-日本語-é" 40)
                                  (wm-send-key 0 "Enter")
-                                 (wm-type "🦀" 100) (wm-send-key 0 "Enter")
+                                 (wm-type "語本日" 0) (wm-send-key 0 "Enter")
+                                 (wm-type "🦀" 180) (wm-send-key 0 "Enter")
                                  (wm-type "restored" 0) (wm-send-key 0 "Enter"))' >/dev/null
-    printf '%s\n' '🦀naïve-日本語-é' '🦀' restored >"$OUT/x11-expected.txt"
+    printf '%s\n' '🦀naïve-日本語-é' '語本日' '🦀' restored >"$OUT/x11-expected.txt"
     attempt=0
     until cmp -s "$OUT/x11-typed.txt" "$OUT/x11-expected.txt"; do
         attempt=$((attempt + 1))
