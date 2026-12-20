@@ -191,6 +191,23 @@
 (define* (claim active #:optional (id 5) (selector fields))
   (assq-ref (guidance! "assist-claim"
                        (append (list (assq-ref active 'permit) id "click") selector)) 'status))
+(let* ((gen (generation)) (r (new-action-request))
+       (session (assq-ref r 'session)) (revision (assq-ref r 'revision))
+       (id (assq-ref r 'request-id))
+       (draft (guidance! "preview" '("main-stack"))))
+  (test-equal "intervening layout preview" 'waiting (assq-ref draft 'status))
+  (input-handle-key! 0 "Escape" "")
+  (test-equal "cancelling the preview keeps the revision" revision
+    (assq-ref (desktop-snapshot) 'revision))
+  (test-equal "no delayed voice action after a cancelled preview" 'mode-changed
+    (assq-ref (guidance! "voice" (list gen session revision 'wider 'resize-frame-width!
+                                      #f #f)) 'reason))
+  (test-equal "no late selector after a cancelled preview" 'error
+    (assq-ref (guidance! "assist-select" (list gen session revision id
+                                              "focus-window!" '((window . 0)))) 'status))
+  (test-equal "no late widget lookup after a cancelled preview" 'stale-state
+    (assq-ref (begin-click "background" gen) 'status))
+  (guidance! "assist-stop" '()))
 (let* ((gen (generation)) (guide (begin-click "guide")))
   (test-equal "guide shown" "guide" (assq-ref (mode) 'mode))
   (test-equal "guide may never claim a click" 'not-authorized (claim guide))

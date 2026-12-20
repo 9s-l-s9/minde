@@ -27,7 +27,12 @@
          (guide-request call "assist-select" epoch session (string->number revision)
                         receipt name (read-one-datum datum)))
         (("guide" "choose" datum)
-         (apply guide-request call "assist-choose" epoch (read-one-datum datum)))
+         ;; Only the selector that opened this question continues with
+         ;; its new generation. A later mode change still invalidates it.
+         (let ((reply (apply guide-request call "assist-choose" epoch (read-one-datum datum))))
+           (when (equal? "waiting" (assoc-ref reply "status"))
+             (set! epoch (generation reply)))
+           reply))
         (("call" . _) (fail "invalid-selector-action"))
         (_ (apply call args))))))
 

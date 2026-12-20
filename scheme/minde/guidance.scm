@@ -135,6 +135,9 @@
     => (lambda (handle)
          (letrec* ((submit (lambda (text) (submit! q text prompt accept)))
                    (q (make-question session revision handle handle deadline submit kind draft #f)))
+           ;; A preview can open and close without changing the desktop
+           ;; revision. Revoke older work even if the user presses Escape.
+           (set! %generation (1+ %generation))
            (clear-voice!)
            (set! %question q)
            (show-prompt! q prompt "")
@@ -374,7 +377,10 @@
     (("assist-step" (? string? permit)) (assistant-step! permit))
     (("assist-choose" (? natural? generation) . args)
      (if (= generation %generation)
-         (guidance! "choose" args)
+         (let ((reply (guidance! "choose" args)))
+           (if (eq? (assq-ref reply 'status) 'waiting)
+               (acons 'generation %generation reply)
+               reply))
          (result 'stale-state)))
     (("assist-claim" . args) (assistant-claim! args))
     (("assist-select" (? natural? generation) (? string? session) (? natural? revision)
