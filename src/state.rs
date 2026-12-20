@@ -405,11 +405,12 @@ pub struct MindeState {
     pub message: Option<crate::render::MessageState>,
     pub message_generation: u64,
     message_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Independent, expiring annotations with per-output presentation state.
+    pub(crate) guidance: crate::guidance::Guidance,
     /// Positioned text overlays (fselect/expose frame-number labels):
     /// global logical position -> rasterized label. Accumulated via
     /// `wm-add-overlay`, dropped via `wm-clear-overlays`.
     pub overlays: Vec<(Point<i32, Logical>, crate::render::MessageState)>,
-    pub(crate) guidance: crate::guidance::Guidance,
     /// Last observed usable-head list. Record empty lists too, even though
     /// Scheme retains its last nonempty layout while every output is disabled.
     pub observed_heads: Vec<guile::HeadInfo>,
@@ -904,8 +905,8 @@ impl MindeState {
             message: None,
             message_generation: 0,
             message_timer: None,
-            overlays: Vec::new(),
             guidance: Default::default(),
+            overlays: Vec::new(),
             observed_heads: Vec::new(),
             observed_output_geometry: Vec::new(),
             applying_output_config: false,
