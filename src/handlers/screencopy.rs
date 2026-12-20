@@ -635,6 +635,10 @@ impl OutputScene<'_> {
 
         let cursor_end = all.len();
 
+        if let Some(guidance) = self.guidance {
+            crate::render::hints::place_labels(output_geo, scale, guidance.drawings(self.output));
+        }
+
         // Avoid obscuring pointing targets with their own prompt.
         if let Some(msg) = self.message {
             let msg = msg.prepare(

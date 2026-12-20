@@ -46,7 +46,7 @@ pub(crate) struct Guidance {
 }
 
 impl Guidance {
-    pub fn drawings<'a>(&'a self, output: &'a Output) -> impl Iterator<Item = &'a Drawing> {
+    pub fn drawings<'a>(&'a self, output: &'a Output) -> impl Iterator<Item = &'a Drawing> + Clone {
         self.batches
             .iter()
             .rev()
