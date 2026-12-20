@@ -14,6 +14,7 @@
   #:export (configure-prompt-ui!
             read-one-line
             input-active?
+            input-owned?
             input-handle-key!
             input-paste!
             input-abort!))
@@ -76,6 +77,10 @@ current value, allowing this module to run without a compositor."
 (define (input-active?)
   "Returns true while a one-line input prompt owns keyboard input."
   (and %current #t))
+
+(define (input-owned? callback)
+  "Whether CALLBACK still owns the prompt. Timers must not close a newer one."
+  (and %current (eq? callback (in-on-submit %current))))
 
 (define* (read-one-line prompt on-submit
                         #:key (completions '()) (initial "") (history 'default)

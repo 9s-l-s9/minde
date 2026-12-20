@@ -399,6 +399,22 @@ scripts/mindectl query desktop --json | jq '.["focused-window"]'
 The allowlist applies to this invocation of `minde-agent`. It does
 not restrict other clients with access to the compositor socket.
 
+To answer an ambiguous request on screen, put the two editors side by
+side. Run the following in a third terminal or via a key binding.
+
+```sh
+scripts/minde-agent select 'focus editor' --interactive --execute --allow 'focus-window!'
+```
+
+Type the number on the desired editor and press Enter. Escape cancels.
+Only matching windows receive a number. The JSON `candidate-count` still
+counts all offered choices. If a matching window is hidden, the desktop
+changes, a prompt is busy or the timeout expires (default ten seconds),
+the selector abstains. A choice refers to the original window ID. The
+normal session, revision and receipt checks run before focus changes.
+The interactive option requires a live deterministic focus request and
+explicit execution permission. Classifiers cannot start a prompt.
+
 ## Optional classifier adapter
 
 `minde-agent` is a Guile Scheme client, with curl for optional HTTP providers.

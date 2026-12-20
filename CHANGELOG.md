@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Interactive window selection](doc/agent-control.md#choose-between-two-editors)
+  numbers visible matches for an ambiguous local focus request. The
+  optional prompt uses the original session, revision and window IDs.
+
 - [Guidance](doc/guidance.md) can draw temporary click-through arrows,
   outlines and instructions on Wayland and XWayland windows. Each batch
   has its own handle and expires independently.

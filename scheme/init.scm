@@ -26,6 +26,7 @@
              (minde hooks)
              (minde commands)
              (minde control)
+             (minde guidance)
              (minde command-catalog)
              (minde config)
              (minde status)
@@ -590,6 +591,11 @@ focused client), #f otherwise.")
         thunk
         (lambda (key . args)
           (wm-log (format #f "error in timer: ~a ~a" key args)))))))
+
+((@@ (minde guidance) configure-guidance!)
+ #:run-after wm-run-after
+ #:idle? (lambda () (and (eq? %key-state 'normal) (not %describe-next-key)
+                         (not (input-active?)) (not (menu-active?)))))
 
 ;; Session operations are security-sensitive and therefore use an explicit,
 ;; validated capability boundary instead of resolving wm-* names dynamically.

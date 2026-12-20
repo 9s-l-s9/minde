@@ -144,7 +144,7 @@
                        (string<? aa bb)))))
          (iota (length candidates)))))
 (define (normalize text) (string-foldcase (string-trim-both text)))
-(define (deterministic-select request candidates)
+(define (deterministic-matches request candidates)
   (let* ((text (normalize request))
          (group (string-match "^(switch (to )?group|group)[[:space:]]+(.+)$" text))
          (focus (string-match "^focus[[:space:]]+(.+)$" text))
@@ -170,8 +170,40 @@
                                      '("firefox" "org.mozilla.firefox" "chromium" "google-chrome" "chrome")))
                             (else (member target (map normalize (list (ref facts "title") (ref facts "app-id"))))))))
                 (else #f)))) candidates)))
-    (object (cons "choice" (match matches (() "none") ((one) (ref one "choice-id")) (_ "ambiguous")))
-            (cons "model" "deterministic-v1") (cons "confidence" 'null))))
+    matches))
+
+(define (local-choice matches)
+  (object (cons "choice" (match matches (() "none") ((one) (ref one "choice-id")) (_ "ambiguous")))
+          (cons "model" "deterministic-v1") (cons "confidence" 'null)))
+
+(define (deterministic-select request candidates)
+  (local-choice (deterministic-matches request candidates)))
+
+(define (interactive-choice call snapshot matches timeout)
+  ;; Only the matching IDs cross this boundary. In particular neither an
+  ;; app title nor text from a classifier can become a command.
+  (define (id c) (ref (ref c "facts") "window-id"))
+  (define session (ref snapshot "session"))
+  (define ttl (max 1 (inexact->exact (floor (* 1000 timeout)))))
+  (define (guide op args) (call "guide" op (format #f "~s" args)))
+  (let* ((deadline (+ (milliseconds) ttl 2000))
+         (start (guide "choose" (list session (ref snapshot "revision") ttl (map id matches))))
+         (token (ref start "token")))
+    (let poll ((reply start))
+      (let ((status (ref reply "status")))
+        (cond
+         ((member status '("cancelled" "timeout" "stale-state" "unavailable" "busy"))
+          (acons "reason" status (local-choice matches)))
+         ((not (and (integer-value? token) (equal? session (ref reply "session"))
+                    (equal? token (ref reply "token"))))
+          (fail "invalid-interactive-result"))
+         ((equal? status "selected")
+          (let ((chosen (find (lambda (c) (equal? (ref reply "window-id") (id c))) matches)))
+            (unless chosen (fail "invalid-interactive-result"))
+            (local-choice (list chosen))))
+         ((not (equal? status "waiting")) (fail "invalid-interactive-result"))
+         ((>= (milliseconds) deadline) (acons "reason" "timeout" (local-choice matches)))
+         (else (usleep 100000) (poll (guide "answer" (list session token)))))))))
 (define (provider-facts facts)
   ;; Shorten model descriptions while local matching and action arguments
   ;; retain the complete desktop values. Indicate missing suffixes explicitly.
@@ -304,13 +336,23 @@
       (lambda (_ code) (unknown code)))))
 (define* (select-action request snapshot catalog #:key (provider "deterministic") (threshold 'null)
                         (allowed '()) (execute? #f) (call #f) (timeout 10) (selector #f)
-                        (endpoint %endpoint) (model %model))
+                        (interactive? #f) (endpoint %endpoint) (model %model))
   (text-field request 4096)
   (when (string-null? (string-trim-both request)) (fail "empty-request"))
   (when (and execute? (null? allowed)) (fail "execution-allowlist-required"))
+  (when (and interactive?
+             (not (and execute? call (not selector) (equal? provider "deterministic")
+                       (member "focus-window!" allowed)
+                       (string-match "^focus[[:space:]]+." (normalize request)))))
+    (fail "interactive-focus-required"))
   (let* ((candidates (candidates-from snapshot catalog (if (null? allowed) %supported allowed)))
          (start (milliseconds))
-         (selection (cond (selector (selector request candidates))
+         (selection (cond (interactive?
+                           (let ((matches (deterministic-matches request candidates)))
+                             (if (> (length matches) 1)
+                                 (interactive-choice call snapshot matches timeout)
+                                 (local-choice matches))))
+                          (selector (selector request candidates))
                           ((string=? provider "deterministic") (deterministic-select request candidates))
                           ((member provider '("jev" "local"))
                            (provider-select request candidates threshold provider #:timeout timeout #:endpoint endpoint #:model model))
@@ -328,7 +370,8 @@
       (fail "threshold-required"))
     (cond ((and (member provider '("jev" "local")) (< (ref selection "confidence") threshold))
            (append response (object (cons "status" "abstained") (cons "reason" "low-confidence"))))
-          ((not candidate) (append response (object (cons "status" "abstained") (cons "reason" choice))))
+          ((not candidate) (append response (object (cons "status" "abstained")
+                                                    (cons "reason" (ref selection "reason" choice)))))
           (else
            (append response (object (cons "action" (ref candidate "action")) (cons "arguments" (ref candidate "arguments")))
                    (if (not execute?) (object (cons "status" "dry-run"))
@@ -372,13 +415,14 @@
   (catch #t
     (lambda ()
       (when (or (null? arguments) (member "--help" arguments))
-        (display "usage: minde-agent select REQUEST | evaluate --corpus FILE\nOptions: --provider deterministic|jev|local --threshold N --endpoint URL --model NAME\n         --allow ACTION --execute --snapshot FILE --catalog FILE --output FILE\n         --timeout SECONDS --mindectl PATH\nDry-run by default; offline inputs cannot execute.\n")
+        (display "usage: minde-agent select REQUEST | evaluate --corpus FILE\nOptions: --provider deterministic|jev|local --threshold N --endpoint URL --model NAME\n         --allow ACTION --execute [--interactive] --snapshot FILE --catalog FILE --output FILE\n         --timeout SECONDS --mindectl PATH\nDry-run by default; offline inputs cannot execute.\n")
         (throw 'agent-exit 0))
-      (let ((mode (car arguments)) (request #f) (options '()) (allowed '()) (execute? #f))
+      (let ((mode (car arguments)) (request #f) (options '()) (allowed '()) (execute? #f) (interactive? #f))
         (let loop ((rest (cdr arguments)))
           (match rest
             (() #t)
             (("--execute" . tail) (set! execute? #t) (loop tail))
+            (("--interactive" . tail) (set! interactive? #t) (loop tail))
             (("--allow" value . tail) (set! allowed (cons value allowed)) (loop tail))
             (((? (lambda (x) (member x '("--provider" "--threshold" "--endpoint" "--model" "--snapshot" "--catalog"
                                          "--corpus" "--output" "--timeout" "--mindectl"))) key) value . tail)
@@ -393,6 +437,7 @@
                (binary (ref options "--mindectl" (or (getenv "MINDE_AGENT_CTL") "mindectl")))
                (call (lambda args (command-json binary args timeout))))
           (unless (and (real? timeout) (finite? timeout) (< 0 timeout) (<= timeout 60)) (fail "invalid-timeout"))
+          (when (and interactive? (not (string=? mode "select"))) (fail "interactive-focus-required"))
           (let* ((result
                   (cond
                    ((string=? mode "evaluate")
@@ -407,7 +452,7 @@
                       (select-action request (if snapshot (read-json snapshot) (call "query" "desktop"))
                                      (if catalog (read-json catalog) (discover-catalog call (if (null? allowed) %supported allowed)))
                                      #:provider provider #:threshold threshold #:timeout timeout #:endpoint endpoint #:model model
-                                     #:allowed allowed #:execute? execute? #:call call)))
+                                     #:allowed allowed #:execute? execute? #:call call #:interactive? interactive?)))
                    (else (fail "invalid-arguments"))))
                  (rendered (string-append (scm->json-string result) "\n")))
             (when (ref options "--output") (call-with-output-file (ref options "--output") (lambda (p) (display rendered p))))

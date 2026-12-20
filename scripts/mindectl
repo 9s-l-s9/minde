@@ -94,6 +94,7 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl search QUERY [--scheme|--json]
        mindectl query desktop|windows [--scheme|--json]
        mindectl request [--scheme|--json]
+       mindectl guide OPERATION ARGS-DATUM [--scheme|--json]
        mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
@@ -302,7 +303,7 @@ case "$command" in
         fi
         exit "$failed"
         ;;
-    eval|capabilities|help|search|request|call|wait|events-since|watch|repl|check-config|--machine|--scheme|--json)
+    eval|capabilities|help|search|request|guide|call|wait|events-since|watch|repl|check-config|--machine|--scheme|--json)
         control_client "$@"
         ;;
     batch)
