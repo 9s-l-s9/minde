@@ -94,8 +94,8 @@
   ;; Mark a strip on the user's output, never switch to a hidden target.
   (match (assv (current-head-id) (heads))
     ((_ x y w h)
-     (let ((width (min 560 w)))
-       (list (list #f (+ x (quotient (- w width) 2)) y width (min 100 h) description))))
+     (let ((width (min 560 w)) (height (if (> (string-length description) 60) 190 100)))
+       (list (list #f (+ x (quotient (- w width) 2)) y width (min height h) description))))
     (_ '())))
 
 (define (marks id description mapping)

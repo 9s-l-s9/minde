@@ -138,11 +138,11 @@ impl Drawing {
                 text,
                 0,
                 if point {
-                    (540, 132)
+                    (540, 180)
                 } else {
                     (
                         (rect.size.w - 12).clamp(1, 540),
-                        (rect.size.h - 12).clamp(1, 132),
+                        (rect.size.h - 12).clamp(1, 180),
                     )
                 },
             ),
@@ -158,6 +158,7 @@ impl Drawing {
             background: INK,
             border_color: self.accent(),
             padding: 8,
+            wrap_words: true,
             ..Default::default()
         };
         let label = self.label.prepare(

@@ -60,6 +60,7 @@ pub struct MessageStyle {
     pub font_size: i32,
     pub padding: i32,
     pub border_width: i32,
+    pub wrap_words: bool,
     pub foreground: [u8; 4],
     pub background: [u8; 4],
     pub border_color: [u8; 4],
@@ -71,6 +72,7 @@ impl Default for MessageStyle {
             font_size: 17,
             padding: 12,
             border_width: 2,
+            wrap_words: false,
             foreground: [0xeb, 0xdb, 0xb2, 0xff],
             background: [0x28, 0x28, 0x28, 0xff],
             border_color: [0xd7, 0x99, 0x21, 0xff],
@@ -333,7 +335,12 @@ fn put_px(data: &mut [u8], stride: usize, x: i32, y: i32, rgba: [u8; 4]) {
 
 /// Borrow the visible UTF-8 rows. Stop decoding as soon as the last row fills,
 /// even when the remainder is one unterminated line.
-fn message_lines(mut text: &str, max_cols: usize, max_lines: usize) -> (Vec<&str>, usize) {
+fn message_lines(
+    mut text: &str,
+    max_cols: usize,
+    max_lines: usize,
+    wrap_words: bool,
+) -> (Vec<&str>, usize) {
     let mut rows = Vec::new();
     let mut widest = 1;
     while rows.len() < max_lines {
@@ -346,9 +353,28 @@ fn message_lines(mut text: &str, max_cols: usize, max_lines: usize) -> (Vec<&str
             end += ch.len_utf8();
             cols += 1;
         }
-        rows.push(&text[..end]);
-        widest = widest.max(cols);
+        // Labels are short prose. Preserve whole words where possible,
+        // while still making progress on a long identifier. Prompts and
+        // menus keep their exact spaces and fixed-column wrapping.
+        if wrap_words
+            && end < text.len()
+            && !text[end..].starts_with([' ', '\n'])
+            && let Some(boundary) = text[..end].rfind(' ')
+            && boundary > 0
+        {
+            end = boundary;
+        }
+        let row = &text[..end];
         text = &text[end..];
+        if wrap_words {
+            let row = row.trim_end_matches(' ');
+            cols = row.chars().count();
+            rows.push(row);
+            text = text.trim_start_matches(' ');
+        } else {
+            rows.push(row);
+        }
+        widest = widest.max(cols);
         if let Some(next) = text.strip_prefix('\n') {
             text = next;
         } else if text.is_empty() {
@@ -368,11 +394,11 @@ fn rasterize_message(text: &str, key: MessageKey) -> MessageBuffer {
     let line_h = (font_px * 1.35).ceil() as i32;
     let baseline = (font_px * 1.05).ceil() as i32;
 
-    // Hard-wrap to the width budget, clamp to the height budget.
+    // Fit the logical width and height budgets before rasterization.
     let inset = style.padding + style.border_width;
     let max_cols = (((max_w * 8 / 10) - 2 * inset) / advance.max(1)).max(1) as usize;
     let max_lines = ((((max_h * 8 / 10) - 2 * inset) / line_h.max(1)).max(1)) as usize;
-    let (lines, cols) = message_lines(text, max_cols, max_lines);
+    let (lines, cols) = message_lines(text, max_cols, max_lines, style.wrap_words);
     let cols = cols as i32;
     let size = (
         (cols * advance + 2 * inset).clamp(1, max_w),
@@ -848,10 +874,35 @@ mod tests {
 
     #[test]
     fn message_rows_handle_wrap_boundaries_and_empty_lines() {
-        assert_eq!(message_lines("", 2, 3), (vec![""], 1));
-        assert_eq!(message_lines("🙂ß\n\nΩ", 2, 3), (vec!["🙂ß", "", "Ω"], 2));
-        assert_eq!(message_lines("🙂ßΩ\n", 2, 3), (vec!["🙂ß", "Ω", ""], 2));
-        assert_eq!(message_lines("1234\n567", 2, 2), (vec!["12", "34"], 2));
+        assert_eq!(message_lines("", 2, 3, false), (vec![""], 1));
+        assert_eq!(
+            message_lines("🙂ß\n\nΩ", 2, 3, false),
+            (vec!["🙂ß", "", "Ω"], 2)
+        );
+        assert_eq!(
+            message_lines("🙂ßΩ\n", 2, 3, false),
+            (vec!["🙂ß", "Ω", ""], 2)
+        );
+        assert_eq!(
+            message_lines("1234\n567", 2, 2, false),
+            (vec!["12", "34"], 2)
+        );
+    }
+
+    #[test]
+    fn wrap_guidance_at_word_boundaries() {
+        assert_eq!(
+            message_lines("Auf die Sonne klicken", 16, 3, true),
+            (vec!["Auf die Sonne", "klicken"], 13)
+        );
+        assert_eq!(
+            message_lines("2   Gelb wählen", 8, 3, true),
+            (vec!["2   Gelb", "wählen"], 8)
+        );
+        assert_eq!(
+            message_lines("🙂ßΩ\n\nText", 2, 4, true),
+            (vec!["🙂ß", "Ω", "", "Te"], 2)
+        );
     }
 
     #[test]
