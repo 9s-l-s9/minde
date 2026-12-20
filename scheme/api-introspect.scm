@@ -60,6 +60,12 @@
      "Add a positioned text overlay at output coordinates X,Y.")
     (wm-clear-overlays "(wm-clear-overlays)"
      "Remove every text overlay.")
+    (wm-show-hints "(wm-show-hints targets ttl-ms [previous])"
+     "Draw a batch of (window-id x y width height label) rows in global logical coordinates. A #f window draws a preview frame. Return a fresh handle or #f. A successful replacement retires PREVIOUS.")
+    (wm-dismiss-hints "(wm-dismiss-hints handle)"
+     "Remove only the batch named by HANDLE. Return #f if it was already gone.")
+    (wm-hints-active? "(wm-hints-active? handle)"
+     "Return whether HANDLE still names a live batch with valid targets.")
     (wm-border-color "(wm-border-color hex)"
      "Set the focus-border color from a \"#rrggbb\" string.")
     (wm-configure-appearance! "(wm-configure-appearance! settings)"

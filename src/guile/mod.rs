@@ -11,6 +11,7 @@
 mod appearance;
 mod command;
 pub mod ffi;
+mod hints;
 mod input_config;
 pub mod output_config;
 mod paths;
@@ -24,6 +25,7 @@ pub use paths::scheme_dir;
 pub use startup::init;
 
 use ffi::Scm;
+use hints::{wm_dismiss_hints, wm_hints_active, wm_show_hints};
 use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::calloop::channel::Sender;
 use std::ffi::{CStr, CString};
@@ -1908,6 +1910,9 @@ fn register_primitives() {
         register_gsubr("wm-clear-message", 0, 0, gsubr!(wm_clear_message, 0));
         register_gsubr("wm-add-overlay", 3, 0, gsubr!(wm_add_overlay, 3));
         register_gsubr("wm-clear-overlays", 0, 0, gsubr!(wm_clear_overlays, 0));
+        register_gsubr("wm-show-hints", 2, 1, gsubr!(wm_show_hints, 3));
+        register_gsubr("wm-dismiss-hints", 1, 0, gsubr!(wm_dismiss_hints, 1));
+        register_gsubr("wm-hints-active?", 1, 0, gsubr!(wm_hints_active, 1));
         register_gsubr("wm-border-color", 1, 0, gsubr!(wm_border_color, 1));
         register_gsubr(
             "wm-configure-appearance!",

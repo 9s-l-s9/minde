@@ -407,6 +407,7 @@ pub struct MindeState {
     /// global logical position -> rasterized label. Accumulated via
     /// `wm-add-overlay`, dropped via `wm-clear-overlays`.
     pub overlays: Vec<(Point<i32, Logical>, crate::render::MessageState)>,
+    pub(crate) guidance: crate::guidance::Guidance,
     /// Last observed usable-head list. Record empty lists too, even though
     /// Scheme retains its last nonempty layout while every output is disabled.
     pub observed_heads: Vec<guile::HeadInfo>,
@@ -901,6 +902,7 @@ impl MindeState {
             message_generation: 0,
             message_timer: None,
             overlays: Vec::new(),
+            guidance: Default::default(),
             observed_heads: Vec::new(),
             observed_output_geometry: Vec::new(),
             applying_output_config: false,
@@ -2615,6 +2617,7 @@ impl MindeState {
         }
         let id = self.id_for_window(window)?;
         self.windows.remove(&id)?;
+        self.invalidate_hints(Some(id));
         self.floating_ids.remove(&id);
         self.reported_titles.remove(&id);
         self.forget_geometry_events(id);

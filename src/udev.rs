@@ -2576,6 +2576,7 @@ impl MindeState {
         node: DrmNode,
         crtc: crtc::Handle,
     ) -> Result<bool, SwapBuffersError> {
+        self.prune_hints();
         let lock_generation = self.lock_generation();
         let udev = self
             .udev_data
@@ -2698,6 +2699,7 @@ impl MindeState {
             space: &self.space,
             message: self.message.as_ref().filter(|_| message_here),
             overlays: &self.overlays,
+            guidance: Some(&self.guidance),
             focus,
             border_color: self.border_color,
             appearance: &self.appearance,

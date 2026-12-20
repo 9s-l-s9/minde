@@ -262,6 +262,7 @@ impl MindeState {
             fullscreen: false,
             message: None,
             overlays: &[],
+            guidance: None,
             focus: None,
             border_color: self.border_color,
         };
@@ -518,6 +519,7 @@ pub(crate) struct OutputScene<'a> {
     pub space: &'a Space<Window>,
     pub message: Option<&'a MessageState>,
     pub overlays: &'a [(Point<i32, Logical>, MessageState)],
+    pub guidance: Option<&'a crate::guidance::Guidance>,
     pub focus: Option<Rectangle<i32, Logical>>,
     pub border_color: [f32; 4],
     pub appearance: &'a crate::render::Appearance,
@@ -664,6 +666,12 @@ impl OutputScene<'_> {
             );
             if let Some(elem) = crate::render::overlay_element(renderer, &msg, *loc - base, scale) {
                 all.push(elem);
+            }
+        }
+
+        if let Some(guidance) = self.guidance {
+            for drawing in guidance.drawings(self.output) {
+                drawing.append(renderer, &mut all, output_geo, base, scale);
             }
         }
 

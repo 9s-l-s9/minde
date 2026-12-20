@@ -1,5 +1,7 @@
 # Scheme API contract
 
+See [Guidance](guidance.md) for worked examples of passive annotations.
+
 The intended module boundary is below. Names use lower-case
 kebab-case; predicates end in `?`, state-changing procedures end in `!`, and
 compositor event entry points begin with `handle-`.

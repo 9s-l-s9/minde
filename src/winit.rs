@@ -507,6 +507,7 @@ fn render_frame(
             .and_then(|w| state.space.element_geometry(w))
     });
 
+    state.prune_hints();
     let desktop = crate::handlers::screencopy::OutputScene {
         output,
         output_geo,
@@ -515,6 +516,7 @@ fn render_frame(
         space: &state.space,
         message: state.message.as_ref(),
         overlays: &state.overlays,
+        guidance: Some(&state.guidance),
         focus,
         border_color: state.border_color,
         appearance: &state.appearance,

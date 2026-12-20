@@ -12,6 +12,7 @@ mod edid;
 mod events;
 mod frame_callbacks;
 mod geometry_events;
+mod guidance;
 mod guile;
 mod handlers;
 mod idle_notify;

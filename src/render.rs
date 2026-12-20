@@ -7,6 +7,7 @@
 //! upstream revision).
 
 mod cursor_image;
+pub(crate) mod hints;
 
 use smithay::{
     backend::renderer::{
@@ -199,7 +200,7 @@ impl BorderBuffers {
                 SolidColorRenderElement::from_buffer(
                     buf,
                     Point::<i32, Logical>::from(loc).to_physical_precise_round(scale),
-                    1.0,
+                    scale,
                     1.0,
                     Kind::Unspecified,
                 )

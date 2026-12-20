@@ -306,7 +306,10 @@ pub fn run() {
     assert_eq!(
         ipc("(begin (split-frame-horizontal!)
           (define lock-selection-layout (dump-frames))
-          (set-key-state! (expose-mode!)) #t)"),
+          (set-key-state! (expose-mode!))
+          (define before-lock-hints
+            (wm-show-hints '((#f 40 60 150 100 \"Before lock\")) 60000))
+          (integer? before-lock-hints))"),
         "(ok #t)"
     );
     let mut owner = Client::new("active lock owner");
@@ -316,6 +319,11 @@ pub fn run() {
         "lock confirmed before black frame"
     );
     locked(true);
+    assert_eq!(
+        ipc("(and (not (wm-hints-active? before-lock-hints))
+                  (not (wm-show-hints '((#f 40 60 150 100 \"Locked\")) 1000)))"),
+        "(ok #t)"
+    );
     assert_eq!(
         ipc("(and (eq? %key-state 'normal)
                   (equal? lock-selection-layout (dump-frames)))"),
@@ -473,6 +481,7 @@ pub fn run() {
     takeover.lock_surface(takeover_lock, true);
     inject_key(&mut takeover, &mut [&mut desktop, &mut ordinary]);
     unlock(&mut takeover, takeover_lock, &mut desktop, &mut ordinary);
+    assert_eq!(ipc("(wm-hints-active? before-lock-hints)"), "(ok #f)");
     println!("ok - owner death remains locked; replacement owner can unlock");
 
     let mut duplicate = Client::new("duplicate output lock owner");

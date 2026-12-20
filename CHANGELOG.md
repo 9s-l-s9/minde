@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Guidance](doc/guidance.md) can draw temporary click-through arrows,
+  outlines and instructions on Wayland and XWayland windows. Each batch
+  has its own handle and expires independently.
+
 - Three [recordings](https://9s-l-s9.github.io/minde/#why) show how to
   [edit a live layout](doc/tutorial.md#edit-a-live-layout),
   [extend the command palette](doc/tutorial.md#add-a-command-to-the-palette)
