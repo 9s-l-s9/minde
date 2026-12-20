@@ -30,6 +30,28 @@ dictation tool. Minde itself does not listen to the microphone.
 
 ## Point at a visible window
 
+To try an arrow without finding coordinates, run this in the nested
+terminal. You have three seconds to move the pointer over a visible
+part of an application. Hold it there without clicking.
+
+```sh
+sleep 3 &&
+scripts/mindectl eval '(let ((p (wm-pointed-window)))
+  (and p
+       (wm-show-hints
+        (list (list (car p) (- (cadr p) 14) (- (caddr p) 14)
+                    28 28 "Click here"))
+        10000)))'
+```
+
+`wm-pointed-window` reads the window ID and pointer position together.
+The arrow stays at that spot for ten seconds even if you move the
+pointer away. A number identifies the hint. If you get `#f`, try again
+away from a panel, a gap or a window edge. The whole 28 by 28 square
+must fit on the visible client.
+
+### Supply a known rectangle
+
 Use the Scheme REPL or `mindectl eval` in an unlocked session. This example
 marks a 60 by 40 area near the top left of the focused window for ten seconds.
 Choose coordinates inside the client. A window ID can be zero.
