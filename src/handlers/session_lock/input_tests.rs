@@ -481,6 +481,68 @@ fn lock_pointer_and_touch() {
 }
 
 #[test]
+fn lock_retires_window_hints_on_both_outputs() {
+    if !crate::isolated_test::in_child(
+        "handlers::session_lock::input_tests::lock_retires_window_hints_on_both_outputs",
+    ) {
+        return;
+    }
+    with_headless_compositor(|sender| {
+        let mut left = Client::new("left");
+        let mut right = Client::new("right");
+        let (_, touch) = devices(&mut left);
+        for client in [&mut left, &mut right] {
+            client.configured_size = (180, 120);
+            client.toplevel(true);
+        }
+        act(&sender, |state| {
+            let mut ids: Vec<_> = state.windows.keys().copied().collect();
+            ids.sort_unstable();
+            assert_eq!(ids.len(), 2);
+            let mut marks = Vec::new();
+            for (id, x) in ids.into_iter().zip([100, 500]) {
+                state
+                    .space
+                    .map_element(state.windows[&id].clone(), (x, 50), false);
+                marks.push(crate::guidance::Request {
+                    window: Some(id),
+                    rect: smithay::utils::Rectangle::new((x + 50, 100).into(), (20, 20).into()),
+                    label: format!("Window {id}"),
+                });
+            }
+            state.show_hints(marks, 10000, None).unwrap();
+            for output in state.space.outputs() {
+                let mut drawings = state.guidance.drawings(output);
+                let area = state.space.output_geometry(output).unwrap();
+                assert!(area.contains_rect(drawings.next().unwrap().rect));
+                assert!(drawings.next().is_none());
+            }
+        });
+        // A touch at (160,110), in the first marked area, reaches its client.
+        let event = Sample::at(0.3, 0.4);
+        input(&sender, InputEvent::TouchDown { event });
+        input(&sender, InputEvent::TouchFrame { event });
+        left.roundtrip();
+        let down = left.events.iter().find(|e| e.is(touch, 0)).unwrap();
+        assert_eq!(down.word(2), left.surface);
+        let mut owner = Client::new("locker");
+        let lock = owner.lock(true);
+        for locked in [true, false] {
+            act(&sender, move |state| {
+                assert_eq!(state.locked, locked);
+                for output in state.space.outputs() {
+                    assert!(state.guidance.drawings(output).next().is_none());
+                }
+            });
+            if locked {
+                owner.send(lock, 2, &[]);
+                owner.roundtrip();
+            }
+        }
+    });
+}
+
+#[test]
 fn exclusive_layer_relinquishes_keyboard_to_desktop() {
     if !crate::isolated_test::in_child(
         "handlers::session_lock::input_tests::exclusive_layer_relinquishes_keyboard_to_desktop",
