@@ -6,6 +6,10 @@ Desktop trials used isolated winit sessions with one output at scale 1.
 The Inkscape, GTK geometry and layout trials were repeated on the
 baseline. The two-editor and background trials used a development build.
 
+For the implementation that followed these experiments, see the
+[guidance walkthrough](guidance.md) and [helper modes](agent-control.md#choose-how-the-helper-can-act).
+The observations below describe the earlier experiments.
+
 **Start with a short instruction next to a live target.** In Inkscape,
 “Ctrl+click the sun” explains how to select one shape inside a group.
 A ring shows which shape. A second arrow points at the yellow swatch.

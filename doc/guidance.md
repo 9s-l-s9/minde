@@ -1,5 +1,33 @@
 # Guidance
 
+## Try it in a nested session
+
+From the checkout, run `guix shell -m manifest.scm -- scripts/run-nested`.
+In the new window press Ctrl+t, release both keys, press Return and
+launch `foot`. Run the following from the checkout **inside that terminal**
+so the commands reach the nested session. The first two only read state.
+The third draws a draft. Press Escape to discard it.
+
+```sh
+scripts/minde-agent teach group:follow --text --scheme
+scripts/mindectl query desktop --json
+scripts/mindectl guide preview '("main-stack")' --json
+```
+
+| What you want to do | Where to start |
+|---|---|
+| Put an arrow and a label over a client | [Point at a visible window](#point-at-a-visible-window) |
+| Tell two matching editors apart | [Choose a window by number](agent-control.md#choose-between-two-editors) |
+| See the frames and stacks before a layout change | [Preview a preset](#preview-a-preset) |
+| Find a button in a decorated GTK window | [Point at a widget](#point-at-a-widget) |
+| Give the second window two thirds of the screen | [Point at two windows](#point-at-two-windows) |
+| Decide whether the helper may act | [Choose a mode and stop the helper](agent-control.md#choose-how-the-helper-can-act) |
+| Find a live binding or add a palette command | [Learn a shortcut](agent-control.md#learn-a-shortcut) |
+| Use a transcript to widen a frame or undo a step | [Local voice commands](agent-control.md#local-voice-commands) |
+
+These features work locally. A helper can send final text from a
+dictation tool. Minde itself does not listen to the microphone.
+
 ## Point at a visible window
 
 Use the Scheme REPL or `mindectl eval` in an unlocked session. This example
