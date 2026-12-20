@@ -40,6 +40,7 @@ SCHEME_TESTS := \
 	tests/ipc-reply-test.scm \
 	tests/commands-test.scm \
 	tests/control-test.scm \
+	tests/guidance-test.scm \
 	tests/control-client-test.scm \
 	tests/event-stream-test.scm \
 	tests/api-introspect-test.scm

@@ -8,6 +8,7 @@
   #:use-module (srfi srfi-9)
   #:use-module (srfi srfi-13)
   #:use-module (minde compositor rust)
+  #:use-module (minde compositor proposal)
   #:use-module (minde control)
   #:use-module (minde ui prompt)
   #:export (guidance!))
@@ -32,21 +33,16 @@
        (equal? (assq-ref snapshot 'session) session)
        (eqv? (assq-ref snapshot 'revision) revision)))
 
-(define (caption text)
-  ;; Reserve room for a number and keep untrusted window titles on one line.
-  (if (string? text)
-      (string-map (lambda (c) (if (char-set-contains? char-set:iso-control c) #\space c))
-                  (string-take text (min (string-length text) 40)))
-      ""))
-
 (define-record-type <question>
-  (make-question session revision handle deadline submit)
+  (make-question session revision handle deadline submit kind draft)
   question?
   (session question-session)
   (revision question-revision)
   (handle question-handle)
   (deadline question-deadline)
-  (submit question-submit))
+  (submit question-submit)
+  (kind question-kind)
+  (draft question-draft))
 
 (define %question #f)
 ;; Retain only the most recent answer. A slow client can lose its answer but
@@ -82,30 +78,51 @@
   (when (eq? q %question)
     (%run-after 120 (lambda () (watch! q)))))
 
-(define (ask! session revision rows ttl prompt accept)
+(define (matches-question? session token)
+  (and %question (equal? session (question-session %question))
+       (eqv? token (question-handle %question))))
+
+(define (show-prompt! q prompt initial)
+  (read-one-line prompt (question-submit q) #:history 'guidance #:initial initial
+                 #:on-abort (lambda () (finish! q (result 'cancelled)))))
+
+(define (submit! q text prompt accept)
+  (when (eq? q %question)
+    (let ((why (invalid-reason q)))
+      (cond
+       (why (finish! q (result why)))
+       ((not (rust-call 'wm-hints-shown? (question-handle q)))
+        ;; A key already in flight cannot confirm an unseen replacement.
+        ;; Keep the original deadline and require a new key after scanout.
+        (show-prompt! q prompt text))
+       (else
+        ;; Consume the generation before any action runs user hooks.
+        (finish! q (result 'cancelled))
+        (set! %answer (reply q (accept text))))))))
+
+(define* (ask! session revision rows ttl prompt accept
+               #:key (previous #f) (kind 'choose) (draft #f))
   (define deadline (+ (now-ms) ttl))
   (when %question (refresh! %question))
   (cond
-   ((or %question (not (%idle?))) (result 'busy))
-   ((rust-call 'wm-show-hints rows ttl)
+   ((and previous
+         (not (and (matches-question? session previous)
+                   (eq? kind (question-kind %question)))))
+    (result 'stale-state))
+   ((and (not previous) (or %question (not (%idle?)))) (result 'busy))
+   ((rust-call 'wm-show-hints rows ttl previous)
     => (lambda (handle)
-         (letrec* ((submit
-                    (lambda (text)
-                      (when (eq? q %question)
-                        (let ((why (invalid-reason q)))
-                          (finish! q (if why (result why) (accept text)))))))
-                   (q (make-question session revision handle deadline submit)))
+         (letrec* ((submit (lambda (text) (submit! q text prompt accept)))
+                   (q (make-question session revision handle deadline submit kind draft)))
            (set! %question q)
-           (read-one-line prompt submit #:history 'guidance
-                          #:on-abort (lambda () (finish! q (result 'cancelled))))
+           (show-prompt! q prompt "")
            (watch! q)
            (reply q (result 'waiting)))))
    (else (result 'unavailable))))
 
 (define (question-result session token)
   (when %question (refresh! %question))
-  (cond ((and %question (equal? session (question-session %question))
-              (eqv? token (question-handle %question)))
+  (cond ((matches-question? session token)
          (reply %question (result 'waiting)))
         ((and %answer (equal? session (assq-ref %answer 'session))
               (eqv? token (assq-ref %answer 'token))) %answer)
@@ -147,6 +164,35 @@
                   (if choice (result 'selected (cons 'window-id (assq-ref choice 'id)))
                       (result 'cancelled))))))))))
 
+(define (cancel! session token)
+  (if (matches-question? session token)
+      (begin (finish! %question (result 'cancelled)) %answer)
+      (result 'stale-state)))
+
+(define (offer! snapshot draft previous kind)
+  (let* ((session (assq-ref snapshot 'session))
+         (revision (assq-ref snapshot 'revision))
+         (prompt (format #f "Preview   Group ~a   Output ~a   ~a   Enter to apply, Esc to cancel "
+                         (string-trim-both (caption (assq-ref draft 'group)))
+                         (assq-ref draft 'head) (caption (assq-ref draft 'layout))))
+         (answer (ask! session revision (proposal-marks draft) 30000 prompt
+                       (lambda (text)
+                         (if (string-null? text)
+                             (confirm-proposal! draft session revision)
+                             (result 'cancelled)))
+                       #:kind kind #:draft draft #:previous previous)))
+    (if (eq? (assq-ref answer 'status) 'waiting)
+        (append answer (list (cons 'revision revision)) (alist-delete 'spec draft eq?))
+        answer)))
+
+(define* (preview! name #:optional (session #f) (previous #f))
+  (let ((snapshot (desktop-snapshot)))
+    (cond
+     ((assq-ref snapshot 'redacted) (result 'unavailable))
+     ((and previous (not (matches-question? session previous))) (result 'stale-state))
+     ((preset-proposal name) => (lambda (draft) (offer! snapshot draft previous 'preview)))
+     (else (result 'unavailable)))))
+
 (define (guidance! operation arguments)
   "Handle a bounded local request. Never evaluate text supplied by a caller."
   (match (cons operation arguments)
@@ -157,4 +203,8 @@
          (result 'unavailable)))
     (("answer" (? string? session) (? natural? token))
      (question-result session token))
+    (("preview" (? string? layout)) (preview! layout))
+    (("preview" (? string? layout) (? string? session) (? natural? token))
+     (preview! layout session token))
+    (("cancel" (? string? session) (? natural? token)) (cancel! session token))
     (_ (result 'invalid-arguments))))

@@ -1905,16 +1905,15 @@ encloses the current frame. Ratio is clamped to [1/10, 9/10]."
         (make-split (if (eq? (car node) 'hsplit) 'horizontal 'vertical)
                     (cadr node) (build (caddr node)) (build (cadddr node))))))
 
-(define (apply-layout-spec! spec)
-  "Replaces the current head's frame tree with one built from SPEC, sized
-to its usable area. Its tiled windows are redistributed: the current
-window into the first leaf, the rest round-robin over all leaves.
-Floating windows and other heads' trees are left unchanged."
+(define (prepare-layout spec priority)
+  "Build a detached tree and its set of assigned IDs. PRIORITY names the
+windows to place first, in order. Never mutate the active or parked trees."
   (let* ((tree (spec->tree spec))
          (leaves (frame-leaves tree))
          (ids (tree-window-ids %frame-tree))
-         (cur (current-frame-window))
-         (ordered (if (and cur (member cur ids)) (cons cur (delete cur ids)) ids)))
+         (first (filter (lambda (id) (memv id ids)) priority))
+         (ordered (if (null? first) ids
+                      (append first (remove (lambda (id) (memv id first)) ids)))))
     (resize-subtree! tree (head-rect-x) (head-rect-y)
                      (head-rect-w) (head-rect-h))
     (let ((seen (make-hash-table)))
@@ -1937,18 +1936,29 @@ Floating windows and other heads' trees are left unchanged."
            (set-frame-window-ids! f ids)
            (unless (null? ids) (set-frame-current-window! f (car ids)))))
        leaves)
-      ;; Explicit placements cancel return to an unplugged head. Filter
-      ;; each saved assignment once for the entire batch.
-      (hash-for-each
-       (lambda (g table)
-         (hash-for-each
-          (lambda (hid saved)
-            (set-cdr! saved (remove (lambda (id) (hashv-ref seen id)) (cdr saved))))
-          table))
-       %parked-heads))
-    (set! %frame-tree tree)
-    (set! %current-frame (car leaves))
+      (cons tree seen))))
+
+(define (install-layout! plan)
+  ;; Explicit placements cancel return to an unplugged head. Only committing
+  ;; the tree is allowed to discard those saved assignments.
+  (let ((seen (cdr plan)))
+    (hash-for-each
+     (lambda (g table)
+       (hash-for-each
+        (lambda (hid saved)
+          (set-cdr! saved (remove (lambda (id) (hashv-ref seen id)) (cdr saved))))
+        table))
+     %parked-heads)
+    (set! %frame-tree (car plan))
+    (set! %current-frame (car (frame-leaves %frame-tree)))
     (sync-frames!)))
+
+(define (apply-layout-spec! spec)
+  "Replaces the current head's frame tree with one built from SPEC, sized
+to its usable area. Its tiled windows are redistributed: the current
+window into the first leaf, the rest round-robin over all leaves.
+Floating windows and other heads' trees are left unchanged."
+  (install-layout! (prepare-layout spec (list (current-frame-window)))))
 
 (define (tree-spec tree)
   "TREE as a layout spec; ratios are derived from the actual pixel
@@ -2904,16 +2914,19 @@ Use configure-gaps! and gaps-on! for StumpWM-style per-edge padding."
         pending
         (queue-placement! pending (list id x y w h #t)))))
 
+(define (tiled-bounds x y w h)
+  (let ((bw (min %border-width
+                 (quotient (max 0 (- w 1)) 2)
+                 (quotient (max 0 (- h 1)) 2))))
+    (values (+ x bw) (+ y bw) (- w (* 2 bw)) (- h (* 2 bw)))))
+
 (define (plan-visible-placement frame id left top right bottom transients pending)
   (let-values (((x y w h) (frame-display-values frame left top right bottom transients)))
     (let ((gravity (hash-ref %unmaximized id)))
       (if gravity
           (queue-placement! pending (unmaximized-placement id gravity x y w h))
-          (let ((bw (min %border-width
-                         (quotient (max 0 (- w 1)) 2)
-                         (quotient (max 0 (- h 1)) 2))))
-            (plan-tiled-placement id (+ x bw) (+ y bw)
-                                  (- w (* 2 bw)) (- h (* 2 bw)) pending))))))
+          (let-values (((x y w h) (tiled-bounds x y w h)))
+            (plan-tiled-placement id x y w h pending))))))
 
 (define (plan-head-placements bounds tree fullscreen transients pending)
   ;; Accumulate changes in reverse traversal order. A queued placement
@@ -2967,15 +2980,43 @@ Float entries are always sent and invalidate tiled geometry."
                  (not (placed-at? (car p) (cadr p) (caddr p) (cadddr p) (list-ref p 4)))))
            placements)))
 
-(define (sync-frames-now!)
-  "Synchronizes frames with one batch of transient metadata when gaps need it."
+(define (with-gap-state thunk)
   (if (and %gaps-enabled? (eq? %gap-mode 'stumpwm))
       (let* ((ids (native-transient-ids))
              (transients (and (pair? ids) (make-hash-table))))
         (when transients (for-each (lambda (id) (hash-set! transients id #t)) ids))
         (parameterize ((current-gap-transients transients))
-          (sync-frames-with-gap-state!)))
-      (sync-frames-with-gap-state!)))
+          (thunk)))
+      (thunk)))
+
+(define (prepared-layout-frames plan)
+  "Describe frame, gap-adjusted outline and client bounds without placing
+anything. Preserve the entire stack, including the window selected to show."
+  (with-gap-state
+   (lambda ()
+     (let ((leaves (frame-leaves (car plan))))
+       (map
+        (lambda (f index)
+          (let-values (((x y w h) (current-frame-display-values f)))
+            (let* ((id (frame-current-window f))
+                   (gravity (and id (hash-ref %unmaximized id)))
+                   (client
+                    (cond
+                     ((not id) 'null)
+                     (gravity
+                      (list->vector
+                       (take (cdr (unmaximized-placement id gravity x y w h)) 4)))
+                     (else (call-with-values (lambda () (tiled-bounds x y w h)) vector)))))
+              `((index . ,index) (head . ,(current-head-id))
+                (geometry . ,(vector (frame-x f) (frame-y f) (frame-w f) (frame-h f)))
+                (outline . ,(vector x y w h)) (client . ,client)
+                (windows . ,(list->vector (frame-window-ids f)))
+                (selected-window . ,(or id 'null))))))
+        leaves (iota (length leaves)))))))
+
+(define (sync-frames-now!)
+  "Synchronizes frames with one batch of transient metadata when gaps need it."
+  (with-gap-state sync-frames-with-gap-state!))
 
 (define (sync-frames-with-gap-state!)
   "Walks every head's frame tree of the active group, placing each

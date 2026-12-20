@@ -25,7 +25,7 @@ pub use paths::scheme_dir;
 pub use startup::init;
 
 use ffi::Scm;
-use hints::{wm_dismiss_hints, wm_hints_active, wm_show_hints};
+use hints::{wm_dismiss_hints, wm_hints_active, wm_hints_shown, wm_show_hints};
 use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::calloop::channel::Sender;
 use std::ffi::{CStr, CString};
@@ -1913,6 +1913,7 @@ fn register_primitives() {
         register_gsubr("wm-show-hints", 2, 1, gsubr!(wm_show_hints, 3));
         register_gsubr("wm-dismiss-hints", 1, 0, gsubr!(wm_dismiss_hints, 1));
         register_gsubr("wm-hints-active?", 1, 0, gsubr!(wm_hints_active, 1));
+        register_gsubr("wm-hints-shown?", 1, 0, gsubr!(wm_hints_shown, 1));
         register_gsubr("wm-border-color", 1, 0, gsubr!(wm_border_color, 1));
         register_gsubr(
             "wm-configure-appearance!",

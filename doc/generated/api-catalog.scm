@@ -348,6 +348,7 @@
    ((name . wm-show-hints) (signature . "(wm-show-hints targets ttl-ms [previous])") (documentation . "Draw a batch of (window-id x y width height label) rows in global logical coordinates. A #f window draws a preview frame. Return a fresh handle or #f. A successful replacement retires PREVIOUS."))
    ((name . wm-dismiss-hints) (signature . "(wm-dismiss-hints handle)") (documentation . "Remove only the batch named by HANDLE. Return #f if it was already gone."))
    ((name . wm-hints-active?) (signature . "(wm-hints-active? handle)") (documentation . "Return whether HANDLE still names a live batch with valid targets."))
+   ((name . wm-hints-shown?) (signature . "(wm-hints-shown? handle)") (documentation . "Return whether HANDLE is active and has appeared in a submitted frame on every target output."))
    ((name . wm-border-color) (signature . "(wm-border-color hex)") (documentation . "Set the focus-border color from a \"#rrggbb\" string."))
    ((name . wm-configure-appearance!) (signature . "(wm-configure-appearance! settings)") (documentation . "Apply an alist of border-width, background, message-font-size, message-padding, message-border-width, message-foreground, message-background and message-border-color. Sizes are logical pixels; colors are #rrggbb strings. Reject invalid or duplicate settings with #f and no changes; omitted fields retain their values."))
    ((name . wm-focus-rect) (signature . "(wm-focus-rect x y w h)") (documentation . "Draw the focus rectangle at the given geometry."))

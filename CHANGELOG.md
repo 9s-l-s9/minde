@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Layout previews](doc/guidance.md#preview-a-preset) show which windows
+  and stacks will occupy a manual group's frames. Enter applies the
+  displayed proposal once. Escape leaves the desktop as it was.
+
 - [Interactive window selection](doc/agent-control.md#choose-between-two-editors)
   numbers visible matches for an ambiguous local focus request. The
   optional prompt uses the original session, revision and window IDs.

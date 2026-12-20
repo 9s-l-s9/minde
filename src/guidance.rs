@@ -12,7 +12,7 @@ use smithay::{
     },
     utils::{Logical, Point, Rectangle},
 };
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 pub(crate) const MAX_MARKS: usize = 32;
 type Rect = Rectangle<i32, Logical>;
@@ -29,6 +29,7 @@ struct Mark {
     bounds: Rect,
     scale: f64,
     drawing: Drawing,
+    presented: Cell<bool>,
 }
 
 struct Batch {
@@ -55,6 +56,38 @@ impl Guidance {
 
     pub fn contains(&self, id: i64) -> bool {
         self.batches.iter().any(|b| b.id == id)
+    }
+
+    /// Record exactly which generations made it into a submitted frame. A
+    /// late page flip must not acknowledge a replacement still being drawn.
+    pub fn pending_frame(&self, output: &Output) -> Vec<i64> {
+        self.batches
+            .iter()
+            .filter_map(|batch| {
+                let mut pending = false;
+                for mark in batch.marks.iter().filter(|m| &m.output == output) {
+                    if !mark.drawing.complete.get() {
+                        return None;
+                    }
+                    pending |= !mark.presented.get();
+                }
+                pending.then_some(batch.id)
+            })
+            .collect()
+    }
+
+    pub fn presented(&self, output: &Output, ids: &[i64]) {
+        for batch in self.batches.iter().filter(|b| ids.contains(&b.id)) {
+            for mark in batch.marks.iter().filter(|m| &m.output == output) {
+                mark.presented.set(true);
+            }
+        }
+    }
+
+    pub fn shown(&self, id: i64) -> bool {
+        self.batches
+            .iter()
+            .any(|b| b.id == id && b.marks.iter().all(|m| m.presented.get()))
     }
 
     fn remove(&mut self, id: i64) -> Option<RegistrationToken> {
@@ -120,6 +153,7 @@ impl MindeState {
             bounds,
             scale: output.current_scale().fractional_scale(),
             drawing: Drawing::new(rect, &label, window.is_some()),
+            presented: Cell::new(false),
         })
     }
 
@@ -275,12 +309,29 @@ mod tests {
             let mut here = state.guidance.drawings(output);
             assert_eq!(here.next().unwrap().rect, request(x).rect);
             assert!(here.next().is_none());
+            assert!(state.guidance.pending_frame(output).is_empty());
+            state
+                .guidance
+                .drawings(output)
+                .next()
+                .unwrap()
+                .complete
+                .set(true);
+            assert_eq!(state.guidance.pending_frame(output), [id]);
+            assert!(!state.guidance.shown(id));
+            state.guidance.presented(output, &[id]);
         }
+        assert!(state.guidance.shown(id));
         // Spanning the seam cannot silently move an instruction to one side.
         assert_eq!(state.show_hints(vec![request(-20)], 1000, Some(id)), None);
         assert!(state.guidance.contains(id));
+        let next = state
+            .show_hints(vec![request(-750)], 10000, Some(id))
+            .unwrap();
+        state.guidance.presented(&left, &[id]);
+        assert!(!state.guidance.shown(next));
         state.space.unmap_output(&left);
         state.prune_hints();
-        assert!(!state.guidance.contains(id));
+        assert!(!state.guidance.contains(next));
     }
 }

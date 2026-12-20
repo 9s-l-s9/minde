@@ -4,13 +4,14 @@
 //! so neither seat routing nor the client's input region changes.
 
 use super::*;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 type Rect = Rectangle<i32, Logical>;
 type Pos = Point<i32, Logical>;
 const SIDE: i32 = 52;
 const INK: [u8; 4] = [22, 27, 38, 255];
 const GOLD: [u8; 4] = [255, 202, 62, 255];
+const PREVIEW: [u8; 4] = [94, 227, 219, 255];
 
 /// An arrow runs diagonally from the near edge of a caption to a corner
 /// of the outline. Prefer a corner with room outside the target. For a
@@ -69,7 +70,8 @@ fn layout(frame: Rect, output: Rect, size: (i32, i32), point: bool) -> Layout {
         };
     }
     Layout {
-        label: clamp(at.x + (frame.size.w - w) / 2, at.y + (frame.size.h - h) / 2),
+        // The confirmation prompt occupies the middle of the output.
+        label: clamp(at.x + (frame.size.w - w) / 2, at.y + (frame.size.h - h) / 5),
         arrow: None,
     }
 }
@@ -120,16 +122,33 @@ pub(crate) struct Drawing {
     label: MessageState,
     borders: RefCell<[BorderBuffers; 2]>,
     arrow: OnceCell<MessageBuffer>,
+    pub(crate) complete: Cell<bool>,
 }
 
 impl Drawing {
+    fn accent(&self) -> [u8; 4] {
+        if self.point { GOLD } else { PREVIEW }
+    }
+
     pub fn new(rect: Rect, text: &str, point: bool) -> Self {
         Self {
             rect,
             point,
-            label: MessageState::new(text, 0, (540, 132)),
+            label: MessageState::new(
+                text,
+                0,
+                if point {
+                    (540, 132)
+                } else {
+                    (
+                        (rect.size.w - 12).clamp(1, 540),
+                        (rect.size.h - 12).clamp(1, 132),
+                    )
+                },
+            ),
             borders: Default::default(),
             arrow: OnceCell::new(),
+            complete: Cell::new(false),
         }
     }
 
@@ -147,7 +166,7 @@ impl Drawing {
         let style = MessageStyle {
             foreground: [255; 4],
             background: INK,
-            border_color: GOLD,
+            border_color: self.accent(),
             padding: 8,
             ..Default::default()
         };
@@ -158,16 +177,17 @@ impl Drawing {
             (output.size.w, output.size.h),
         );
         let layout = layout(self.rect, output, label.size, self.point);
-        if let Some(item) = overlay_element(renderer, &label, layout.label - base, scale) {
-            out.push(item)
-        }
+        let label = overlay_element(renderer, &label, layout.label - base, scale);
+        let mut complete = label.is_some();
+        out.extend(label);
         if let Some((pos, xf, yf)) = layout.arrow {
             let tile = self.arrow.get_or_init(|| arrow(xf, yf, density));
-            if let Some(item) = overlay_element(renderer, tile, pos - base, scale) {
-                out.push(item)
-            }
+            let arrow = overlay_element(renderer, tile, pos - base, scale);
+            complete &= arrow.is_some();
+            out.extend(arrow);
         }
         self.append_outline(out, base, scale);
+        self.complete.set(complete);
     }
 
     fn append_outline<R>(&self, out: &mut Vec<MindeRenderElements<R>>, base: Pos, scale: Scale<f64>)
@@ -177,7 +197,13 @@ impl Drawing {
         let mut borders = self.borders.borrow_mut();
         let mut rect = self.rect;
         rect.loc -= base;
-        borders[0].append_elements(out, rect, scale, GOLD.map(|c| f32::from(c) / 255.), 3);
+        borders[0].append_elements(
+            out,
+            rect,
+            scale,
+            self.accent().map(|c| f32::from(c) / 255.),
+            3,
+        );
         borders[1].append_elements(out, rect, scale, INK.map(|c| f32::from(c) / 255.), 5);
     }
 }
@@ -219,10 +245,10 @@ mod tests {
         assert_eq!(elements[3].geometry(scale).loc, (401, 47).into());
     }
     #[test]
-    fn frames_have_centered_labels_and_no_arrows() {
+    fn frames_leave_room_for_the_prompt_and_have_no_arrows() {
         let output = Rect::new((100, 50).into(), (600, 400).into());
         let positions = layout(output, output, (100, 60), false);
-        assert_eq!(positions.label, Pos::from((350, 220)));
+        assert_eq!(positions.label, Pos::from((350, 118)));
         assert!(positions.arrow.is_none());
     }
 }

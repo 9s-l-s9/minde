@@ -74,12 +74,24 @@ pub(super) unsafe extern "C" fn wm_dismiss_hints(id: Scm) -> Scm {
 }
 
 pub(super) unsafe extern "C" fn wm_hints_active(id: Scm) -> Scm {
+    hint_status(id, false)
+}
+
+pub(super) unsafe extern "C" fn wm_hints_shown(id: Scm) -> Scm {
+    hint_status(id, true)
+}
+
+fn hint_status(id: Scm, presented: bool) -> Scm {
     from_bool(
         to_i64(id)
             .and_then(|id| {
                 with_state(|state| {
                     state.prune_hints();
-                    state.guidance.contains(id)
+                    if presented {
+                        state.guidance.shown(id)
+                    } else {
+                        state.guidance.contains(id)
+                    }
                 })
             })
             .unwrap_or(false),

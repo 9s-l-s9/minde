@@ -66,6 +66,8 @@
      "Remove only the batch named by HANDLE. Return #f if it was already gone.")
     (wm-hints-active? "(wm-hints-active? handle)"
      "Return whether HANDLE still names a live batch with valid targets.")
+    (wm-hints-shown? "(wm-hints-shown? handle)"
+     "Return whether HANDLE is active and has appeared in a submitted frame on every target output.")
     (wm-border-color "(wm-border-color hex)"
      "Set the focus-border color from a \"#rrggbb\" string.")
     (wm-configure-appearance! "(wm-configure-appearance! settings)"

@@ -135,6 +135,7 @@ struct FrameUserData {
     generation: u64,
     feedback: Option<OutputPresentationFeedback>,
     lock_generation: Option<u64>,
+    hints: Vec<i64>,
 }
 
 type GbmDrmOutputManager = DrmOutputManager<
@@ -1849,8 +1850,12 @@ impl MindeState {
                 generation,
                 feedback,
                 lock_generation,
+                hints,
             })) => {
                 stale_flip = generation != current_generation;
+                // Even a late flip reached scanout. Only acknowledge the
+                // precise hint IDs carried by that submitted frame.
+                self.guidance.presented(&output, &hints);
                 if let Some(generation) = lock_generation {
                     self.lock_frame_presented(&output, generation);
                 }
@@ -2664,6 +2669,7 @@ impl MindeState {
                         generation: output_surface.flip_generation,
                         feedback: None,
                         lock_generation: Some(lock_generation),
+                        hints: Vec::new(),
                     })
                     .map_err(Into::<SwapBuffersError>::into)?;
             }
@@ -2767,6 +2773,7 @@ impl MindeState {
                     generation: output_surface.flip_generation,
                     feedback: Some(presentation_feedback),
                     lock_generation: None,
+                    hints: self.guidance.pending_frame(&output),
                 })
                 .map_err(Into::<SwapBuffersError>::into)?;
         } else {

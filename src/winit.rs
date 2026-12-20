@@ -561,6 +561,9 @@ fn render_frame(
         backend
             .submit(window_damage(output, same, damage).as_deref())
             .map_err(|error| ("submit", error))?;
+        state
+            .guidance
+            .presented(output, &state.guidance.pending_frame(output));
     }
 
     elements.remove_indicator(shown);
