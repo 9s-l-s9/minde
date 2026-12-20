@@ -239,6 +239,24 @@ fn fallback_never_recurses() {
 }
 
 #[test]
+fn guide_reports_a_missing_client_even_when_its_help_is_builtin() {
+    let dir = Dir::new();
+    let run = |args: &[&str]| {
+        mctl(&dir)
+            .env("MINDE_CTL_DELEGATED", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["--help"]);
+    assert_eq!(code(&help), 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("mindectl guide OPERATION ARGS-DATUM"));
+    let result = run(&["guide", "point-start", "()", "--json"]);
+    assert_eq!(code(&result), 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("MINDE_GUILE_CLIENT"));
+}
+
+#[test]
 fn fallback_discovers_siblings_of_the_executable() {
     let dir = Dir::new();
     let copy = dir.path("mindectl-ipc");
