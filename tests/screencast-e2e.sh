@@ -109,7 +109,7 @@ if [ "${1:-}" = --private ]; then
                 picker_input "$search"
             fi
             case $match in
-                *Frame*) timeout "$((20 + 10 * ${MINDE_PORTAL_RESIZES:-1}))" \
+                *Frame*) timeout "$((20 + 10 * ${MINDE_PORTAL_RESIZES:-1} + ${MINDE_PORTAL_SOAK_SECONDS:-0}))" \
                     "$TEST_LOG/receiver" frame "$pattern" "$slide" ;;
                 *) timeout 15 "$TEST_LOG/receiver" "$type" ;;
             esac
@@ -278,6 +278,13 @@ case ${MINDE_PORTAL_RESIZES-1} in
     [1-9]|[1-9][0-9]|100) ;;
     *) echo "MINDE_PORTAL_RESIZES must be between 1 and 100" >&2; exit 2 ;;
 esac
+case ${MINDE_PORTAL_SOAK_SECONDS-0} in
+    ''|*[!0-9]*|0?*|??????*) echo "Invalid MINDE_PORTAL_SOAK_SECONDS" >&2; exit 2 ;;
+esac
+if [ "${MINDE_PORTAL_SOAK_SECONDS:-0}" -gt 86400 ]; then
+    echo "MINDE_PORTAL_SOAK_SECONDS must be between 0 and 86400" >&2
+    exit 2
+fi
 pipe=''
 # shellcheck disable=SC2317 # nested exit trap
 stop_test() {

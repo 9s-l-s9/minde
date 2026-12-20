@@ -27,6 +27,11 @@ enum colors { RED = 1, GREEN = 2, BLUE = 4, BLACK = 8 };
 static unsigned seen, wanted = RED | GREEN;
 static gint64 started_at, first_ms;
 static gboolean cancel, require_dma;
+static struct {
+    gint64 start, changed, longest;
+    guint64 samples, switches;
+    unsigned last;
+} motion;
 
 static void respond(GDBusConnection *conn, const char *sender, const char *path,
                     const char *iface, const char *signal, GVariant *value, void *data) {
@@ -112,13 +117,24 @@ static void process(void *data) {
         if (pixel[1] > 220 && pixel[2] < 30 && pixel[0] < 30) color = GREEN;
         if (pixel[0] > 220 && pixel[1] < 30 && pixel[2] < 30) color = BLUE;
         if (!(pixel[0] | pixel[1] | pixel[2])) color = BLACK;
-        if (color & wanted) {
+        if (motion.start) {
+            if (color == RED || color == GREEN) {
+                ++motion.samples;
+                if (color != motion.last) {
+                    gint64 now = g_get_monotonic_time();
+                    motion.longest = MAX(motion.longest, now - motion.changed);
+                    motion.changed = now;
+                    if (motion.last) ++motion.switches;
+                    motion.last = color;
+                }
+            }
+        } else if (color & wanted) {
             if (!seen) first_ms = (g_get_monotonic_time() - started_at) / 1000;
             seen |= color;
         }
     }
     pw_stream_queue_buffer(stream, buffer);
-    if (seen == wanted) pw_main_loop_quit(loop);
+    if (!motion.start && seen == wanted) pw_main_loop_quit(loop);
 }
 
 static void state_changed(void *data, enum pw_stream_state old,
@@ -133,6 +149,36 @@ static const struct pw_stream_events events = {
 
 static void stalled(void *data, uint64_t expirations) {
     g_error("Timed out during %s (colors %u of %u)", (char *)data, seen, wanted);
+}
+
+// Sample changes, not just deliveries. The timer also detects a source
+// that stops sending buffers entirely or freezes just before the end.
+static void check_motion(void *data, uint64_t expirations) {
+    gint64 now = g_get_monotonic_time();
+    guint64 elapsed = (now - motion.start) / G_USEC_PER_SEC;
+    guint64 duration = *(guint64 *)data;
+    motion.longest = MAX(motion.longest, now - motion.changed);
+    if (motion.longest >= G_USEC_PER_SEC)
+        g_error("No motion for %" G_GINT64_FORMAT " ms after %" G_GUINT64_FORMAT " s",
+                motion.longest / 1000, elapsed);
+    if (elapsed % 60 == 0 || elapsed >= duration)
+        printf("motion: %" G_GUINT64_FORMAT " s, %" G_GUINT64_FORMAT " samples, "
+               "%" G_GUINT64_FORMAT " changes, longest gap %" G_GINT64_FORMAT " ms\n",
+               elapsed, motion.samples, motion.switches, motion.longest / 1000);
+    if (elapsed >= duration) pw_main_loop_quit(loop);
+}
+
+static void watch_motion(guint64 seconds) {
+    struct pw_loop *events = pw_main_loop_get_loop(loop);
+    struct spa_source *timer = pw_loop_add_timer(events, check_motion, &seconds);
+    struct timespec tick = { .tv_sec = 1 };
+    motion.start = motion.changed = g_get_monotonic_time();
+    if (!timer || pw_loop_update_timer(events, timer, &tick, &tick, false) < 0)
+        g_error("Cannot arm motion timer");
+    pw_main_loop_run(loop);
+    pw_loop_destroy_source(events, timer);
+    if (!motion.switches || g_get_monotonic_time() - motion.start < (gint64)seconds * G_USEC_PER_SEC)
+        g_error("Motion check ended early or received no color changes");
 }
 
 // Drive the private compositor between phases. Keep the same portal
@@ -249,6 +295,11 @@ int main(int argc, char **argv) {
             if (video.size.width != original.width || video.size.height != original.height)
                 g_error("Did not return to the original size");
         }
+        guint64 seconds = 0;
+        value = g_getenv("MINDE_PORTAL_SOAK_SECONDS");
+        if (value && !g_ascii_string_to_unsigned(value, 10, 0, 86400, &seconds, NULL))
+            g_error("Invalid MINDE_PORTAL_SOAK_SECONDS");
+        if (seconds) watch_motion(seconds);
     }
     pw_stream_destroy(stream);
     pw_core_disconnect(core);

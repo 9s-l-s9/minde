@@ -86,6 +86,21 @@ including 100 empty frames. Each step has its own three-second timeout.
 The receiver ignores buffers marked empty or corrupt. Test at the default
 15 fps and with `MINDE_PORTAL_FPS=30` to match the recommended picker setup.
 
+For a longer test, keep the same frame stream open after the last resize.
+Set `MINDE_PORTAL_SOAK_SECONDS` to a whole number from 0 (the default)
+to 86400. The duration applies once per portal cycle. For example, run
+one hour on the nested desktop with
+
+```sh
+MINDE_PORTAL_SOAK_SECONDS=3600 make check-screencast
+```
+
+The receiver reports the number of red or green samples, the number of
+color changes and the longest gap every minute and at the end. A full
+second without a change fails the test, even if PipeWire keeps delivering
+the same image. This measures motion at the local receiver. It does not
+cover the network or a meeting client's encoder.
+
 The stock wlr 0.8.2 backend can leave a delayed capture pending after
 PipeWire retires the buffer. This can produce `started frame without buffer`
 or a buffer constraint mismatch. With a long list of GPU formats the
