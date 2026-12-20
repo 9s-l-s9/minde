@@ -135,6 +135,7 @@ struct FrameUserData {
     generation: u64,
     feedback: Option<OutputPresentationFeedback>,
     lock_generation: Option<u64>,
+    hints: Vec<i64>,
 }
 
 type GbmDrmOutputManager = DrmOutputManager<
@@ -1849,8 +1850,12 @@ impl MindeState {
                 generation,
                 feedback,
                 lock_generation,
+                hints,
             })) => {
                 stale_flip = generation != current_generation;
+                // Even a late flip reached scanout. Only acknowledge the
+                // precise hint IDs carried by that submitted frame.
+                self.guidance.presented(&output, &hints);
                 if let Some(generation) = lock_generation {
                     self.lock_frame_presented(&output, generation);
                 }
@@ -2576,6 +2581,7 @@ impl MindeState {
         node: DrmNode,
         crtc: crtc::Handle,
     ) -> Result<bool, SwapBuffersError> {
+        self.prune_hints();
         let lock_generation = self.lock_generation();
         let udev = self
             .udev_data
@@ -2663,6 +2669,7 @@ impl MindeState {
                         generation: output_surface.flip_generation,
                         feedback: None,
                         lock_generation: Some(lock_generation),
+                        hints: Vec::new(),
                     })
                     .map_err(Into::<SwapBuffersError>::into)?;
             }
@@ -2699,6 +2706,7 @@ impl MindeState {
             space: &self.space,
             message: self.message.as_ref().filter(|_| message_here),
             overlays: &self.overlays,
+            guidance: Some(&self.guidance),
             focus,
             border_color: self.border_color,
             appearance: &self.appearance,
@@ -2766,6 +2774,7 @@ impl MindeState {
                     generation: output_surface.flip_generation,
                     feedback: Some(presentation_feedback),
                     lock_generation: None,
+                    hints: self.guidance.pending_frame(&output),
                 })
                 .map_err(Into::<SwapBuffersError>::into)?;
         } else {

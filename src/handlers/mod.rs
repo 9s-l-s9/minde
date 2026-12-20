@@ -48,6 +48,7 @@ impl MindeState {
     /// is cleared: the pinned Smithay only calls `focus_changed` for Some.
     pub(crate) fn set_keyboard_focus(&mut self, focus: Option<WlSurface>, serial: Serial) {
         if focus.as_ref() != self.keyboard_focus().as_ref() {
+            self.interrupt_takeover();
             self.restore_unicode_keymap();
         }
         let Some(keyboard) = self.seat.get_keyboard() else {

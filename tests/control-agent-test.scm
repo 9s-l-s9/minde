@@ -175,6 +175,46 @@
                 (make-string (+ 1 (* 1024 1024)) #\x)))
 (test-equal "allowlist required" "execution-allowlist-required"
   (code (lambda () (select-action "focus browser" snapshot catalog #:execute? #t))))
+(let ((calls '()) (answer 45))
+  (define (call . args)
+    (set! calls (append calls (list args)))
+    (cond
+     ((equal? (car args) "request")
+      '(("session" . "synthetic-session") ("revision" . 7) ("request-id" . "r1")))
+     ((equal? (car args) "call")
+      '(("session" . "synthetic-session") ("request-id" . "r1") ("status" . "applied")))
+     ((equal? (cadr args) "choose")
+      '(("session" . "synthetic-session") ("token" . 9) ("status" . "waiting")))
+     (else
+      (if (string? answer) (list (cons "status" answer))
+          (acons "window-id" answer
+                 '(("session" . "synthetic-session") ("token" . 9) ("status" . "selected")))))))
+  (define (choose . options)
+    (apply select-action "focus terminal" snapshot catalog
+           #:interactive? #t #:call call #:allowed '("focus-window!") options))
+  (test-equal "no prompt on dry run" "interactive-focus-required" (code choose))
+  (test-equal "never prompt for a classifier" "interactive-focus-required"
+    (code (lambda () (choose #:provider "local" #:execute? #t))))
+  (test-equal "never prompt for group commands" "interactive-focus-required"
+    (code (lambda () (select-action "switch group chat" snapshot catalog #:interactive? #t
+                                    #:execute? #t #:call call #:allowed %supported))))
+  (test-equal "no dispatched request" '() calls)
+  (test-equal "matching answer reuses receipt" "applied"
+    (ref (ref (choose #:execute? #t) "result") "status"))
+  (test-equal "only actual matches" '("guide" "choose" "(\"synthetic-session\" 7 10000 (43 45))")
+    (car calls))
+  (test-equal "ID from original candidates" "((window . 45))" (caddr (last calls)))
+  (set! calls '())
+  (set! answer 44)
+  (test-equal "unrelated answer rejected" "invalid-interactive-result"
+    (code (lambda () (choose #:execute? #t))))
+  (for-each
+   (lambda (reason)
+     (set! answer reason)
+     (test-equal "no fallback" reason (ref (choose #:execute? #t) "reason")))
+   '("timeout" "cancelled" "stale-state" "unavailable"))
+  (test-assert "abstentions never allocate a receipt"
+    (every (lambda (args) (equal? "guide" (car args))) calls)))
 (let ((calls '()))
   (define (call . args)
     (set! calls (append calls (list args)))

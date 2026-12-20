@@ -507,6 +507,7 @@ fn render_frame(
             .and_then(|w| state.space.element_geometry(w))
     });
 
+    state.prune_hints();
     let desktop = crate::handlers::screencopy::OutputScene {
         caret: state.caret.as_ref(),
         output,
@@ -516,6 +517,7 @@ fn render_frame(
         space: &state.space,
         message: state.message.as_ref(),
         overlays: &state.overlays,
+        guidance: Some(&state.guidance),
         focus,
         border_color: state.border_color,
         appearance: &state.appearance,
@@ -560,6 +562,9 @@ fn render_frame(
         backend
             .submit(window_damage(output, same, damage).as_deref())
             .map_err(|error| ("submit", error))?;
+        state
+            .guidance
+            .presented(output, &state.guidance.pending_frame(output));
     }
 
     elements.remove_indicator(shown);

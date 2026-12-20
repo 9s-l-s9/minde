@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{Failure, Res};
-use crate::{sexp::Datum, transport};
+use crate::{
+    sexp::{self, Datum},
+    transport,
+};
 use std::path::Path;
 use std::time::Instant;
 
-fn reply(path: &Path, expr: &str, end: Instant) -> Res<Datum> {
+pub(super) fn reply(path: &Path, expr: &str, end: Instant) -> Res<Datum> {
     let path = path
         .canonicalize()
         .map_err(|e| Failure::transport(e.to_string()))?;
@@ -41,6 +44,40 @@ fn unknown() -> Failure {
 }
 fn locked() -> Failure {
     Failure::new("locked", "session is locked")
+}
+/// Consume the exact named operation after the live widget traversal,
+/// immediately before its one mutating D-Bus call. No retry on lost IPC.
+pub(super) fn claim(
+    path: &Path,
+    permit: &str,
+    id: &str,
+    o: &super::Options,
+    end: Instant,
+) -> Res<()> {
+    let field = |s: &Option<String>| s.clone().map_or(Datum::Bool(false), Datum::Str);
+    let datum = Datum::List(
+        vec![
+            Datum::Str(permit.into()),
+            Datum::Int(id.parse::<u64>().map_err(|_| unknown())?.to_string()),
+            Datum::Str(o.op.clone()),
+            field(&o.role),
+            field(&o.name),
+            field(&o.within_name),
+            field(&o.value),
+        ],
+        None,
+    );
+    let mut expr = String::from("(eq? 'granted (assq-ref (guidance! \"assist-claim\" '");
+    sexp::write(&datum, &mut expr);
+    expr.push_str(") 'status))");
+    if matches!(reply(path, &expr, end)?, Datum::Bool(true)) {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "not-authorized",
+            "Helper action expired, changed or stopped",
+        ))
+    }
 }
 pub fn lock(path: &Path, end: Instant) -> Res<()> {
     match reply(path, "(wm-session-locked?)", end) {

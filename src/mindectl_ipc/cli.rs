@@ -25,12 +25,13 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl search QUERY [--scheme|--json]
        mindectl query desktop|windows [--scheme|--json]
        mindectl request [--scheme|--json]
+       mindectl guide OPERATION ARGS-DATUM [--scheme|--json]
        mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
        mindectl batch
-       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
+       mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
        mindectl browser OP WINDOW-ID [OPTIONS]
        mindectl surfaces [WINDOW-ID] [--json]
        mindectl repl
@@ -568,6 +569,7 @@ impl Client<'_> {
                 [_, "--json"] => self.delegate_all(),
                 _ => self.usage(false),
             },
+            "guide" => self.delegate_all(),
             "doctor" if words == ["doctor", "screencast"] => self.delegate_all(),
             "report" => {
                 if words.len() == 3 && words[1] == "--output" {

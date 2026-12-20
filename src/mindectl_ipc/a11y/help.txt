@@ -2,6 +2,7 @@ usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]
 
 tree                   List widget roles and names (--depth N).
 find                   Return the unique widget and its window-relative bounds.
+locate                 Also map verified widget bounds to global logical pixels.
 inspect                Read widget state, text, value and advertised actions.
 focus                  Ask the widget to take keyboard focus.
 invoke --action NAME   Perform an advertised action by its exact name.
@@ -13,4 +14,5 @@ batch                  Run multiple operations against one window.
 Use --role ROLE and/or --name NAME to identify a widget. Limit the search to
 a subtree with --within-role ROLE and/or --within-name NAME. Use --depth N
 to limit each lookup to N levels below its root.
+The local helper passes --permit ID for a single authorized click or text edit.
 List window IDs with: mindectl query desktop --json

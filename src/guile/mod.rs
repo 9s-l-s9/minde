@@ -11,6 +11,7 @@
 mod appearance;
 mod command;
 pub mod ffi;
+mod hints;
 mod input_config;
 pub mod output_config;
 mod paths;
@@ -24,6 +25,10 @@ pub use paths::scheme_dir;
 pub use startup::init;
 
 use ffi::Scm;
+use hints::{
+    wm_begin_takeover, wm_dismiss_hints, wm_hints_active, wm_hints_shown, wm_map_surface_rect,
+    wm_show_hints, wm_takeover_move, wm_takeover_status, wm_takeover_type,
+};
 use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::calloop::channel::Sender;
 use std::ffi::{CStr, CString};
@@ -1369,6 +1374,22 @@ unsafe extern "C" fn wm_pointer_position() -> Scm {
     scm_list(&[from_i64(x as i64), from_i64(y as i64)])
 }
 
+unsafe extern "C" fn wm_pointed_window() -> Scm {
+    // Sample both the hit and the coordinates on this event loop turn.
+    // In particular, do not consult the rounded IPC pointer mirror.
+    match with_state(|s| {
+        let p = s.pointer_location;
+        s.window_at(p).map(|id| (id, p))
+    }) {
+        Some(Some((id, p))) => scm_list(&[
+            from_i64(id as i64),
+            from_i64(p.x.floor() as i64),
+            from_i64(p.y.floor() as i64),
+        ]),
+        _ => ffi::SCM_BOOL_F,
+    }
+}
+
 unsafe extern "C" fn wm_window_geometry(id: Scm) -> Scm {
     let id = checked_arg!(to_id(id));
     // A configure request is not the committed surface size: terminals can
@@ -1908,6 +1929,15 @@ fn register_primitives() {
         register_gsubr("wm-clear-message", 0, 0, gsubr!(wm_clear_message, 0));
         register_gsubr("wm-add-overlay", 3, 0, gsubr!(wm_add_overlay, 3));
         register_gsubr("wm-clear-overlays", 0, 0, gsubr!(wm_clear_overlays, 0));
+        register_gsubr("wm-show-hints", 2, 1, gsubr!(wm_show_hints, 3));
+        register_gsubr("wm-dismiss-hints", 1, 0, gsubr!(wm_dismiss_hints, 1));
+        register_gsubr("wm-hints-active?", 1, 0, gsubr!(wm_hints_active, 1));
+        register_gsubr("wm-hints-shown?", 1, 0, gsubr!(wm_hints_shown, 1));
+        register_gsubr("wm-map-surface-rect", 7, 0, gsubr!(wm_map_surface_rect, 7));
+        register_gsubr("wm-begin-takeover", 2, 0, gsubr!(wm_begin_takeover, 2));
+        register_gsubr("wm-takeover-status", 1, 0, gsubr!(wm_takeover_status, 1));
+        register_gsubr("wm-takeover-type", 2, 0, gsubr!(wm_takeover_type, 2));
+        register_gsubr("wm-takeover-move", 4, 0, gsubr!(wm_takeover_move, 4));
         register_gsubr("wm-border-color", 1, 0, gsubr!(wm_border_color, 1));
         register_gsubr(
             "wm-configure-appearance!",
@@ -1924,6 +1954,7 @@ fn register_primitives() {
         register_gsubr("wm-kill-window", 1, 0, gsubr!(wm_kill_window, 1));
         register_gsubr("wm-warp-pointer", 2, 0, gsubr!(wm_warp_pointer, 2));
         register_gsubr("wm-pointer-position", 0, 0, gsubr!(wm_pointer_position, 0));
+        register_gsubr("wm-pointed-window", 0, 0, gsubr!(wm_pointed_window, 0));
         register_gsubr("wm-window-geometry", 1, 0, gsubr!(wm_window_geometry, 1));
         register_gsubr(
             "wm-geometry-revision",

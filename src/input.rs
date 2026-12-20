@@ -254,6 +254,15 @@ fn wakes_outputs<I: InputBackend>(event: &InputEvent<I>) -> bool {
 
 impl MindeState {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // This is the backend entry point. Synthetic events enter the seat
+        // directly, so their own motion and releases cannot trip the stop.
+        // Balance helper presses before handling even a matching user key.
+        if !matches!(
+            event,
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+        ) {
+            self.interrupt_takeover();
+        }
         guile::note_activity();
         // Reset the ext-idle-notify-v1 timers on any user activity (keyboard,
         // pointer motion/button/axis, touch). Done before the locked-state

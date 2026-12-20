@@ -94,12 +94,13 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl search QUERY [--scheme|--json]
        mindectl query desktop|windows [--scheme|--json]
        mindectl request [--scheme|--json]
+       mindectl guide OPERATION ARGS-DATUM [--scheme|--json]
        mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
        mindectl batch
-       mindectl a11y tree|find|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
+       mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
        mindectl browser OP WINDOW-ID [OPTIONS]
        mindectl surfaces [WINDOW-ID] [--json]
        mindectl repl
@@ -302,7 +303,7 @@ case "$command" in
         fi
         exit "$failed"
         ;;
-    eval|capabilities|help|search|request|call|wait|events-since|watch|repl|check-config|--machine|--scheme|--json)
+    eval|capabilities|help|search|request|guide|call|wait|events-since|watch|repl|check-config|--machine|--scheme|--json)
         control_client "$@"
         ;;
     batch)
@@ -319,6 +320,7 @@ usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]
 
 tree                   List widget roles and names (--depth N).
 find                   Return the unique widget and its window-relative bounds.
+locate                 Also map verified widget bounds to global logical pixels.
 inspect                Read widget state, text, value and advertised actions.
 focus                  Ask the widget to take keyboard focus.
 invoke --action NAME   Perform an advertised action by its exact name.
@@ -330,6 +332,7 @@ batch                  Run multiple operations against one window.
 Use --role ROLE and/or --name NAME to identify a widget. Limit the search to
 a subtree with --within-role ROLE and/or --within-name NAME. Use --depth N
 to limit each lookup to N levels below its root.
+The local helper passes --permit ID for a single authorized click or text edit.
 List window IDs with: mindectl query desktop --json
 A11Y_HELP
                 exit 0 ;;
@@ -338,7 +341,7 @@ A11Y_HELP
         op=$1
         id=$2
         shift 2
-        case "$op" in tree|find|inspect|focus|invoke|click|set-text|select|batch) ;; *) usage >&2; exit 2 ;; esac
+        case "$op" in tree|find|locate|inspect|focus|invoke|click|set-text|select|batch) ;; *) usage >&2; exit 2 ;; esac
         case "$id" in ''|*[!0-9]*) echo "mindectl: expected a numeric window ID" >&2; exit 2 ;; esac
         exec "$helper" "$op" --window "$id" --ipc-socket "$socket_path" "$@"
         ;;

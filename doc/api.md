@@ -1,5 +1,7 @@
 # Scheme API contract
 
+See [Guidance](guidance.md) for worked examples of passive annotations.
+
 The intended module boundary is below. Names use lower-case
 kebab-case; predicates end in `?`, state-changing procedures end in `!`, and
 compositor event entry points begin with `handle-`.
@@ -131,11 +133,12 @@ is true; `%lock-restart?` disables automatic retries. See [session recovery](sec
 and accept an optional delay in milliseconds. Characters unavailable in the
 active layout use a temporary client keymap, with a balanced press/release.
 Native clients receive the configured keymap and modifiers again in the same
-event-loop step. Xwayland restoration waits briefly for its X11 client to
-consume the keystroke; focus changes, physical or virtual keyboard input,
-layout changes and session locking restore the map before proceeding.
-Xwayland uses at least 30 ms for each unmapped character; a larger requested
-delay also applies to restoration after the final character.
+event-loop step. For X11 clients, Minde flushes the temporary map and
+keystroke to Xwayland, then waits at least 120 ms before restoring the
+configured map. A longer requested delay applies even after the last
+character. Minde cannot tell when an X11 application finishes looking up
+the symbol. Focus changes, physical or virtual keyboard input, layout
+changes and session locking restore the map before proceeding.
 Typing does not read or replace either selection and does not send a paste
 shortcut. A focus change or session lock cancels the remaining text.
 `wm-click` accepts
@@ -215,6 +218,7 @@ if a dialog has ID 7:
 ```sh
 mindectl a11y tree 7 --depth 6
 mindectl a11y find 7 --role push-button --name Finish
+mindectl a11y locate 7 --role push-button --name Finish
 mindectl a11y select 7 --role combo-box --name 'Model time units' --value minutes
 mindectl a11y set-text 7 --role text --name Capacity --value 3
 mindectl a11y inspect 7 --role text --name Capacity
@@ -265,8 +269,34 @@ focus. After an action opens or closes a dialog, resolve the new window ID and
 inspect its tree before continuing.
 
 Successful requests print JSON with `ok` and `result`. A tree lists role, name
-and depth. Find reports window-relative bounds when the toolkit supplies them. Actions report whether the toolkit accepted the request.
+and depth. Actions report whether the toolkit accepted the request.
 Check the resulting application state when completion matters.
+
+`find` and `locate` report `result.bounds` in toolkit window coordinates
+when available. The origin is the top left of the toolkit frame, which
+can include shadows. Adding the compositor's window position can point
+at the wrong widget. If WINDOW extents are missing, the relative bounds
+may be the difference of two SCREEN positions.
+
+`locate` looks up a unique widget in the live tree. On native GTK3
+Wayland windows it compares WINDOW extents with the committed root
+surface size in logical pixels, subtracts the current window geometry
+offset and checks the center and all four corners against the root
+surface. The widget must still belong to the same accessible frame,
+including any named scope. A second reading must agree.
+`result.mapping.status` is then `verified` and `result.mapping.bounds`
+uses global logical pixels with the compositor's output origins. Use
+these bounds for [guidance](guidance.md#point-at-a-widget).
+
+Otherwise the mapping has status `unavailable` and a reason, for example
+`screen-fallback`, `unsupported-toolkit`, `unverified-surface` (including
+XWayland), `no-bounds` or `changed`. A menu or nested window may have a
+different origin (`separate-surface`). A viewport may obscure part of
+the widget (`clipped`). There is no global rectangle to use in these cases.
+An ambiguous selector fails the request. A geometry revision describes
+the placement at lookup time. The toolkit may scroll or rearrange
+controls without changing that revision. Refresh before drawing and use
+a scoped named action for activation.
 
 The session needs a working AT-SPI bus and a toolkit that exports accessible
 objects. For GTK3, check that `NO_AT_BRIDGE` is unset. Custom-drawn diagram

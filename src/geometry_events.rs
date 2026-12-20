@@ -74,6 +74,7 @@ impl MindeState {
         if !crate::automation_observe::set_window_geometry(id, geometry) {
             return;
         }
+        self.invalidate_hints(Some(id));
         if !self.geometry_events.active.contains(&id) {
             publish("window-geometry", id, geometry);
             return;

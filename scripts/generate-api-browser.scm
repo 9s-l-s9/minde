@@ -11,6 +11,7 @@ exec guile --no-auto-compile -L scheme -L tools/guile-autodoc -s "$0" "$@"
 
 (use-modules (autodoc scan)
              (autodoc browser)
+             (ice-9 string-fun)
              (minde commands)
              (minde control)
              (minde command-catalog))
@@ -20,7 +21,9 @@ exec guile --no-auto-compile -L scheme -L tools/guile-autodoc -s "$0" "$@"
 (register-builtin-command-schemas!)
 (register-control-commands!)
 
-(display (generate-api-browser
+;; Use the project's inline list separator for the browser's source labels.
+(define browser
+  (generate-api-browser
           #:modules public-modules
           #:source-directory "scheme"
           #:repo-blob-prefix %github-blob-base
@@ -29,3 +32,5 @@ exec guile --no-auto-compile -L scheme -L tools/guile-autodoc -s "$0" "$@"
           #:missing-docstring-text "No Guile docstring is attached."
           #:documentation-fallback documentation-fallback
           #:on-form register-documentation-metadata!))
+
+(display (string-replace-substring browser (string-append "  " (string #\xb7) "  ") ", "))

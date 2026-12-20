@@ -60,6 +60,24 @@
      "Add a positioned text overlay at output coordinates X,Y.")
     (wm-clear-overlays "(wm-clear-overlays)"
      "Remove every text overlay.")
+    (wm-show-hints "(wm-show-hints targets ttl-ms [previous])"
+     "Draw a batch of (window-id x y width height label) rows in global logical coordinates. A #f window draws a preview frame. Return a fresh handle or #f. A successful replacement retires PREVIOUS.")
+    (wm-dismiss-hints "(wm-dismiss-hints handle)"
+     "Remove only the batch named by HANDLE. Return #f if it was already gone.")
+    (wm-hints-active? "(wm-hints-active? handle)"
+     "Return whether HANDLE still names a live batch with valid targets.")
+    (wm-hints-shown? "(wm-hints-shown? handle)"
+     "Return whether HANDLE is active and has appeared in a submitted frame on every target output.")
+    (wm-map-surface-rect "(wm-map-surface-rect id x y width height surface-width surface-height)"
+     "Translate a root-surface rectangle to (geometry-revision x y width height) in global logical pixels. Return #f unless the committed native surface size, visibility and hit target agree.")
+    (wm-begin-takeover "(wm-begin-takeover indicator id)"
+     "Arm one interruptible operation for focused window ID. INDICATOR is a live hint handle. Dismissing it or receiving physical input stops the operation.")
+    (wm-takeover-status "(wm-takeover-status indicator)"
+     "Return waiting, ready, running, done or stopped. Dispatch requires that INDICATOR has appeared in a submitted frame.")
+    (wm-takeover-type "(wm-takeover-type indicator text)"
+     "Queue up to 64 printable characters from the current keyboard layout for a ready takeover. Physical input cancels remaining steps.")
+    (wm-takeover-move "(wm-takeover-move indicator revision x y)"
+     "Move the pointer once inside the takeover target if the global logical position and geometry revision still agree. Never click.")
     (wm-border-color "(wm-border-color hex)"
      "Set the focus-border color from a \"#rrggbb\" string.")
     (wm-configure-appearance! "(wm-configure-appearance! settings)"
@@ -78,6 +96,8 @@
      "Warp the pointer to global logical output coordinates X,Y.")
     (wm-pointer-position "(wm-pointer-position)"
      "Return the pointer position as (X Y) in global logical coordinates.")
+    (wm-pointed-window "(wm-pointed-window)"
+     "Sample the topmost window at the seat pointer as (ID X Y) in global logical pixels. Return #f over a gap, panel or lock surface.")
     (wm-window-geometry "(wm-window-geometry id)"
      "Return visible window ID's global logical (X Y WIDTH HEIGHT), or #f.")
     (wm-request-paste "(wm-request-paste)"

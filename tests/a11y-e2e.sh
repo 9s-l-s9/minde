@@ -19,9 +19,14 @@ if [ "${1:-}" != --isolated ]; then
     exit $?
 fi
 . tests/lib/nested-compositor.sh
+. tests/lib/assist-gtk.sh
 out=${MINDE_A11Y_E2E_OUT:-$(mktemp -d /tmp/minde-a11y-e2e.XXXXXX)}
 fixture_pid=
+editor_pid='' helper_pid=''
 cleanup() {
+    for pid in "$editor_pid" "$helper_pid"; do
+        [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    done
     if [ -n "$fixture_pid" ]; then
         kill "$fixture_pid" 2>/dev/null || true
         wait "$fixture_pid" 2>/dev/null || true
@@ -96,6 +101,40 @@ for backend in wayland x11; do
         echo "Ambiguous button unexpectedly accepted" >&2; exit 1
     fi
     jq -e '.error == "ambiguous"' "$out/duplicate.json"
+    if a11y locate --role push-button --name Duplicate >"$out/ambiguous.json"; then
+        echo "Ambiguous mapping unexpectedly accepted" >&2; exit 1
+    fi
+    jq -e '.error == "ambiguous"' "$out/ambiguous.json"
+    locate() {
+        a11y locate --within-name "$1" --role push-button --name Duplicate
+    }
+    expected='[]'
+    if [ "$backend" = wayland ]; then
+        for placement in tiled floating resized scaled; do
+            case $placement in
+                floating) scripts/mindectl eval "(float-window! $id '(290 205 640 370))" ;;
+                resized) scripts/mindectl eval "(begin (set-float-geometry! $id '(450 85 510 480)) (sync-frames!))" ;;
+                scaled)
+                    nested_wayland timeout 10 wlr-randr --output winit --pos -200,-50 --scale 1.5
+                    scripts/mindectl eval "(begin (set-float-geometry! $id '(-80 20 580 370)) (sync-frames!))" ;;
+            esac
+            sleep 0.5
+            for scope in General Geräteeinstellungen; do
+                json="$out/$placement-$scope.json"
+                locate "$scope" >"$json"
+                jq -e '.result.bounds.space == "window" and .result.mapping.status == "verified"
+                       and .result.mapping.bounds.space == "logical"' "$json"
+                x=$(jq '.result.mapping.bounds | .x + (.width / 2 | floor)' "$json")
+                y=$(jq '.result.mapping.bounds | .y + (.height / 2 | floor)' "$json")
+                if [ "$placement" = scaled ]; then [ "$x" -lt 0 ]; fi
+                scripts/mindectl eval "(begin (wm-warp-pointer $x $y) (wm-click 'left))" >/dev/null
+                expected=$(jq -cn --argjson list "$expected" --arg name "$scope" '$list + [$name]')
+                sleep 0.2
+            done
+        done
+    else
+        locate General | jq -e '.result.mapping.status == "unavailable"'
+    fi
     a11y batch >"$out/$backend-batch.json" <<'OPS'
 [{"op":"select","role":"combo-box","name":"Model time units","value":"hours"},
  {"op":"set-text","role":"text","name":"Capacity","value":"3"},
@@ -111,13 +150,26 @@ OPS
     a11y inspect --within-name Geräteeinstellungen --role push-button --name Duplicate >"$out/actions.json"
     action=$(jq -er '.result.actions[] | select(. == "click")' "$out/actions.json")
     a11y invoke --within-name Geräteeinstellungen --role push-button --name Duplicate --action "$action"
+    expected=$(jq -cn --argjson list "$expected" '$list + ["Geräteeinstellungen"]')
+    capacity=3
+    if [ "$backend" = wayland ]; then
+        assist_gtk "$id" "$out"
+        expected=$(jq -cn --argjson list "$expected" '$list + ["General", "General", "General"]')
+        capacity=17
+    fi
     a11y click --role push-button --name Finish
     for _ in $(seq 1 50); do
         [ -s "$result_dir/submitted.json" ] && break
         sleep 0.1
     done
-    jq -e '. == ["hours", "3", ["Geräteeinstellungen"], true]' "$result_dir/submitted.json"
+    jq -e --argjson expected "$expected" --arg capacity "$capacity" \
+        '. == ["hours", $capacity, $expected, true]' "$result_dir/submitted.json"
     wait "$fixture_pid"
     fixture_pid=
+    if [ -n "$editor_pid" ]; then
+        kill "$editor_pid" 2>/dev/null || true
+        wait "$editor_pid" 2>/dev/null || true
+        editor_pid=
+    fi
     echo "$backend GTK3 semantic form actions passed"
 done

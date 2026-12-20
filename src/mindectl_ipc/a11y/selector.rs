@@ -4,6 +4,7 @@ use super::{
     atspi::*,
     dbus::Bus,
     json::{quote, strings},
+    mapping::{Bounds, Mapper},
     names::{ROLES, STATES},
     snapshot::Snapshot,
     wire::{Value as V, malformed},
@@ -152,6 +153,13 @@ fn walk(
     Ok(())
 }
 
+struct Selection {
+    node: Node,
+    // Live indices relative to the starting node. A scoped search joins
+    // both halves so a clipping container above the scope is not lost.
+    path: Vec<(i32, Node)>,
+}
+
 fn lookup(
     b: &mut Bus,
     root: &Node,
@@ -160,7 +168,7 @@ fn lookup(
     label: &str,
     depth: Option<usize>,
     traversal: Traversal<'_>,
-) -> Res<Node> {
+) -> Res<Selection> {
     let mut found = None;
     walk(b, root, depth, traversal, |b, v| {
         if let Some(role) = role
@@ -184,14 +192,22 @@ fn lookup(
         {
             return Err(stale());
         }
-        found = Some(s.node.clone());
+        found = Some(Selection {
+            node: s.node.clone(),
+            path: v
+                .trail
+                .iter()
+                .skip(1)
+                .map(|s| (s.index, s.node.clone()))
+                .collect(),
+        });
         Ok(())
     })?;
     found.ok_or_else(|| Failure::missing(label))
 }
-fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<String> {
+fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<Option<Bounds>> {
     if !has(&node.interfaces(b)?, "Component") {
-        return Ok("null".into());
+        return Ok(None);
     }
     // Some bridges only implement screen coordinates or return the invalid
     // rectangle sentinel for WINDOW. Translate valid screen extents against
@@ -200,23 +216,17 @@ fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<String> {
         Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
         other => other,
     };
-    let rect = if let Some(rect) = extents(b, node, 1)? {
-        Some(rect)
+    if let Some(rect) = extents(b, node, 1)? {
+        Ok(Some(Bounds::Window(rect)))
     } else if let Some([x, y, w, h]) = extents(b, node, 0)?
         && let Some([fx, fy, _, _]) = extents(b, frame, 0)?
     {
-        x.checked_sub(fx)
+        Ok(x.checked_sub(fx)
             .zip(y.checked_sub(fy))
-            .map(|(x, y)| [x, y, w, h])
+            .map(|(x, y)| Bounds::ScreenFallback([x, y, w, h])))
     } else {
-        None
-    };
-    Ok(rect.map_or_else(
-        || "null".into(),
-        |[x, y, w, h]| {
-            format!(r#"{{"x": {x}, "y": {y}, "width": {w}, "height": {h}, "space": "window"}}"#)
-        },
-    ))
+        Ok(None)
+    }
 }
 fn inspect(b: &mut Bus, node: &Node, desc: &str) -> Res<String> {
     let states = node.states(b)?;
@@ -387,12 +397,13 @@ pub fn request(
     target: &(u32, String),
     o: &Options,
     use_cache: bool,
+    mapper: &Mapper<'_>,
     recheck: &mut impl FnMut() -> Res<()>,
 ) -> Res<String> {
     let mut window = super::atspi::window(b, target.0, &target.1)?;
     let mut run = |b: &mut Bus, window: &Node, traversal: Traversal| {
         let depth = o.depth.map(|d| d as usize);
-        let scope = if o.within_role.is_some() || o.within_name.is_some() {
+        let mut scope = if o.within_role.is_some() || o.within_name.is_some() {
             lookup(
                 b,
                 window,
@@ -403,11 +414,14 @@ pub fn request(
                 traversal,
             )?
         } else {
-            window.clone()
+            Selection {
+                node: window.clone(),
+                path: Vec::new(),
+            }
         };
         if o.op == "tree" {
             let mut result = String::from("[");
-            walk(b, &scope, depth.or(Some(6)), traversal, |b, v| {
+            walk(b, &scope.node, depth.or(Some(6)), traversal, |b, v| {
                 let row = format!(
                     r#"{{"depth": {}, "role": {}, "name": {}}}"#,
                     v.trail.len() - 1,
@@ -426,9 +440,9 @@ pub fn request(
             result.push(']');
             return Ok(result);
         }
-        let node = lookup(
+        let Selection { node, path } = lookup(
             b,
-            &scope,
+            &scope.node,
             o.role.as_deref(),
             o.name.as_deref(),
             "widget",
@@ -446,19 +460,29 @@ pub fn request(
         if o.op == "inspect" {
             inspect(b, &node, &desc)
         } else {
-            Ok(format!(
-                r#"{{{desc}, "bounds": {}}}"#,
-                bounds(b, &node, window)?
-            ))
+            let rect = bounds(b, &node, window)?;
+            let relative = rect.map_or_else(|| "null".into(), Bounds::json);
+            let mapping = if o.op == "locate" {
+                scope.path.extend(path);
+                let result = mapper.locate(b, &node, window, rect, &scope.path, &target.1)?;
+                recheck()?;
+                format!(r#", "mapping": {result}"#)
+            } else {
+                String::new()
+            };
+            Ok(format!(r#"{{{desc}, "bounds": {relative}{mapping}}}"#))
         }
     };
-    if use_cache && o.read_only() && o.depth.is_some_and(|d| d > 0) {
+    // A cached tree can omit a new sibling. Require the same live
+    // uniqueness check for projected targets as for named actions.
+    let use_cache = use_cache && o.read_only() && o.op != "locate";
+    if use_cache && o.depth.is_some_and(|d| d > 0) {
         let result = run(b, &window, Traversal::Probe);
         if !matches!(&result, Err(e) if e.code == "load-cache") {
             return result;
         }
     }
-    let snapshot = if use_cache && o.read_only() && o.depth != Some(0) {
+    let snapshot = if use_cache && o.depth != Some(0) {
         match Snapshot::load(b, &window.bus, target.0) {
             Ok(snapshot) => snapshot,
             Err(_) => {

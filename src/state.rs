@@ -44,6 +44,8 @@ use crate::guile::{self, WmCommand};
 use crate::input::{PointerButtonSource, PointerButtons};
 use crate::synthetic_keymap::{Lookup, SyntheticKeymaps, SyntheticLayout};
 
+mod takeover;
+
 struct KeyboardLayoutSnapshot {
     keymap: usize,
     active: usize,
@@ -404,6 +406,8 @@ pub struct MindeState {
     pub message: Option<crate::render::MessageState>,
     pub message_generation: u64,
     message_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    /// Independent, expiring annotations with per-output presentation state.
+    pub(crate) guidance: crate::guidance::Guidance,
     /// Positioned text overlays (fselect/expose frame-number labels):
     /// global logical position -> rasterized label. Accumulated via
     /// `wm-add-overlay`, dropped via `wm-clear-overlays`.
@@ -462,6 +466,7 @@ pub struct MindeState {
     synthetic_actions: VecDeque<QueuedSyntheticAction>,
     synthetic_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     next_synthetic_sequence: u64,
+    takeover: Option<takeover::Takeover>,
     synthetic_keys: Vec<(u64, u32)>,
     synthetic_keymaps: SyntheticKeymaps,
     keymap_generation: u64,
@@ -901,6 +906,7 @@ impl MindeState {
             message: None,
             message_generation: 0,
             message_timer: None,
+            guidance: Default::default(),
             overlays: Vec::new(),
             caret: crate::caret::Caret::from_env(),
             observed_heads: Vec::new(),
@@ -922,6 +928,7 @@ impl MindeState {
             synthetic_actions: VecDeque::new(),
             synthetic_timer: None,
             next_synthetic_sequence: 0,
+            takeover: None,
             synthetic_keys: Vec::new(),
             synthetic_keymaps: SyntheticKeymaps::default(),
             // Both startup keyboard installation paths above produce one seat map.
@@ -1908,6 +1915,8 @@ impl MindeState {
             self.keyboard_layout_snapshot = previous;
             return;
         };
+        // The helper preflighted key codes using the previous layout.
+        self.interrupt_takeover();
         // Layout-group switches and virtual keyboards leave the physical
         // seat keymap intact. A replacement starts a fresh generation.
         if previous
@@ -1985,6 +1994,7 @@ impl MindeState {
             self.cancel_synthetic_input();
             return;
         }
+        self.check_takeover();
         let Some(queued) = self.synthetic_actions.pop_front() else {
             self.synthetic_timer = None;
             return;
@@ -2072,8 +2082,11 @@ impl MindeState {
 
         let delay = if self.pending_unicode.is_some() {
             // X11 clients look up keycodes in the server's current map.
-            // Let Xwayland and its client consume the stroke before restore.
-            queued.delay_after_ms.max(30)
+            // For consecutive strokes Xwayland has to load the restored
+            // map and the next override first. Flush before starting the
+            // timer so rendering does not shorten the lookup interval.
+            let _ = self.display_handle.flush_clients();
+            queued.delay_after_ms.max(120)
         } else {
             queued.delay_after_ms
         };
@@ -2094,6 +2107,7 @@ impl MindeState {
                 Err(error) => {
                     tracing::warn!(%error, "failed to schedule synthetic input");
                     self.synthetic_timer = None;
+                    self.interrupt_takeover();
                     self.advance_synthetic_input();
                 }
             }
@@ -2372,9 +2386,13 @@ impl MindeState {
     /// synthesizing key press/release pairs. XKB supplies the modifier mask
     /// for every level, so Shift and AltGr characters work across layouts.
     fn send_string(&mut self, text: &str, delay_ms: u64) {
-        let Some(keymap) = self.synthetic_keymap(Lookup::Text) else {
-            return;
-        };
+        if let Some(actions) = self.string_actions(text, delay_ms) {
+            self.enqueue_synthetic(actions, true);
+        }
+    }
+
+    fn string_actions(&mut self, text: &str, delay_ms: u64) -> Option<Vec<(SyntheticAction, u64)>> {
+        let keymap = self.synthetic_keymap(Lookup::Text)?;
         let mut actions = Vec::new();
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -2424,7 +2442,7 @@ impl MindeState {
                 ));
             }
         }
-        self.enqueue_synthetic(actions, true);
+        Some(actions)
     }
 
     /// Reads the current clipboard selection and delivers it to Scheme via
@@ -2617,6 +2635,7 @@ impl MindeState {
         }
         let id = self.id_for_window(window)?;
         self.windows.remove(&id)?;
+        self.invalidate_hints(Some(id));
         self.floating_ids.remove(&id);
         self.reported_titles.remove(&id);
         self.forget_geometry_events(id);

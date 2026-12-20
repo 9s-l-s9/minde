@@ -1257,6 +1257,24 @@ fn usage_errors_match_the_shell() {
     }
 }
 
+#[test]
+fn guide_delegates_the_quoted_proposal_once() {
+    let args = ["guide", "preview", r#"("main-stack")"#, "--json"];
+    if guile_available() {
+        let script = Script {
+            steps: vec![r("(ok ((status . waiting) (token . 7)))")],
+            ..Script::default()
+        };
+        let outcome = run_native(&args, &script, Guile::Script);
+        assert_eq!(outcome.status, 0);
+        assert_eq!(
+            outcome.requests,
+            [r#"(guidance! "preview" (quote ("main-stack")))"#]
+        );
+        assert_eq!(outcome, run_shell(&args, &script));
+    }
+}
+
 /// Everything the native client hands to Guile must come out exactly as
 /// the shell script prints it, including after an exchange (replay).
 #[test]

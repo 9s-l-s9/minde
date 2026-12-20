@@ -81,6 +81,8 @@ impl State {
     fn role(&self, path: &str) -> (u32, &'static str) {
         match path {
             "/frame" | "/other" => (23, "frame"),
+            "/panel" if self.case == "locate-menu" => (33, "menu"),
+            "/panel" if self.case == "locate-clip" => (68, "viewport"),
             "/panel" | "/panel2" => (39, "panel"),
             "/entry" if self.case == "password" => (40, "password text"),
             "/entry" if self.case == "extended" => (70, "custom widget"),
@@ -177,7 +179,9 @@ impl State {
             "GetChildren" => array("(so)", self.children(path).iter().map(|n| object(n))),
             "GetChildAtIndex" => {
                 let [V::I32(i)] = args else { panic!() };
-                if matches!(self.case, "moved" | "select-reordered") && path == "/panel" {
+                if matches!(self.case, "moved" | "select-reordered" | "locate-reparent")
+                    && path == "/panel"
+                {
                     object("/moved")
                 } else {
                     object(&self.children(path)[*i as usize])
@@ -186,11 +190,21 @@ impl State {
             "Get" => {
                 let prop = args[1].text().unwrap();
                 V::Variant(Box::new(match prop {
+                    "Name"
+                        if self.case == "locate-rename"
+                            && path == "/frame"
+                            && self.calls.iter().any(|(_, m)| m == "GetExtents") =>
+                    {
+                        s("Other")
+                    }
                     "Name" => s(&self.name(path, false)),
                     "ChildCount" => V::I32(self.children(path).len() as i32),
                     "NActions" => V::I32(1),
                     "CharacterCount" => V::I32(5000),
                     "CurrentValue" => V::Double(1.5),
+                    "ToolkitName" if self.case == "unknown-toolkit" => s("Other"),
+                    "ToolkitName" => s("gtk"),
+                    "Version" => s("3.24.51"),
                     _ => panic!("{prop}"),
                 }))
             }
@@ -199,6 +213,8 @@ impl State {
                 s("visible")
             }
             "GetState" if self.case == "inspect" => array("u", [V::U32(1 << 8), V::U32(1 << 11)]),
+            "GetState" if self.case == "locate-offscreen" && path == "/frame" => words(1 << 30),
+            "GetState" if self.case.starts_with("locate") => words((1 << 25) | (1 << 30)),
             "GetRoleName" => s(self.role(path).1),
             "GetRole" => V::U32(self.role(path).0),
             "GetState" => words(if self.case == "disabled" { 0 } else { 1 << 8 }),
@@ -225,6 +241,10 @@ impl State {
                     [112, 139, 25, 40]
                 };
                 V::Struct(r.map(V::I32).into())
+            }
+            "GetExtents" if path == "/frame" => V::Struct([0, 0, 350, 240].map(V::I32).into()),
+            "GetExtents" if self.case == "locate-clip" && path == "/panel" => {
+                V::Struct([10, 25, 100, 50].map(V::I32).into())
             }
             "GetExtents" => V::Struct([12, 19, 25, 40].map(V::I32).into()),
             "GetName" => s("click"),
@@ -453,6 +473,25 @@ impl Fixture {
                                 if locked { "(ok #t)" } else { "(ok #f)" }
                             } else if locked {
                                 "(ok locked)"
+                            } else if expr.contains("assist-claim") {
+                                if expr == r##"(eq? 'granted (assq-ref (guidance! "assist-claim" '("case:1" 42 "click" "push-button" "OK" #f #f)) 'status))"##
+                                    && state.queries.iter().filter(|e| e.contains("assist-claim")).count() == 1
+                                {
+                                    "(ok #t)"
+                                } else {
+                                    "(ok #f)"
+                                }
+                            } else if expr.contains("wm-map-surface-rect") {
+                                assert!(
+                                    expr.contains("(wm-map-surface-rect 42 12 19 25 40 350 240)")
+                                );
+                                match state.case {
+                                    "locate-hidden" => "(ok #f)",
+                                    "locate-move" if state.queries.len() >= 3 => {
+                                        "(ok (8 -14 42 25 40))"
+                                    }
+                                    _ => "(ok (7 -14 42 25 40))",
+                                }
                             } else if state.case == "retarget" && state.queries.len() == 3 {
                                 "(ok (24 (65)))"
                             } else {
@@ -648,6 +687,53 @@ fn cli_rejects_duplicate_targets_before_ipc() {
     let negative = f.call(&["tree", "--window", "-1"], "");
     assert!(status(negative, 2).contains("invalid-target"));
     assert!(f.state.lock().unwrap().queries.is_empty());
+}
+#[test]
+fn assistant_permit_is_consumed_at_the_last_identity_check() {
+    let f = Fixture::new("");
+    let args = [
+        "click",
+        "42",
+        "--role",
+        "push-button",
+        "--name",
+        "OK",
+        "--permit",
+        "case:1",
+    ];
+    // Widget discovery and ambiguity handling run before the permit
+    // check. An unavailable target cannot spend an authorized click.
+    let mut missing = args;
+    missing[5] = "Missing";
+    err(&f, &missing, "not-found");
+    assert!(
+        !f.state
+            .lock()
+            .unwrap()
+            .queries
+            .iter()
+            .any(|e| e.contains("assist-claim"))
+    );
+    status(f.call(&args, ""), 0);
+    err(&f, &args, "not-authorized");
+    let mut invalid = args;
+    invalid[7] = "case:1\") (error \"oops\"";
+    err(&f, &invalid, "not-authorized");
+    let state = f.state.lock().unwrap();
+    assert_eq!(state.mutations.len(), 1);
+    assert!(
+        state
+            .queries
+            .last()
+            .unwrap()
+            .contains(r#"case:1\") (error \"oops\""#)
+    );
+    drop(state);
+    status(f.call(&["batch", "42", "--permit", "case:1"], "[]"), 2);
+    status(
+        f.call(&["focus", "42", "--permit", "case:1", "--name", "OK"], ""),
+        2,
+    );
 }
 #[test]
 fn complete_partial_empty_and_invalid_cache_lists() {
@@ -1116,6 +1202,62 @@ fn select_focus_invoke_bounds_and_declined_actions() {
         )
     );
 }
+#[test]
+fn locate_requires_an_unchanged_root_and_real_window_extents() {
+    let args = ["locate", "42", "--name", "OK"];
+    let f = Fixture::new("locate");
+    let body = status(f.call(&args, ""), 0);
+    assert!(body.contains(r#""status": "verified""#));
+    assert!(body.contains(r#""x": -14, "y": 42, "width": 25, "height": 40, "space": "logical""#));
+    for (case, reason) in [
+        ("screen", "screen-fallback"),
+        ("unknown-toolkit", "unsupported-toolkit"),
+        ("locate-move", "changed"),
+        ("locate-hidden", "unverified-surface"),
+    ] {
+        let f = Fixture::new(case);
+        let body = status(f.call(&args, ""), 0);
+        assert!(
+            body.contains(r#""status": "unavailable""#) && body.contains(reason),
+            "{body}"
+        );
+        assert!(!body.contains("logical"));
+        assert!(f.state.lock().unwrap().mutations.is_empty());
+    }
+    let missing = status(f.call(&["locate", "42", "--name", "Übersicht"], ""), 0);
+    assert!(missing.contains("no-bounds"));
+    let f = Fixture::new("duplicate-widget");
+    err(&f, &args, "ambiguous");
+    assert_eq!(f.count("/org/a11y/atspi/cache", "GetItems"), 0);
+    assert!(f.state.lock().unwrap().mutations.is_empty());
+}
+#[test]
+fn locate_checks_the_whole_path_including_a_named_scope() {
+    for (case, reason) in [
+        ("locate-menu", "separate-surface"),
+        ("locate-clip", "clipped"),
+        ("locate-reparent", "changed"),
+        ("locate-rename", "changed"),
+        ("locate-offscreen", "hidden"),
+    ] {
+        let f = Fixture::new(case);
+        let body = status(
+            f.call(
+                &["locate", "42", "--within-name", "Section", "--name", "OK"],
+                "",
+            ),
+            0,
+        );
+        assert!(
+            body.contains(r#""status": "unavailable""#)
+                && body.contains(reason)
+                && !body.contains("logical"),
+            "{case}: {body}"
+        );
+        assert!(f.state.lock().unwrap().mutations.is_empty());
+    }
+}
+
 #[test]
 fn native_calls_are_independent_of_old_daemon_and_pid_mode_needs_no_compositor() {
     let f = Fixture::new("");

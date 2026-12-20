@@ -263,6 +263,7 @@ impl MindeState {
             fullscreen: false,
             message: None,
             overlays: &[],
+            guidance: None,
             focus: None,
             border_color: self.border_color,
         };
@@ -520,6 +521,7 @@ pub(crate) struct OutputScene<'a> {
     pub space: &'a Space<Window>,
     pub message: Option<&'a MessageState>,
     pub overlays: &'a [(Point<i32, Logical>, MessageState)],
+    pub guidance: Option<&'a crate::guidance::Guidance>,
     pub focus: Option<Rectangle<i32, Logical>>,
     pub border_color: [f32; 4],
     pub appearance: &'a crate::render::Appearance,
@@ -638,19 +640,27 @@ impl OutputScene<'_> {
             caret.append(&mut all, base, output_geo, scale);
         }
 
-        // Centered message overlay.
+        if let Some(guidance) = self.guidance {
+            crate::render::hints::place_labels(output_geo, scale, guidance.drawings(self.output));
+        }
+
+        // Avoid obscuring pointing targets with their own prompt.
         if let Some(msg) = self.message {
             let msg = msg.prepare(
                 self.appearance.message,
                 scale,
                 (output_geo.size.w, output_geo.size.h),
             );
-            let center = Point::<i32, Logical>::from((
-                (output_geo.size.w - msg.size.0) / 2,
-                (output_geo.size.h - msg.size.1) / 2,
-            ));
+            let position = crate::render::hints::message_position(
+                output_geo,
+                msg.size,
+                scale,
+                self.guidance
+                    .into_iter()
+                    .flat_map(|g| g.drawings(self.output)),
+            );
             if let Some(elem) =
-                crate::render::overlay_element(renderer, &msg, center - origin, scale)
+                crate::render::overlay_element(renderer, &msg, position - origin, scale)
             {
                 all.push(elem);
             }
@@ -669,6 +679,12 @@ impl OutputScene<'_> {
             );
             if let Some(elem) = crate::render::overlay_element(renderer, &msg, *loc - base, scale) {
                 all.push(elem);
+            }
+        }
+
+        if let Some(guidance) = self.guidance {
+            for drawing in guidance.drawings(self.output) {
+                drawing.append(renderer, &mut all, output_geo, base, scale);
             }
         }
 

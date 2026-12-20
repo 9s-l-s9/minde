@@ -383,6 +383,9 @@ exists.
 
 ## Epic H — Annotation layer: drawing on the live screen
 
+The [Skydive comparison](doc/skydive-comparison.md) links the first
+H1 and H5 proposals to experiments with live applications.
+
 Spectacle-style markup, but without the screenshot step.  The
 compositor already renders overlay elements (`wm-add-overlay` draws
 the frame-number labels), so a drawing layer is an extension of an

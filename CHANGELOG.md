@@ -9,6 +9,38 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Local voice commands](doc/agent-control.md#local-voice-commands)
+  accept German transcripts, resize the selected frame on either side
+  of a split and support a short-lived repeat or undo.
+
+- [Shortcut help](doc/agent-control.md#learn-a-shortcut) reads live
+  keymaps, explains both ways to move a window to the next group and
+  can offer a session-only palette entry for approval.
+
+- [Helper modes](doc/agent-control.md#choose-how-the-helper-can-act)
+  separate passive guidance, confirmed previews, background widget
+  actions and interruptible control of the focused window.
+
+- [Point at two windows](doc/guidance.md#point-at-two-windows) with F8
+  and preview a split from a local transcript. Swap the two placements
+  while keeping the requested share with its window.
+
+- [`mindectl a11y locate`](doc/api.md#accessible-widgets) reports global
+  widget bounds for verified GTK3 Wayland surfaces and explains when
+  the coordinates cannot be verified.
+
+- [Layout previews](doc/guidance.md#preview-a-preset) show which windows
+  and stacks will occupy a manual group's frames. Enter applies the
+  displayed proposal once. Escape leaves the desktop as it was.
+
+- [Interactive window selection](doc/agent-control.md#choose-between-two-editors)
+  numbers visible matches for an ambiguous local focus request. The
+  optional prompt uses the original session, revision and window IDs.
+
+- [Guidance](doc/guidance.md) can draw temporary click-through arrows,
+  outlines and instructions on Wayland and XWayland windows. Each batch
+  has its own handle and expires independently.
+
 - Three [recordings](https://9s-l-s9.github.io/minde/#why) show how to
   [edit a live layout](doc/tutorial.md#edit-a-live-layout),
   [extend the command palette](doc/tutorial.md#add-a-command-to-the-palette)
@@ -99,6 +131,10 @@ Target version: `1.0.0-rc1`.
   build manifests and package inputs updated accordingly.
 
 ### Fixed
+
+- `wm-type` gives Xwayland and its clients more time to read a temporary
+  keymap. Rapid sequences of characters outside the active layout could
+  otherwise repeat a character or produce Escape in xterm.
 
 - Window-number shortcuts now account for floating windows when mapping or
   moving windows between groups. Renumbering a focused float swaps numbers

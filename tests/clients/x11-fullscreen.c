@@ -15,13 +15,15 @@ int main(int argc, char **argv) {
     Atom state = XInternAtom(d, "_NET_WM_STATE", False);
     Atom fs = XInternAtom(d, "_NET_WM_STATE_FULLSCREEN", False);
     XStoreName(d, w, argc > 2 ? argv[2] : "minde-fullscreen-test");
-    XSelectInput(d, w, StructureNotifyMask | PointerMotionMask);
+    XSelectInput(d, w, StructureNotifyMask | PointerMotionMask | ButtonPressMask);
     if (argc > 1 && !strcmp(argv[1], "fullscreen")) XChangeProperty(d, w, state, XA_ATOM, 32, PropModeReplace, (unsigned char *)&fs, 1);
     XMapWindow(d, w); XFlush(d);
     char cmd[100]; size_t used = 0;
     for (;;) {
         while (XPending(d)) {
             XEvent event; XNextEvent(d, &event);
+            if (event.type == ButtonPress)
+                printf("click %u %d %d\n", event.xbutton.button, event.xbutton.x, event.xbutton.y);
             if (event.type == ConfigureNotify) printf("geometry %d %d %d %d\n", event.xconfigure.x, event.xconfigure.y, event.xconfigure.width, event.xconfigure.height);
         }
         struct pollfd fds[] = {{ConnectionNumber(d), POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};

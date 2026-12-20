@@ -5,6 +5,7 @@ mod atspi;
 mod dbus;
 mod ipc;
 mod json;
+mod mapping;
 mod names;
 mod selector;
 mod snapshot;
@@ -20,7 +21,7 @@ const MAX_BODY: usize = 16 << 20;
 const USAGE: &str = "usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]\n";
 const STANDALONE: &str = "usage: minde-a11y OPERATION (--window ID [--ipc-socket PATH] | --pid PID --title TITLE) [OPTIONS]\n";
 const OPS: &[&str] = &[
-    "tree", "find", "inspect", "focus", "invoke", "click", "set-text", "select", "batch",
+    "tree", "find", "locate", "inspect", "focus", "invoke", "click", "set-text", "select", "batch",
 ];
 type Res<T> = Result<T, Failure>;
 #[derive(Debug)]
@@ -97,7 +98,7 @@ struct Options {
 }
 impl Options {
     fn read_only(&self) -> bool {
-        matches!(self.op.as_str(), "tree" | "find" | "inspect")
+        matches!(self.op.as_str(), "tree" | "find" | "locate" | "inspect")
     }
     fn field(&mut self, key: &str) -> Option<&mut Option<String>> {
         match key {
@@ -195,6 +196,7 @@ impl Options {
 struct Args {
     options: Options,
     window: Option<String>,
+    permit: Option<String>,
     socket: Option<PathBuf>,
     pid: Option<i64>,
     title: Option<String>,
@@ -218,12 +220,15 @@ impl Args {
                 .split_once('=')
                 .map_or((option, None), |(k, v)| (k, Some(v)));
             if (key == "window" && parsed.window.is_some())
+                || (key == "permit" && parsed.permit.is_some())
                 || (key == "ipc-socket" && parsed.socket.is_some())
             {
                 return Err(Failure::usage(format!("provide --{key} only once")));
             }
-            if !matches!(key, "window" | "ipc-socket" | "pid" | "title" | "depth")
-                && parsed.options.field(key).is_none()
+            if !matches!(
+                key,
+                "window" | "permit" | "ipc-socket" | "pid" | "title" | "depth"
+            ) && parsed.options.field(key).is_none()
             {
                 return Err(Failure::usage(format!("unknown option: --{key}")));
             }
@@ -263,6 +268,7 @@ impl Args {
                     );
                 }
                 "ipc-socket" => parsed.socket = Some(value.into()),
+                "permit" => parsed.permit = Some(value.into()),
                 "pid" => parsed.pid = Some(integer()?),
                 "title" => parsed.title = Some(value.into()),
                 "depth" => parsed.options.depth = Some(integer()?),
@@ -276,6 +282,18 @@ impl Args {
         }
         if parsed.pid.is_some() != parsed.title.is_some() {
             return Err(Failure::usage("--title belongs with --pid"));
+        }
+        let o = &parsed.options;
+        if parsed.permit.is_some()
+            && (parsed.window.is_none()
+                || !matches!(o.op.as_str(), "click" | "set-text")
+                || o.depth.is_some()
+                || o.action.is_some()
+                || o.within_role.is_some()
+                || o.role.is_none()
+                || o.name.is_none())
+        {
+            return Err(Failure::usage("--permit requires one named window action"));
         }
         Ok(parsed)
     }
@@ -460,6 +478,9 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
                     "window identity changed during request",
                 ));
             }
+            if let Some(permit) = &args.permit {
+                ipc::claim(&socket, permit, id, o, deadline)?;
+            }
         } else if guarded {
             ipc::lock(&socket, deadline)?;
         }
@@ -485,7 +506,12 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
         }
         let bus = bus.as_mut().unwrap();
 
-        selector::request(bus, &target, op, snapshot, &mut recheck)
+        let mapper = mapping::Mapper {
+            socket: &socket,
+            window: args.window.as_deref(),
+            deadline,
+        };
+        selector::request(bus, &target, op, snapshot, &mapper, &mut recheck)
     };
     if !batch {
         let value = request(o)?;

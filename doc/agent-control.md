@@ -121,7 +121,9 @@ The initial typed actions are:
 | `set-window-floating!` | `window`, `enabled` | State checked; changing it focuses the target |
 | `set-window-fullscreen!` | `window`, `enabled` | State checked in the target's group; enabling a changed state focuses the target |
 | `split-frame!` | `group`, `head`, `frame`, `direction` | Explicit manual frame split |
+| `resize-frame-width!` | `group`, `head`, `frame`, `width` | Set the selected manual frame to an absolute width within 32 logical pixels of its current width |
 | `apply-layout!` | `group`, `head`, `layout` | Named layout applied to a manual group head |
+| `arrange-pair!` | `group`, `head`, `left`, `right`, `larger` | Tile the chosen pair in the current group, with two thirds for the larger side or equal widths |
 | `close-window!` | `window` | Pending until the window disappears |
 | `screenshot` | `path`, optional `window` | Pending until capture succeeds or fails |
 
@@ -398,6 +400,174 @@ scripts/mindectl query desktop --json | jq '.["focused-window"]'
 
 The allowlist applies to this invocation of `minde-agent`. It does
 not restrict other clients with access to the compositor socket.
+
+To answer an ambiguous request on screen, put the two editors side by
+side. Run the following in a third terminal or via a key binding.
+
+```sh
+scripts/minde-agent select 'focus editor' --interactive --execute --allow 'focus-window!'
+```
+
+Type the number on the desired editor and press Enter. Escape cancels.
+Only matching windows receive a number. The JSON `candidate-count` still
+counts all offered choices. If a matching window is hidden, the desktop
+changes, a prompt is busy or the timeout expires (default ten seconds),
+the selector abstains. A choice refers to the original window ID. The
+normal session, revision and receipt checks run before focus changes.
+The interactive option requires a live deterministic focus request and
+explicit execution permission. Classifiers cannot start a prompt.
+
+## Learn a shortcut
+
+Ask for the current keys from a running session. Use `--text` for a
+readable answer. Omit it for JSON. Add `--scheme` to see the expression.
+
+```sh
+minde-agent teach 'Wie verschiebe ich dieses Fenster in die nächste Gruppe?' --text
+minde-agent teach group:stay --scheme
+minde-agent teach group:follow --scheme
+minde-agent teach 'focus-next-window!' --text
+```
+
+The question has two answers. `group:stay` sends the active window to
+the next group and leaves you here. The portable configuration has no
+shortcut for this variant. `group:follow` takes you with the window.
+Its portable shortcut is `C-t g m`. Press Ctrl and t together, release
+them, then press g and m in sequence. Both operations require another
+group and a focused window.
+
+The helper reads the current prefix, nested maps and global bindings
+without pressing keys or invoking a command. You can also give it the
+exact name of a registered zero-argument command. The JSON `keys` list
+contains only matches by procedure identity. `entry-hooks` lists paths
+that also run a command on the way into a keymap. `opens-map` lists
+sequences that leave a keymap active. `binding` is `unbound`
+when no binding exists, or `unknown` when an opaque custom procedure or
+an incomplete map traversal prevents a definite answer. Similar help
+text never counts as a match.
+
+### Use the palette later
+
+```sh
+minde-agent palette group:follow
+minde-agent palette group:stay --name send-on
+minde-agent palette group:stay --name send-on --execute --allow 'register-command!'
+```
+
+An existing palette command is returned by name. For an operation without
+an entry, the second example previews a new name in the terminal. The
+third opens a confirmation prompt. Enter adds the entry for this session
+only. Escape, an intervening change, or a timeout discards the proposal.
+An existing name is never overwritten. Nothing edits the configuration.
+Open the palette (`C-t space` by default), type `send-on` and press Enter.
+It moves whichever window has focus when you invoke the command.
+
+## Choose how the helper can act
+
+Start with `minde-agent assist`. The default is a dry run in Guide mode.
+Each live request needs a window ID, `--execute` and an explicit
+`--allow` for the requested operation. The helper uses local code only.
+`minde-agent status` reports the mode, target and action.
+`minde-agent stop` cancels the active request, including a layout preview.
+
+| Mode | Allowed request | What happens |
+|---|---|---|
+| `guide` | `click` | Describe the button for the user. Point at it when its position is verified. |
+| `preview` | `click` | Show the named button. Enter authorizes one activation. Escape cancels. |
+| `background` | `click`, `set-text` | Use the window's accessibility interface, even in a hidden group. Read back the edited field. |
+| `control` | `click`, `move`, `type` | Require `--take-over`, the focused window and a visible indicator. The first physical input stops the helper. |
+
+For example, replace 7 with the ID of a GTK dialog. Each command below
+is a separate choice. Only run one at a time.
+
+```sh
+minde-agent assist click --window 7 --within-name General --name Duplicate
+minde-agent assist click --window 7 --within-name General --name Duplicate \
+  --mode guide --execute --allow click
+minde-agent assist click --window 7 --within-name General --name Duplicate \
+  --mode preview --execute --allow click
+minde-agent assist set-text --window 7 --name Capacity --value 17 \
+  --mode background --execute --allow set-text
+minde-agent assist move --window 7 --role push-button --within-name General --name Duplicate \
+  --mode control --take-over --execute --allow move
+```
+
+`click` targets a named push button. Add `--within-name` for a unique
+ancestor when two buttons have the same label. The helper spends a
+single-use permit for the same window, operation, scope, role, name and
+value just before calling AT-SPI. `accepted` means the application
+accepted the click. Check its effect before continuing. `verified` for
+`set-text` means the text field matched the requested value on readback.
+A missing target or unsupported interface ends the operation. Background
+mode never synthesizes input, switches groups or uses the clipboard.
+An application can itself open a dialog or request focus on activation.
+
+`move` needs a [verified widget position](api.md#accessible-widgets).
+It moves the pointer once and leaves the click to the user. All helper
+clicks use the named interface. For a focused text editor, use
+`minde-agent assist type --window 9 --mode control --take-over --value hello --execute --allow type`.
+The helper accepts up to 64 printable characters from the current keyboard
+layout. Type only when the intended text area has focus.
+
+The indicator must reach the display before dispatch. During takeover
+any physical key, button, motion or other input first cancels queued steps
+and releases helper-held keys. The original user event continues through
+normal input handling. The result is `stopped` on interruption. Input
+already delivered or an application call already sent cannot be recalled.
+Confirmation waits up to 15 seconds. Guide and control indicators expire
+after at most 20 seconds. Switching modes, stopping or locking revokes
+pending work. These are checks on this helper within Minde's
+[control socket trust model](security.md#control-socket). Other trusted
+clients retain their own direct Scheme and AT-SPI interfaces.
+
+## Local voice commands
+
+Send a **final transcript** to `minde-agent voice` on a separate command
+shortcut. Leave ordinary dictation attached to your text editor. Your
+dictation tool owns the microphone and speech recognition. The local
+selector normalizes case and trailing punctuation, looks up a fixed
+intent, and sends only that intent and the authorization data to Minde.
+No provider, shell command or Scheme expression is selected by the text.
+
+| Transcript | Effect | Allow |
+|---|---|---|
+| Nächstes Fenster | Focus the next window in this group | `focus-window!` |
+| Etwas breiter | Widen the selected frame by up to 32 logical pixels | `resize-frame-width!` |
+| Noch mehr, Noch einmal | Widen the same frame once more | `resize-frame-width!` |
+| Zurück | Restore the width before the last step | `resize-frame-width!` |
+| Editor fokussieren, focus editor | Focus a unique editor, abstain on multiple matches | `focus-window!` |
+
+Try a dry run first. In a side-by-side split, use a distinct utterance
+ID for each new command. Reuse its ID if the same recording is delivered
+twice. The examples below use one recorder run called `mic7`.
+
+```sh
+minde-agent voice 'Etwas breiter'
+minde-agent voice 'Etwas breiter' --utterance mic7-1 --execute --allow 'resize-frame-width!'
+minde-agent voice 'Noch mehr' --utterance mic7-2 --execute --allow 'resize-frame-width!'
+minde-agent voice 'Zurück' --utterance mic7-3 --execute --allow 'resize-frame-width!'
+minde-agent voice 'Nächstes Fenster' --utterance mic7-4 --execute --allow 'focus-window!'
+```
+
+Execution requires an utterance ID, `--execute` and the matching
+`--allow`. Use a unique prefix when restarting a recorder. Minde
+remembers the last 256 delivered IDs in this session. Every execution
+gets a separate action receipt. If a reply is lost, inspect its
+`request-id` with `mindectl wait`. Never resend with a new utterance ID
+to guess whether an action ran.
+
+The divider moves toward the neighboring frame on either side. The
+nearest horizontal split must leave at least a tenth of the span to
+each side, with pixel rounding. The reported width includes the space
+for borders and gaps. After a successful resize the client observes
+committed window sizes for up to two seconds. Only `follow-up: true`
+allows another step. `settled-revision` includes those commits.
+
+Context lasts at most 20 seconds. A new selection, a layout change,
+another helper mode, a lock or `minde-agent stop` invalidates it. Undo
+reverses one successful step. If Minde returns `clarify` or `stale-state`,
+inspect the selection and give a fresh explicit command. For two editors,
+use the [interactive selector](#choose-between-two-editors).
 
 ## Optional classifier adapter
 

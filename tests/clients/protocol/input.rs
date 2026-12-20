@@ -623,6 +623,83 @@ fn typing(first: &mut Input, second: &mut Input) {
     assert_eq!(second.modifiers(), [0; 3]);
     println!("ok - synthetic typing borrows an already held physical modifier");
 }
+fn takeover(first: &mut Input) {
+    first.focus();
+    let id = first.window_id;
+    let arm = || {
+        evaluate(
+            &format!(
+                r#"(begin
+                  (define helper-handle (wm-show-hints '((#f 20 20 400 85 "Control")) 10000))
+                  (wm-begin-takeover helper-handle {}))"#,
+                id
+            ),
+            "#t",
+        );
+        until(
+            || ipc("(wm-takeover-status helper-handle)") == "(ok ready)",
+            "control indicator not presented",
+        );
+    };
+    arm();
+    let start = first.events.len();
+    // A competing synthetic sequence during the indicator period owns
+    // its modifiers. The helper must never borrow them or release them.
+    evaluate(
+        r#"(begin (wm-send-string "A" 100)
+                  (wm-takeover-type helper-handle "b"))"#,
+        "#f",
+    );
+    evaluate("(wm-takeover-status helper-handle)", "stopped");
+    first.key(42, 0, start);
+    assert_eq!(first.modifiers(), [0; 3]);
+    println!("ok - busy seat cancels a pending takeover");
+
+    arm();
+    let start = first.events.len();
+    // Cancel in the very same event turn while Shift and A are both held.
+    // The independently queued b must still run.
+    evaluate(
+        r#"(and (wm-takeover-type helper-handle "AAA")
+                (wm-send-string "b" 0)
+                (wm-dismiss-hints helper-handle))"#,
+        "#t",
+    );
+    first.key(48, 0, start);
+    let events: Vec<_> = first
+        .keyboard_events(start, &[3])
+        .iter()
+        .map(|e| (e.word(2), e.word(3)))
+        .collect();
+    assert_eq!(
+        events,
+        [(42, 1), (30, 1), (30, 0), (42, 0), (48, 1), (48, 0)]
+    );
+    assert_eq!(first.modifiers(), [0; 3]);
+    println!("ok - helper keys balanced, independent queue preserved");
+
+    arm();
+    let mut locker = Input::new("takeover lock");
+    evaluate(
+        r#"(wm-takeover-type helper-handle "abcdefghijklmnop")"#,
+        "#t",
+    );
+    let lock = locker.lock(true);
+    locker.lock_surface(lock, true);
+    locker.c.event(locker.c.keyboard, 1);
+    evaluate("(wm-takeover-status helper-handle)", "stopped");
+    locker.send(lock, 2, &[]);
+    locker.roundtrip();
+    locked(false);
+    first.roundtrip();
+    let start = first.events.len();
+    std::thread::sleep(Duration::from_millis(450));
+    first.roundtrip();
+    assert!(first.keyboard_events(start, &[3]).is_empty());
+    evaluate("(wm-takeover-status helper-handle)", "stopped");
+    println!("ok - locking cancels the takeover permanently");
+}
+
 fn pointer(first: &mut Input, second: &mut Input) {
     for disconnect in [false, true] {
         second.point();
@@ -949,11 +1026,12 @@ pub fn run() {
     first.mapped(100);
     second.mapped(700);
     for name in env::var("MINDE_INPUT_LIFECYCLE_CASES")
-        .unwrap_or_else(|_| "typing pointer lock drag resize resize-lock geometry".into())
+        .unwrap_or_else(|_| "typing takeover pointer lock drag resize resize-lock geometry".into())
         .split_whitespace()
     {
         match name {
             "typing" => typing(&mut first, &mut second),
+            "takeover" => takeover(&mut first),
             "pointer" => pointer(&mut first, &mut second),
             "lock" => lock(&mut first, &mut second),
             "drag" => drag(&mut first, &mut second),

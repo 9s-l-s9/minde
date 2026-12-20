@@ -117,6 +117,7 @@ impl SessionLockHandler for MindeState {
         self.session_lock.presentation.reset();
         self.lock_surfaces.clear();
         self.locked = true;
+        self.invalidate_hints(None);
         self.sync_parked_frames();
         self.stop_sharing();
         self.absolute_pointer_motion.reset();
