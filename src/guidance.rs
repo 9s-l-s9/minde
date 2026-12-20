@@ -97,6 +97,20 @@ impl Guidance {
     }
 }
 
+fn target_samples(rect: Rect) -> impl Iterator<Item = Point<f64, Logical>> {
+    let (w, h) = (rect.size.w, rect.size.h);
+    // Use the same centre as the widget client, including even dimensions.
+    [
+        (w / 2, h / 2),
+        (0, 0),
+        (0, h - 1),
+        (w - 1, 0),
+        (w - 1, h - 1),
+    ]
+    .into_iter()
+    .map(move |offset| (rect.loc + Point::from(offset)).to_f64())
+}
+
 impl MindeState {
     pub(crate) fn window_at(&self, point: Point<f64, Logical>) -> Option<u64> {
         if self.locked
@@ -121,11 +135,7 @@ impl MindeState {
         let window = Rect::new((x, y).into(), (w, h).into());
         // The arrow can point to any corner. A floating client covering just
         // that edge must invalidate the step even when the centre is clear.
-        let (w, h) = (rect.size.w - 1, rect.size.h - 1);
-        window.contains_rect(rect)
-            && [(w / 2, h / 2), (0, 0), (0, h), (w, 0), (w, h)]
-                .into_iter()
-                .all(|offset| self.window_at((rect.loc + Point::from(offset)).to_f64()) == Some(id))
+        window.contains_rect(rect) && target_samples(rect).all(|p| self.window_at(p) == Some(id))
     }
 
     /// WINDOW coordinates in a verified GTK3 frame refer to the committed
@@ -156,9 +166,10 @@ impl MindeState {
         x.checked_add(w)?;
         y.checked_add(h)?;
         let rect = Rect::new((x, y).into(), (w, h).into());
-        let center = rect.loc + Point::from((w / 2, h / 2));
+        // A popup can have the same owning window but a distinct origin.
         (self.hint_target(id, rect)
-            && self.surface_hit(center.to_f64())?.target.0 == *root
+            && target_samples(rect)
+                .all(|p| self.surface_hit(p).is_some_and(|s| s.target.0 == *root))
             && self.space.outputs().any(|out| {
                 self.capture_output_available(out)
                     && self

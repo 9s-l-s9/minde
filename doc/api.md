@@ -280,14 +280,18 @@ may be the difference of two SCREEN positions.
 `locate` looks up a unique widget in the live tree. On native GTK3
 Wayland windows it compares WINDOW extents with the committed root
 surface size in logical pixels, subtracts the current window geometry
-offset and checks the visible target. A second reading must agree.
+offset and checks the center and all four corners against the root
+surface. The widget must still belong to the same accessible frame,
+including any named scope. A second reading must agree.
 `result.mapping.status` is then `verified` and `result.mapping.bounds`
 uses global logical pixels with the compositor's output origins. Use
 these bounds for [guidance](guidance.md#point-at-a-widget).
 
 Otherwise the mapping has status `unavailable` and a reason, for example
 `screen-fallback`, `unsupported-toolkit`, `unverified-surface` (including
-XWayland), `no-bounds` or `changed`. There is no global rectangle to use.
+XWayland), `no-bounds` or `changed`. A menu or nested window may have a
+different origin (`separate-surface`). A viewport may obscure part of
+the widget (`clipped`). There is no global rectangle to use in these cases.
 An ambiguous selector fails the request. A geometry revision describes
 the placement at lookup time. The toolkit may scroll or rearrange
 controls without changing that revision. Refresh before drawing and use

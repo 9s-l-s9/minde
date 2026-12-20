@@ -81,6 +81,8 @@ impl State {
     fn role(&self, path: &str) -> (u32, &'static str) {
         match path {
             "/frame" | "/other" => (23, "frame"),
+            "/panel" if self.case == "locate-menu" => (33, "menu"),
+            "/panel" if self.case == "locate-clip" => (68, "viewport"),
             "/panel" | "/panel2" => (39, "panel"),
             "/entry" if self.case == "password" => (40, "password text"),
             "/entry" if self.case == "extended" => (70, "custom widget"),
@@ -177,7 +179,9 @@ impl State {
             "GetChildren" => array("(so)", self.children(path).iter().map(|n| object(n))),
             "GetChildAtIndex" => {
                 let [V::I32(i)] = args else { panic!() };
-                if matches!(self.case, "moved" | "select-reordered") && path == "/panel" {
+                if matches!(self.case, "moved" | "select-reordered" | "locate-reparent")
+                    && path == "/panel"
+                {
                     object("/moved")
                 } else {
                     object(&self.children(path)[*i as usize])
@@ -186,6 +190,13 @@ impl State {
             "Get" => {
                 let prop = args[1].text().unwrap();
                 V::Variant(Box::new(match prop {
+                    "Name"
+                        if self.case == "locate-rename"
+                            && path == "/frame"
+                            && self.calls.iter().any(|(_, m)| m == "GetExtents") =>
+                    {
+                        s("Other")
+                    }
                     "Name" => s(&self.name(path, false)),
                     "ChildCount" => V::I32(self.children(path).len() as i32),
                     "NActions" => V::I32(1),
@@ -202,6 +213,7 @@ impl State {
                 s("visible")
             }
             "GetState" if self.case == "inspect" => array("u", [V::U32(1 << 8), V::U32(1 << 11)]),
+            "GetState" if self.case == "locate-offscreen" && path == "/frame" => words(1 << 30),
             "GetState" if self.case.starts_with("locate") => words((1 << 25) | (1 << 30)),
             "GetRoleName" => s(self.role(path).1),
             "GetRole" => V::U32(self.role(path).0),
@@ -231,6 +243,9 @@ impl State {
                 V::Struct(r.map(V::I32).into())
             }
             "GetExtents" if path == "/frame" => V::Struct([0, 0, 350, 240].map(V::I32).into()),
+            "GetExtents" if self.case == "locate-clip" && path == "/panel" => {
+                V::Struct([10, 25, 100, 50].map(V::I32).into())
+            }
             "GetExtents" => V::Struct([12, 19, 25, 40].map(V::I32).into()),
             "GetName" => s("click"),
             "DoAction" | "GrabFocus" | "SetTextContents" | "SelectChild" => {
@@ -1215,6 +1230,32 @@ fn locate_requires_an_unchanged_root_and_real_window_extents() {
     err(&f, &args, "ambiguous");
     assert_eq!(f.count("/org/a11y/atspi/cache", "GetItems"), 0);
     assert!(f.state.lock().unwrap().mutations.is_empty());
+}
+#[test]
+fn locate_checks_the_whole_path_including_a_named_scope() {
+    for (case, reason) in [
+        ("locate-menu", "separate-surface"),
+        ("locate-clip", "clipped"),
+        ("locate-reparent", "changed"),
+        ("locate-rename", "changed"),
+        ("locate-offscreen", "hidden"),
+    ] {
+        let f = Fixture::new(case);
+        let body = status(
+            f.call(
+                &["locate", "42", "--within-name", "Section", "--name", "OK"],
+                "",
+            ),
+            0,
+        );
+        assert!(
+            body.contains(r#""status": "unavailable""#)
+                && body.contains(reason)
+                && !body.contains("logical"),
+            "{case}: {body}"
+        );
+        assert!(f.state.lock().unwrap().mutations.is_empty());
+    }
 }
 
 #[test]

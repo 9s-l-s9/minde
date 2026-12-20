@@ -153,6 +153,13 @@ fn walk(
     Ok(())
 }
 
+struct Selection {
+    node: Node,
+    // Live indices relative to the starting node. A scoped search joins
+    // both halves so a clipping container above the scope is not lost.
+    path: Vec<(i32, Node)>,
+}
+
 fn lookup(
     b: &mut Bus,
     root: &Node,
@@ -161,7 +168,7 @@ fn lookup(
     label: &str,
     depth: Option<usize>,
     traversal: Traversal<'_>,
-) -> Res<Node> {
+) -> Res<Selection> {
     let mut found = None;
     walk(b, root, depth, traversal, |b, v| {
         if let Some(role) = role
@@ -185,7 +192,15 @@ fn lookup(
         {
             return Err(stale());
         }
-        found = Some(s.node.clone());
+        found = Some(Selection {
+            node: s.node.clone(),
+            path: v
+                .trail
+                .iter()
+                .skip(1)
+                .map(|s| (s.index, s.node.clone()))
+                .collect(),
+        });
         Ok(())
     })?;
     found.ok_or_else(|| Failure::missing(label))
@@ -388,7 +403,7 @@ pub fn request(
     let mut window = super::atspi::window(b, target.0, &target.1)?;
     let mut run = |b: &mut Bus, window: &Node, traversal: Traversal| {
         let depth = o.depth.map(|d| d as usize);
-        let scope = if o.within_role.is_some() || o.within_name.is_some() {
+        let mut scope = if o.within_role.is_some() || o.within_name.is_some() {
             lookup(
                 b,
                 window,
@@ -399,11 +414,14 @@ pub fn request(
                 traversal,
             )?
         } else {
-            window.clone()
+            Selection {
+                node: window.clone(),
+                path: Vec::new(),
+            }
         };
         if o.op == "tree" {
             let mut result = String::from("[");
-            walk(b, &scope, depth.or(Some(6)), traversal, |b, v| {
+            walk(b, &scope.node, depth.or(Some(6)), traversal, |b, v| {
                 let row = format!(
                     r#"{{"depth": {}, "role": {}, "name": {}}}"#,
                     v.trail.len() - 1,
@@ -422,9 +440,9 @@ pub fn request(
             result.push(']');
             return Ok(result);
         }
-        let node = lookup(
+        let Selection { node, path } = lookup(
             b,
-            &scope,
+            &scope.node,
             o.role.as_deref(),
             o.name.as_deref(),
             "widget",
@@ -445,7 +463,8 @@ pub fn request(
             let rect = bounds(b, &node, window)?;
             let relative = rect.map_or_else(|| "null".into(), Bounds::json);
             let mapping = if o.op == "locate" {
-                let result = mapper.locate(b, &node, window, rect)?;
+                scope.path.extend(path);
+                let result = mapper.locate(b, &node, window, rect, &scope.path, &target.1)?;
                 recheck()?;
                 format!(r#", "mapping": {result}"#)
             } else {

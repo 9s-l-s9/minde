@@ -10,7 +10,11 @@ use super::{
     names::STATES,
 };
 use crate::sexp::Datum;
-use std::{io::ErrorKind, path::Path, time::Instant};
+use std::{
+    io::{self, ErrorKind},
+    path::Path,
+    time::Instant,
+};
 
 type Rect = [i32; 4];
 
@@ -54,13 +58,65 @@ fn gtk3(bus: &mut Bus, frame: &Node) -> Res<bool> {
     Ok(prop("ToolkitName")?.eq_ignore_ascii_case("gtk") && prop("Version")?.starts_with("3."))
 }
 
-fn showing(bus: &mut Bus, node: &Node) -> Res<bool> {
+fn showing(bus: &mut Bus, node: &Node) -> io::Result<bool> {
     let bits = node.states(bus)?;
     Ok(STATES
         .iter()
         .enumerate()
         .filter(|(_, s)| matches!(**s, "visible" | "showing"))
         .all(|(i, _)| state(&bits, i)))
+}
+
+fn contains([x, y, w, h]: Rect, [cx, cy, cw, ch]: Rect) -> bool {
+    let end = |at, size| i64::from(at) + i64::from(size);
+    x <= cx && y <= cy && end(cx, cw) <= end(x, w) && end(cy, ch) <= end(y, h)
+}
+
+// A widget can still report visible and showing when partially clipped.
+// A GTK menu can also report WINDOW coordinates relative to another
+// surface while remaining a descendant of the original accessible frame.
+fn check_path(
+    bus: &mut Bus,
+    frame: &Node,
+    title: &str,
+    path: &[(i32, Node)],
+    rect: Rect,
+) -> io::Result<Option<&'static str>> {
+    if frame.name(bus)? != title {
+        return Ok(Some("changed"));
+    }
+    if !showing(bus, frame)? {
+        return Ok(Some("hidden"));
+    }
+    let mut parent = frame;
+    for (index, node) in path {
+        if node.bus != frame.bus || parent.child(bus, *index)? != *node {
+            return Ok(Some("changed"));
+        }
+        match node.role(bus)?.as_str() {
+            "menu" | "popup-menu" | "dialog" | "frame" | "window" | "tool-tip" => {
+                return Ok(Some("separate-surface"));
+            }
+            "scroll-pane" | "viewport" => {
+                if !node.rect(bus, 1)?.is_some_and(|clip| contains(clip, rect)) {
+                    return Ok(Some("clipped"));
+                }
+            }
+            _ => {}
+        }
+        parent = node;
+    }
+    if !showing(bus, parent)? {
+        return Ok(Some("hidden"));
+    }
+    Ok(None)
+}
+
+fn changed(error: io::Error) -> Res<String> {
+    match error.kind() {
+        ErrorKind::NotFound | ErrorKind::Unsupported => Ok(unavailable("changed")),
+        _ => Err(error.into()),
+    }
 }
 
 impl Mapper<'_> {
@@ -70,6 +126,8 @@ impl Mapper<'_> {
         node: &Node,
         frame: &Node,
         bounds: Option<Bounds>,
+        path: &[(i32, Node)],
+        title: &str,
     ) -> Res<String> {
         let Some(Bounds::Window(rect)) = bounds else {
             return Ok(unavailable(if bounds.is_some() {
@@ -89,8 +147,10 @@ impl Mapper<'_> {
             Err(e) if e.kind() != ErrorKind::Unsupported => return Err(e.into()),
             _ => return Ok(unavailable("no-surface-extent")),
         };
-        if !showing(bus, node)? {
-            return Ok(unavailable("hidden"));
+        match check_path(bus, frame, title, path, rect) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Ok(unavailable(why)),
+            Err(error) => return changed(error),
         }
         let Some(first) = self.project(id, rect, size)? else {
             return Ok(unavailable("unverified-surface"));
@@ -98,11 +158,16 @@ impl Mapper<'_> {
         // Re-read live data before returning. A successful read does not
         // authorize a later click after a scroll, relayout or group switch.
         let [w, h] = size;
-        if node.rect(bus, 1)? != Some(rect)
-            || frame.rect(bus, 1)? != Some([0, 0, w, h])
-            || !showing(bus, node)?
-            || self.project(id, rect, size)? != Some(first)
-        {
+        let reread = (|| -> io::Result<bool> {
+            Ok(node.rect(bus, 1)? == Some(rect)
+                && frame.rect(bus, 1)? == Some([0, 0, w, h])
+                && check_path(bus, frame, title, path, rect)?.is_none())
+        })();
+        let stable = match reread {
+            Ok(stable) => stable,
+            Err(error) => return changed(error),
+        };
+        if !stable || self.project(id, rect, size)? != Some(first) {
             return Ok(unavailable("changed"));
         }
         let (epoch, [x, y, w, h]) = first;
