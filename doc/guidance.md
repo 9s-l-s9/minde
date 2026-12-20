@@ -99,3 +99,54 @@ The answer is `waiting` until the user accepts or dismisses the proposal.
 An accepted preset returns the typed action's status and request ID.
 `wm-hints-shown?` distinguishes a live handle from one that has reached
 each output. The compositor checks it again before accepting Enter.
+
+## Point at two windows
+
+Start on the active output of a manual group. The optional helper only
+needs two pointing events and text. Dictation and audio capture stay
+outside Minde.
+
+```sh
+scripts/mindectl guide point-start '()' --json
+```
+
+1. Move the pointer over an editor and press F8. Move it over a browser
+   and press F8 again. The numbered arrows mark the two window IDs.
+   F8 has this meaning only while collecting the pair. A panel, a gap,
+   another output or a repeated ID leaves the selection unchanged.
+2. Enter `2` at the prompt for a larger second window, `1` for a larger
+   first window or `=` for equal widths. Press Enter to **preview**.
+   A helper can send the transcript below instead.
+3. Check both rectangles and the IDs stacked behind the selected pair.
+   Press Enter on the empty confirmation prompt to apply or Escape to
+   discard the draft. A selected floating window joins the tiles on
+   confirmation. Other floats keep their placement.
+
+Use the session and token from `point-start` for the two events. A helper
+can call `point` at each gesture in place of F8. The window comes from
+the compositor's hit test at that moment. Query `answer` to see the
+ordered `targets`. The pointer can now be over an unrelated window.
+
+```sh
+scripts/mindectl guide point '("session" 21)' --json
+scripts/mindectl guide point '("session" 21)' --json
+scripts/mindectl guide answer '("session" 21)' --json
+scripts/mindectl guide arrange '("session" 21 "Das hier neben das da. Zwei Drittel für den Browser.")' --json
+```
+
+The supported German phrases also include “Das hier neben das da”,
+“Gleich breit”, “Zwei Drittel für das erste” and “Zwei Drittel für das
+zweite”. “Zwei Drittel für den Browser” needs exactly one recognized
+browser application ID in the pair. When the request is unclear, the
+reply is `clarify` and the numbered prompt stays open. Use the fresh
+token from a successful preview for a correction.
+
+```sh
+scripts/mindectl guide arrange '("session" 24 "andersrum")' --json
+```
+
+You can also type `andersrum` and press Enter in the preview prompt.
+This swaps left and right and keeps the larger share with its window.
+Only the new draft can be confirmed. Collection and each preview expire
+after 30 seconds. A group change, closed target or lock requires a fresh
+start. An accepted preview returns the receipt for `arrange-pair!`.

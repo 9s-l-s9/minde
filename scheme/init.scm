@@ -399,6 +399,8 @@ same action belong to one modal operation and may transition without cleanup."
       (set! %describe-next-key #f)
       (report mods-bitmask keysym-name))
     #t)
+   ((and (zero? mods-bitmask) (string=? keysym-name "F8")
+         ((@@ (minde guidance) point-key!))) #t)
    ;; Prompts and menus consume text, but modifiers must reach Smithay's
    ;; forwarding path so clients and input-method grabs receive their state.
    ((input-active?)

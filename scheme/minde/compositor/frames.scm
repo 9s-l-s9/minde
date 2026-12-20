@@ -1905,12 +1905,13 @@ encloses the current frame. Ratio is clamped to [1/10, 9/10]."
         (make-split (if (eq? (car node) 'hsplit) 'horizontal 'vertical)
                     (cadr node) (build (caddr node)) (build (cadddr node))))))
 
-(define (prepare-layout spec priority)
+(define* (prepare-layout spec priority #:optional (floats '()))
   "Build a detached tree and its set of assigned IDs. PRIORITY names the
-windows to place first, in order. Never mutate the active or parked trees."
+windows to place first, in order. FLOATS are explicitly selected for tiling
+on confirmation. Never mutate the active or parked trees."
   (let* ((tree (spec->tree spec))
          (leaves (frame-leaves tree))
-         (ids (tree-window-ids %frame-tree))
+         (ids (append floats (tree-window-ids %frame-tree)))
          (first (filter (lambda (id) (memv id ids)) priority))
          (ordered (if (null? first) ids
                       (append first (remove (lambda (id) (memv id first)) ids)))))

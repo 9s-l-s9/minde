@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [Point at two windows](doc/guidance.md#point-at-two-windows) with F8
+  and preview a split from a local transcript. Swap the two placements
+  while keeping the requested share with its window.
+
 - [`mindectl a11y locate`](doc/api.md#accessible-widgets) reports global
   widget bounds for verified GTK3 Wayland surfaces and explains when
   the coordinates cannot be verified.

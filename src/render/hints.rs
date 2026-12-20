@@ -152,6 +152,23 @@ impl Drawing {
         }
     }
 
+    fn prepare(&self, output: Rect, density: i32) -> (MessageBuffer, Layout) {
+        let style = MessageStyle {
+            foreground: [255; 4],
+            background: INK,
+            border_color: self.accent(),
+            padding: 8,
+            ..Default::default()
+        };
+        let label = self.label.prepare(
+            style,
+            Scale::from(f64::from(density)),
+            (output.size.w, output.size.h),
+        );
+        let layout = layout(self.rect, output, label.size, self.point);
+        (label, layout)
+    }
+
     pub fn append<R>(
         &self,
         renderer: &mut R,
@@ -163,20 +180,8 @@ impl Drawing {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Send + Clone + 'static,
     {
-        let style = MessageStyle {
-            foreground: [255; 4],
-            background: INK,
-            border_color: self.accent(),
-            padding: 8,
-            ..Default::default()
-        };
         let density = cursor_scale(scale).min(3);
-        let label = self.label.prepare(
-            style,
-            Scale::from(f64::from(density)),
-            (output.size.w, output.size.h),
-        );
-        let layout = layout(self.rect, output, label.size, self.point);
+        let (label, layout) = self.prepare(output, density);
         let label = overlay_element(renderer, &label, layout.label - base, scale);
         let mut complete = label.is_some();
         out.extend(label);
@@ -208,9 +213,54 @@ impl Drawing {
     }
 }
 
+/// Keep the usual centred prompt when possible. A point in the middle
+/// of a window often sits directly behind it, so also try the margins.
+pub(crate) fn message_position<'a>(
+    output: Rect,
+    size: (i32, i32),
+    scale: Scale<f64>,
+    drawings: impl Iterator<Item = &'a Drawing>,
+) -> Pos {
+    let x = (output.size.w - size.0) / 2;
+    let free = output.size.h - size.1;
+    let inset = 12.min(free / 2);
+    let mut candidates = [free / 2, free - inset, inset].map(|y| (Pos::from((x, y)), 0));
+    for drawing in drawings {
+        let (label, positions) = drawing.prepare(output, cursor_scale(scale).min(3));
+        let caption = Rect::new(positions.label, label.size.into());
+        for (pos, cost) in &mut candidates {
+            let area = Rect::new(output.loc + *pos, size.into());
+            if area.overlaps(caption) {
+                *cost += 1;
+            }
+            if let Some((at, ..)) = positions.arrow
+                && (area.overlaps(Rect::new(at, (SIDE, SIDE).into()))
+                    || area.overlaps(drawing.rect))
+            {
+                *cost += 1;
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .min_by_key(|(_, cost)| *cost)
+        .unwrap()
+        .0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prompt_avoids_a_central_point() {
+        let output = Rect::new((-1250, 220).into(), (1250, 780).into());
+        let target = Rect::new((-700, 610).into(), (3, 3).into());
+        let drawing = Drawing::new(target, "First", true);
+        let pos = message_position(output, (800, 50), Scale::from(1.5), [&drawing].into_iter());
+        let prompt = Rect::new(output.loc + pos, (800, 50).into());
+        assert!(output.contains_rect(prompt));
+        assert!(!prompt.overlaps(target));
+    }
     #[test]
     fn caption_and_arrow_stay_on_the_target_output() {
         let output = Rect::new((-1250, 220).into(), (1250, 780).into());

@@ -88,6 +88,8 @@
      "Warp the pointer to global logical output coordinates X,Y.")
     (wm-pointer-position "(wm-pointer-position)"
      "Return the pointer position as (X Y) in global logical coordinates.")
+    (wm-pointed-window "(wm-pointed-window)"
+     "Sample the topmost window at the seat pointer as (ID X Y) in global logical pixels. Return #f over a gap, panel or lock surface.")
     (wm-window-geometry "(wm-window-geometry id)"
      "Return visible window ID's global logical (X Y WIDTH HEIGHT), or #f.")
     (wm-request-paste "(wm-request-paste)"

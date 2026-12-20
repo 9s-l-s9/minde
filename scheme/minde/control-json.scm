@@ -107,6 +107,7 @@ are explicitly tagged, never inferred to be a JSON object or array."
    ((and (eq? kind 'desktop) (memq key '(groups windows outputs)))
     (write-record-array value (case key ((groups) 'group) ((windows) 'window) (else 'output)) port))
    ((and (memq kind '(group guidance)) (eq? key 'frames)) (write-record-array value 'frame port))
+   ((and (eq? kind 'guidance) (eq? key 'targets)) (write-array value write-scalar port))
    ((and (eq? kind 'frame) (memq key '(outline client)))
     (if (eq? value 'null) (display "null" port) (write-array value write-scalar port)))
    ((and (eq? kind 'group) (eq? key 'trees)) (write-record-array value 'tree port))

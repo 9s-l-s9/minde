@@ -516,6 +516,38 @@ Null denotes unavailable information. Locking forces content redaction."
       (fail 'postcondition-failed)))
   `((group . ,(current-group-name)) (head . ,head) (layout . ,layout)))
 
+(define (pair-eligible? left right)
+  (define (selected? id)
+    (if (window-floating? id)
+        (and (memv id (group-floats (current-group)))
+             (match (assv (current-head-id) (heads))
+               ((_ x y w h)
+                (match (float-geometry id)
+                  ((fx fy fw fh) (and (< fx (+ x w)) (< x (+ fx fw))
+                                      (< fy (+ y h)) (< y (+ fy fh))))))))
+        (any (lambda (f) (eqv? id (frame-current-window f)))
+             (frame-leaves (current-tree)))))
+  (and (not (eqv? left right)) (selected? left) (selected? right)))
+
+(define (pair-target! name head left right larger)
+  (unless (and (equal? name (current-group-name)) (= head (current-head-id))
+               (not (fullscreen-window)) (not (dynamic-group?))
+               (not (group-float? (current-group))) (pair-eligible? left right))
+    (fail 'target-unavailable))
+  (let* ((ids (list left right))
+         (share (case larger ((left) 2/3) ((right) 1/3) ((equal) 1/2)))
+         (spec (list 'hsplit share 'leaf 'leaf))
+         (floats (filter window-floating? ids))
+         (plan ((@@ (minde compositor frames) prepare-layout) spec ids floats)))
+    (for-each (lambda (id) (remove-float! (current-group) id)) floats)
+    ((@@ (minde compositor frames) clear-float-focus!))
+    ((@@ (minde compositor frames) install-layout!) plan)
+    (unless (and (equal? name (current-group-name)) (= head (current-head-id))
+                 (equal? spec (native-tree-spec (current-tree)))
+                 (equal? ids (map frame-current-window (frame-leaves (current-tree)))))
+      (fail 'postcondition-failed))
+    (list (cons 'left left) (cons 'right right) (cons 'larger larger))))
+
 (define (close-target! id)
   (require-window id)
   (unless (rust-call-if-bound 'wm-close-window id)
@@ -581,6 +613,13 @@ Loading this module has no compositor side effects; call after legacy setup."
             (list group head '((name . layout) (type . string) (min-length . 1)))
             'head '(layout focus group head) 'immediate "Apply a named layout to a manual group's head."
             '(perform-action! 'apply-layout! '((group . "I") (head . 0) (layout . "wide"))))
+  (register 'arrange-pair! pair-target!
+            (list group head '((name . left) (type . integer) (minimum . 0))
+                  '((name . right) (type . integer) (minimum . 0))
+                  '((name . larger) (type . (enum left right equal))))
+            'head '(layout floating placement focus) 'immediate
+            "Tile two selected windows on the current manual head with equal widths or two thirds for one."
+            '(perform-action! 'arrange-pair! '((group . " I ") (head . 0) (left . 1) (right . 2) (larger . right))))
   (register 'close-window! close-target! (list window) 'window '(close)
             'window-disappeared "Request a client close; completion means its window disappeared."
             '(perform-action! 'close-window! '((window . 42))))

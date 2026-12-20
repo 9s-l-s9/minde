@@ -1373,6 +1373,22 @@ unsafe extern "C" fn wm_pointer_position() -> Scm {
     scm_list(&[from_i64(x as i64), from_i64(y as i64)])
 }
 
+unsafe extern "C" fn wm_pointed_window() -> Scm {
+    // Sample both the hit and the coordinates on this event loop turn.
+    // In particular, do not consult the rounded IPC pointer mirror.
+    match with_state(|s| {
+        let p = s.pointer_location;
+        s.window_at(p).map(|id| (id, p))
+    }) {
+        Some(Some((id, p))) => scm_list(&[
+            from_i64(id as i64),
+            from_i64(p.x.floor() as i64),
+            from_i64(p.y.floor() as i64),
+        ]),
+        _ => ffi::SCM_BOOL_F,
+    }
+}
+
 unsafe extern "C" fn wm_window_geometry(id: Scm) -> Scm {
     let id = checked_arg!(to_id(id));
     // A configure request is not the committed surface size: terminals can
@@ -1933,6 +1949,7 @@ fn register_primitives() {
         register_gsubr("wm-kill-window", 1, 0, gsubr!(wm_kill_window, 1));
         register_gsubr("wm-warp-pointer", 2, 0, gsubr!(wm_warp_pointer, 2));
         register_gsubr("wm-pointer-position", 0, 0, gsubr!(wm_pointer_position, 0));
+        register_gsubr("wm-pointed-window", 0, 0, gsubr!(wm_pointed_window, 0));
         register_gsubr("wm-window-geometry", 1, 0, gsubr!(wm_window_geometry, 1));
         register_gsubr(
             "wm-geometry-revision",

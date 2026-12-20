@@ -635,19 +635,23 @@ impl OutputScene<'_> {
 
         let cursor_end = all.len();
 
-        // Centered message overlay.
+        // Avoid obscuring pointing targets with their own prompt.
         if let Some(msg) = self.message {
             let msg = msg.prepare(
                 self.appearance.message,
                 scale,
                 (output_geo.size.w, output_geo.size.h),
             );
-            let center = Point::<i32, Logical>::from((
-                (output_geo.size.w - msg.size.0) / 2,
-                (output_geo.size.h - msg.size.1) / 2,
-            ));
+            let position = crate::render::hints::message_position(
+                output_geo,
+                msg.size,
+                scale,
+                self.guidance
+                    .into_iter()
+                    .flat_map(|g| g.drawings(self.output)),
+            );
             if let Some(elem) =
-                crate::render::overlay_element(renderer, &msg, center - origin, scale)
+                crate::render::overlay_element(renderer, &msg, position - origin, scale)
             {
                 all.push(elem);
             }

@@ -10,6 +10,7 @@
   #:use-module (minde compositor rust)
   #:use-module (minde compositor proposal)
   #:use-module (minde control)
+  #:use-module (minde pointing)
   #:use-module (minde ui prompt)
   #:export (guidance!))
 
@@ -34,15 +35,19 @@
        (eqv? (assq-ref snapshot 'revision) revision)))
 
 (define-record-type <question>
-  (make-question session revision handle deadline submit kind draft)
+  (make-question session revision token handle deadline submit kind draft feedback)
   question?
   (session question-session)
   (revision question-revision)
-  (handle question-handle)
+  ;; During collection the client keeps its ticket as F8 replaces marks.
+  ;; Each actual proposal, including a correction, gets a fresh ticket.
+  (token question-token)
+  (handle question-handle set-question-handle!)
   (deadline question-deadline)
   (submit question-submit)
   (kind question-kind)
-  (draft question-draft))
+  (draft question-draft set-question-draft!)
+  (feedback question-feedback set-question-feedback!))
 
 (define %question #f)
 ;; Retain only the most recent answer. A slow client can lose its answer but
@@ -51,7 +56,7 @@
 
 (define (reply q value)
   (acons 'session (question-session q)
-         (acons 'token (question-handle q) value)))
+         (acons 'token (question-token q) value)))
 
 (define (finish! q value)
   (when (eq? q %question)
@@ -80,11 +85,13 @@
 
 (define (matches-question? session token)
   (and %question (equal? session (question-session %question))
-       (eqv? token (question-handle %question))))
+       (eqv? token (question-token %question))))
 
 (define (show-prompt! q prompt initial)
   (read-one-line prompt (question-submit q) #:history 'guidance #:initial initial
-                 #:on-abort (lambda () (finish! q (result 'cancelled)))))
+                 #:on-abort (lambda () (finish! q (result 'cancelled))))
+  ;; A held gesture or confirmation key must never accept another step.
+  (rust-call-if-bound 'wm-set-key-repeat #f))
 
 (define (submit! q text prompt accept)
   (when (eq? q %question)
@@ -94,7 +101,13 @@
        ((not (rust-call 'wm-hints-shown? (question-handle q)))
         ;; A key already in flight cannot confirm an unseen replacement.
         ;; Keep the original deadline and require a new key after scanout.
-        (show-prompt! q prompt text))
+        (show-prompt! q (if (eq? (question-kind q) 'point) (point-prompt q) prompt)
+                      text))
+       ((or (eq? (question-kind q) 'point)
+            (and (eq? (question-kind q) 'pair) (not (string-null? text))))
+        ;; read-one-line releases the prompt before invoking this callback.
+        (show-prompt! q prompt "")
+        (arrange! (question-session q) (question-token q) text))
        (else
         ;; Consume the generation before any action runs user hooks.
         (finish! q (result 'cancelled))
@@ -107,13 +120,14 @@
   (cond
    ((and previous
          (not (and (matches-question? session previous)
-                   (eq? kind (question-kind %question)))))
+                   (or (eq? kind (question-kind %question))
+                       (and (eq? kind 'pair) (eq? (question-kind %question) 'point))))))
     (result 'stale-state))
    ((and (not previous) (or %question (not (%idle?)))) (result 'busy))
-   ((rust-call 'wm-show-hints rows ttl previous)
+   ((rust-call 'wm-show-hints rows ttl (and previous (question-handle %question)))
     => (lambda (handle)
          (letrec* ((submit (lambda (text) (submit! q text prompt accept)))
-                   (q (make-question session revision handle deadline submit kind draft)))
+                   (q (make-question session revision handle handle deadline submit kind draft #f)))
            (set! %question q)
            (show-prompt! q prompt "")
            (watch! q)
@@ -123,7 +137,9 @@
 (define (question-result session token)
   (when %question (refresh! %question))
   (cond ((matches-question? session token)
-         (reply %question (result 'waiting)))
+         (if (eq? (question-kind %question) 'point)
+             (point-state %question)
+             (reply %question (result 'waiting))))
         ((and %answer (equal? session (assq-ref %answer 'session))
               (eqv? token (assq-ref %answer 'token))) %answer)
         (else (result 'stale-state))))
@@ -193,6 +209,80 @@
      ((preset-proposal name) => (lambda (draft) (offer! snapshot draft previous 'preview)))
      (else (result 'unavailable)))))
 
+(define %first-prompt "Preview   Point at first window and press F8, Esc to cancel ")
+
+(define (point-prompt q)
+  (string-append
+   (case (question-feedback q)
+     ((miss) "No new window here. ")
+     ((incomplete) "Pick two windows first. ")
+     ((ambiguous) "Unclear request. ")
+     (else ""))
+   (case (length (question-draft q))
+     ((0) %first-prompt)
+     ((1) "Preview   Point at a different window and press F8, Esc to cancel ")
+     (else "Preview   Which window gets two thirds? 1, 2 or = for equal, then Enter "))))
+
+(define (point-state q)
+  (reply q (result (if (question-feedback q) 'clarify 'waiting)
+                   (cons 'reason (or (question-feedback q) 'null))
+                   (cons 'handle (question-handle q))
+                   (cons 'targets (list->vector (map car (question-draft q)))))))
+
+(define (point-start!)
+  (let ((snapshot (desktop-snapshot)) (head (manual-head)))
+    (if (and head (not (assq-ref snapshot 'redacted)))
+        (ask! (assq-ref snapshot 'session) (assq-ref snapshot 'revision)
+              (list (append (list #f) (cdr head) (list "Preview   F8")))
+              30000 %first-prompt #f #:kind 'point #:draft '())
+        (result 'unavailable))))
+
+(define (point! session token)
+  (when %question (refresh! %question))
+  (if (and (matches-question? session token) (eq? (question-kind %question) 'point))
+      (let* ((q %question) (rows (question-draft q))
+             (snapshot (desktop-snapshot)) (sample (rust-call 'wm-pointed-window))
+             (ttl (- (question-deadline q) (now-ms)))
+             (marked?
+              (and (positive? ttl)
+                   (any (lambda (size)
+                          (let* ((row (point-row snapshot rows sample size))
+                                 (new (and row (append rows (list row))))
+                                 (handle (and new (rust-call 'wm-show-hints new ttl
+                                                            (question-handle q)))))
+                            (and handle
+                                 (begin (set-question-handle! q handle)
+                                        (set-question-draft! q new) #t))))
+                        '(24 3)))))
+        (set-question-feedback! q (and (not marked?) 'miss))
+        (show-prompt! q (point-prompt q) "")
+        (point-state q))
+      (result 'stale-state)))
+
+(define (point-key!)
+  (and %question (eq? (question-kind %question) 'point)
+       (input-owned? (question-submit %question))
+       (begin (point! (question-session %question) (question-token %question)) #t)))
+
+(define (arrange! session token text)
+  (when %question (refresh! %question))
+  (if (and (matches-question? session token) (memq (question-kind %question) '(point pair)))
+      (let* ((q %question) (snapshot (desktop-snapshot))
+             (picking? (eq? (question-kind q) 'point))
+             (draft (if picking?
+                        (pointed-proposal snapshot (question-draft q) text)
+                        (reverse-proposal (question-draft q) text))))
+        (cond (draft (offer! snapshot draft token 'pair))
+              (picking?
+               (set-question-feedback! q (if (= (length (question-draft q)) 2)
+                                             'ambiguous 'incomplete))
+               (show-prompt! q (point-prompt q) "")
+               (point-state q))
+              (else
+               (show-prompt! q "Preview   Type andersrum to swap, Enter to apply, Esc to cancel " "")
+               (reply q (result 'clarify)))))
+      (result 'stale-state)))
+
 (define (guidance! operation arguments)
   "Handle a bounded local request. Never evaluate text supplied by a caller."
   (match (cons operation arguments)
@@ -206,5 +296,9 @@
     (("preview" (? string? layout)) (preview! layout))
     (("preview" (? string? layout) (? string? session) (? natural? token))
      (preview! layout session token))
+    (("point-start") (point-start!))
+    (("point" (? string? session) (? natural? token)) (point! session token))
+    (("arrange" (? string? session) (? natural? token) (? string? text))
+     (arrange! session token text))
     (("cancel" (? string? session) (? natural? token)) (cancel! session token))
     (_ (result 'invalid-arguments))))

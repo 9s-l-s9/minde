@@ -116,15 +116,90 @@ check '(not (input-active?))'
 guide answer "$key" | jq -e '.status == "applied" and .["request-id"]' >/dev/null
 sleep 0.6
 snapshot >"$OUT/after"
-jq -e --slurpfile p "$OUT/proposal" '
-   . as $d | $p[0] as $plan |
-   ($d.groups[] | select(.name == $plan.group) | .frames | map(select(.head == $plan.head))) as $frames |
-   ($frames|length) == 3 and
-   all($plan.frames[];
-       . as $f | $frames[$f.index] as $actual |
-       $actual.geometry == $f.geometry and $actual.windows == $f.windows and
-       $actual["selected-window"] == $f["selected-window"] and
-       (first($d.windows[] | select(.id == $f["selected-window"])).geometry == $f.client))' \
-    "$OUT/after" >/dev/null
+check_confirmed() {
+    jq -e --argjson count "$3" --slurpfile p "$1" '
+       . as $d | $p[0] as $plan |
+       ($d.groups[] | select(.name == $plan.group) | .frames | map(select(.head == $plan.head))) as $frames |
+       ($frames|length) == $count and ($plan.frames|length) == $count and
+       all($plan.frames[];
+           . as $f | $frames[$f.index] as $actual |
+           $actual.geometry == $f.geometry and $actual.windows == $f.windows and
+           $actual["selected-window"] == $f["selected-window"] and
+           (first($d.windows[] | select(.id == $f["selected-window"])).geometry == $f.client))' \
+        "$2" >/dev/null
+}
+check_confirmed "$OUT/proposal" "$OUT/after" 3
 guide cancel "$key" | jq -e '.status == "stale-state"' >/dev/null
 echo 'ok - layout preview and replacement are read-only, confirmed placements match the draft'
+
+aim() {
+    xy=$(jq -r --argjson id "$1" '
+        .windows[] | select(.id == $id) | .geometry |
+        "\((.[0] + .[2] / 2)|floor) \((.[1] + .[3] / 2)|floor)"' "$OUT/after")
+    xdotool mousemove "${xy% *}" "${xy#* }"
+    check "(eqv? $1 (car (wm-pointed-window)))"
+}
+point_pair() {
+    guide point-start '()' >"$OUT/picking"
+    shown "$OUT/picking"
+    key=$(ticket "$OUT/picking")
+    xdotool mousemove 1 1
+    check '(not (wm-pointed-window))'
+    guide point "$key" | jq -e '.status == "clarify" and .targets == []' >/dev/null
+    aim 0
+    xdotool key F8
+    guide point "$key" | jq -e '.status == "clarify" and .targets == [0]' >/dev/null
+    guide answer "$key" | jq -e '.reason == "miss"' >/dev/null
+    aim 2
+    xdotool key F8
+    aim 1
+    guide answer "$key" >"$OUT/points"
+    jq -e '.targets == [0,2]' "$OUT/points" >/dev/null
+    check "(wm-hints-shown? $(jq .handle "$OUT/points"))"
+    nested_wayland grim "$OUT/points.png"
+    desktop | cmp - "$OUT/before-pair"
+    guide arrange "${key%)} \"Das hier neben das da. Zwei Drittel für den Browser.\")" >"$OUT/pair"
+    shown "$OUT/pair"
+    jq -e '.left == 0 and .right == 2 and
+           .frames[1].geometry[2] > .frames[0].geometry[2]' "$OUT/pair" >/dev/null
+    key=$(ticket "$OUT/pair")
+    guide arrange "${key%)} \"andersrum\")" >"$OUT/swapped"
+    shown "$OUT/swapped"
+    guide cancel "$key" | jq -e '.status == "stale-state"' >/dev/null
+    jq -e '.left == 2 and .right == 0 and
+           (.frames | map(.["selected-window"])) == [2,0] and
+           .frames[0].geometry[2] == 853' "$OUT/swapped" >/dev/null
+    desktop | cmp - "$OUT/before-pair"
+    key=$(ticket "$OUT/swapped")
+}
+desktop >"$OUT/before-pair"
+point_pair
+xdotool key Escape
+guide answer "$key" | jq -e '.status == "cancelled"' >/dev/null
+desktop | cmp - "$OUT/before-pair"
+point_pair
+nested_wayland grim "$OUT/swapped.png"
+xdotool key Return
+check '(not (input-active?))'
+guide answer "$key" | jq -e '.status == "applied" and .["request-id"]' >/dev/null
+sleep 0.6
+snapshot >"$OUT/confirmed"
+check_confirmed "$OUT/swapped" "$OUT/confirmed" 2
+guide arrange "${key%)} \"andersrum\")" | jq -e '.status == "stale-state"' >/dev/null
+echo 'ok - ordered F8 events, delayed transcript, swap, cancellation and exact confirmed bounds'
+
+# The dialog covers part of window 2. A focus-based lookup would miss it.
+wm "(begin (float-window! 1 '(150 130 320 250)) (focus-window-by-id! 0))" >/dev/null
+sleep 0.5
+guide point-start '()' >"$OUT/picking"
+shown "$OUT/picking"
+key=$(ticket "$OUT/picking")
+xdotool mousemove 220 180
+check '(eqv? 1 (car (wm-pointed-window)))'
+guide point "$key" | jq -e '.targets == [1]' >/dev/null
+focus 0
+scripts/mindectl call 'move-window-to-group!' '((window . 1) (group . "II"))' --json |
+    jq -e '.status == "applied"' >/dev/null
+guide answer "$key" | jq -e '.status == "stale-state"' >/dev/null
+check '(not (input-active?))'
+echo 'ok - overlapping window hit, stale selection discarded after group change'
