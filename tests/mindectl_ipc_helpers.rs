@@ -877,3 +877,38 @@ fn batch_reconnects_after_idle_close_but_does_not_resend_a_delivered_request() {
     assert!(child.wait().unwrap().success());
     server.join().unwrap();
 }
+
+#[test]
+fn a_trace_is_written_only_while_its_file_exists() {
+    let dir = Dir::new();
+    let run = || {
+        Command::new(BINARY)
+            .args(["a11y", "click", "7", "--name", "Secret"])
+            .env("XDG_STATE_HOME", dir.path("state"))
+            .env("XDG_RUNTIME_DIR", dir.path("runtime"))
+            .output()
+            .unwrap()
+    };
+    let untraced = run();
+    assert!(!dir.path("state").exists());
+    fs::create_dir_all(dir.path("state/minde")).unwrap();
+    fs::write(dir.path("state/minde/trace.jsonl"), "").unwrap();
+    let traced = run();
+    assert_eq!(untraced.stdout, traced.stdout);
+    assert_eq!(untraced.stderr, traced.stderr);
+    assert_eq!(untraced.status, traced.status);
+    let trace = dir.text("state/minde/trace.jsonl");
+    assert_eq!(trace.lines().count(), 1, "{trace}");
+    assert!(
+        trace.contains(r#""command":"a11y","arguments":"click 7 --name …""#),
+        "{trace}"
+    );
+    assert!(
+        trace.contains(r#""result":"error""#) && !trace.contains("Secret"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains(&format!(":{}\"", std::process::id())),
+        "{trace}"
+    );
+}

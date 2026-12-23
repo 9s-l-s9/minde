@@ -9,6 +9,10 @@ Target version: `1.0.0-rc1`.
 
 ### Added
 
+- [`mindectl` can record its calls](doc/diagnostics.md#trace-of-mindectl-calls)
+  without typed text, and a DuckDB report shows refusals, errors and
+  repeated calls for every agent.
+
 - [Local voice commands](doc/agent-control.md#local-voice-commands)
   accept German transcripts, resize the selected frame on either side
   of a split and support a short-lived repeat or undo.

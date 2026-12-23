@@ -24,6 +24,8 @@ mod output;
 mod paths;
 #[path = "../mindectl_ipc/sexp.rs"]
 mod sexp;
+#[path = "../mindectl_ipc/trace.rs"]
+mod trace;
 #[path = "../mindectl_ipc/transport.rs"]
 mod transport;
 
@@ -37,6 +39,11 @@ fn main() {
         .and_then(|name| name.to_str())
         .filter(|name| matches!(*name, "minde-a11y" | "minde-browser"))
         .or_else(|| entrypoint.as_deref().and_then(|name| name.to_str()));
+    let tool = standalone.and_then(|name| name.strip_prefix("minde-"));
+    trace::begin(
+        tool.filter(|name| matches!(*name, "a11y" | "browser")),
+        &arguments,
+    );
     let mut out = output::Output::direct();
     let code = match standalone {
         Some("minde-a11y") => a11y::run_standalone(&arguments, &mut out),
@@ -49,6 +56,7 @@ fn main() {
         }
         _ => cli::run(&arguments, &mut out),
     };
+    trace::end(Some(code), &out);
     if let Err(error) = out.flush() {
         std::process::exit(output::write_error(error));
     }

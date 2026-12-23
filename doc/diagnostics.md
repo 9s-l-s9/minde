@@ -74,6 +74,44 @@ Each login shifts the generations by one and drops the oldest. Rust panics conti
 to append to `crash.log`. Keybinding, configuration-reload, and IPC Scheme
 errors now log a Guile backtrace before returning control to the compositor.
 
+## Trace of mindectl calls
+
+To learn where scripts and agents struggle, let `mindectl` record its calls.
+It does so while this file exists:
+
+```sh
+install -Dm600 /dev/null "${XDG_STATE_HOME:-$HOME/.local/state}/minde/trace.jsonl"
+```
+
+Delete the file to stop. No session restart is needed. Every program that
+runs `mindectl` is covered, whatever agent or model is behind it. Direct
+connections to the IPC socket are not.
+
+Each call appends one JSON line:
+
+| Field | Meaning |
+|---|---|
+| `ts_ms`, `ms` | Start as Unix time, and duration, in milliseconds |
+| `callers` | Processes above the call as `name:pid`, nearest first |
+| `command`, `arguments` | Subcommand and its arguments, at most 600 characters |
+| `result` | `ok`, `refused` for a bare `#f`, `error`, or `delegated` to the Guile client, whose outcome is not recorded |
+| `code`, `error` | Exit status, and the error code or first line of the message |
+
+The contents of string literals and free-form arguments are replaced by `…`,
+so typed text, clipboard contents, titles and paths do not appear. Symbols,
+numbers and option names remain. A command that is killed leaves no line, and
+`batch` counts as one call. Recording stops when the file reaches 100 MiB.
+
+`scripts/trace-report.sql` summarizes the file with DuckDB:
+
+```sh
+guix shell duckdb -- duckdb < scripts/trace-report.sql
+```
+
+It lists calls per harness, functions with refusals and errors, repeated
+calls, and clicks by coordinate that were soon followed by another one
+nearby. The last figure only suggests missed clicks.
+
 ## Redacted report bundle
 
 ```sh

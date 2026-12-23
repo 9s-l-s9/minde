@@ -13,6 +13,8 @@ mod output;
 mod paths;
 #[path = "../src/mindectl_ipc/sexp.rs"]
 mod sexp;
+#[path = "../src/mindectl_ipc/trace.rs"]
+mod trace;
 #[path = "../src/mindectl_ipc/transport.rs"]
 mod transport;
 

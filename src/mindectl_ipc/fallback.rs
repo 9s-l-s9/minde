@@ -125,6 +125,7 @@ pub fn delegate(arguments: &[OsString], out: &mut Output) -> i32 {
     if let Err(e) = out.flush() {
         return super::output::write_error(e);
     }
+    super::trace::end(None, out);
     let error = command.exec();
     exec_failure(out, &client, &error)
 }
