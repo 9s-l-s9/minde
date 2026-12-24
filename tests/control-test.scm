@@ -190,7 +190,8 @@
  '((focus-window! ((window . 999)) unknown-window ((window . 999)))
    (switch-group! ((group . "missing group")) unknown-group ((group . "missing group")))
    (close-window! ((window . "wrong type")) invalid-argument
-     ((command . close-window!) (reason . type-or-constraint) (parameter . window)))))
+     ((command . close-window!) (reason . type-or-constraint) (parameter . window)
+      (usage . "((window . integer>=0))")))))
 (set! %ready? #f)
 (let ((reply (act 'close-window! '((window . 1)))))
   (check "unsafe execution context is rejected" (code reply) 'unsupported-context)

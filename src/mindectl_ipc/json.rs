@@ -20,7 +20,7 @@ pub fn control_json(value: &Datum, kind: &str) -> Result<String, ProjectionError
     let mut out = String::new();
     let value = V::D(value);
     match kind {
-        "raw" => raw_scheme_json(value, &mut out),
+        "raw" | "help" => raw_scheme_json(value, &mut out),
         "search" => record_array(value, "summary", &mut out),
         "ipc-error" => ipc_error(value, &mut out),
         _ => record(value, kind, &mut out),

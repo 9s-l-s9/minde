@@ -197,6 +197,39 @@
               (equal? (assq-ref details 'expected) '(window enabled direction title))
               (string? (assq-ref details 'usage)))))
 
+(check "type-or-constraint errors include usage"
+       (let ((details (catch 'command-validation-error
+                        (lambda () (validate-command-arguments 'typed! '((window . "bad"))) #f)
+                        (lambda (key code details) details))))
+         (and (eq? (assq-ref details 'reason) 'type-or-constraint)
+              (eq? (assq-ref details 'parameter) 'window)
+              (equal? (assq-ref details 'usage)
+                      "((window . integer>=1) [(enabled . boolean)] [(direction . left|right)] [(title . string)])"))))
+
+(check "unknown-command errors include a help hint"
+       (let ((details (catch 'command-validation-error
+                        (lambda () (validate-command-arguments 'missing! '()) #f)
+                        (lambda (key code details) details))))
+         (and (eq? (assq-ref details 'command) 'missing!)
+              (string? (assq-ref details 'hint)))))
+
+(check "help overview returns a concise plain-text reference"
+       (let ((text (help)))
+         (and (string? text)
+              (string-contains text "mindectl surfaces")
+              (string-contains text "typed!")
+              (string-contains text "integer>=1"))))
+
+(check "help topic formats action parameters and searches queries"
+       (let ((detail (help 'typed!))
+             (found (help "window"))
+             (missing (help 'nope-xyz)))
+         (and (string-contains detail "Parameters:")
+              (string-contains detail "window: integer>=1 (required)")
+              (string-contains detail "Example:")
+              (string-contains found "typed!")
+              (string-contains missing "mindectl help"))))
+
 (if (zero? failures)
     (format #t "commands-test: all checks passed~%")
     (exit 1))

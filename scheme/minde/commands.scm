@@ -36,7 +36,8 @@
             schema-value-valid?
             describe-action
             search-actions
-            capabilities))
+            capabilities
+            help))
 
 (define-record-type <command>
   (make-command name procedure arguments category summary documentation demo-id
@@ -375,12 +376,14 @@ and alist (unique symbol keys). Compound types are (enum VALUE ...),
        ")")))))
 
 (define (argument-error name reason parameter)
-  (let* ((command (and (memq reason '(unknown-parameter missing-parameter))
-                       (command-ref name)))
-         (usage (command-usage command)))
+  (let* ((command (command-ref name))
+         (usage (command-usage command))
+         (include-expected? (and command
+                                 (memq reason '(unknown-parameter missing-parameter
+                                                malformed-arguments too-many-arguments)))))
     (throw 'command-validation-error 'invalid-argument
            (append `((command . ,name) (reason . ,reason) (parameter . ,parameter))
-                   (if command `((expected . ,(command-arguments command))) '())
+                   (if include-expected? `((expected . ,(command-arguments command))) '())
                    (if usage `((usage . ,usage)) '())))))
 
 (define (validate-command-arguments name arguments)
@@ -390,7 +393,9 @@ command-validation-error with stable CODE and readable DETAILS. Legacy
 commands require their declared argument names but cannot validate types."
   (let ((command (command-ref name)))
     (unless command
-      (throw 'command-validation-error 'unknown-command `((command . ,name))))
+      (throw 'command-validation-error 'unknown-command
+             `((command . ,name)
+               (hint . "Run (help) or mindectl help to list actions."))))
     (unless (and (bounded-datum? arguments) (unique-alist? arguments))
       (argument-error name 'malformed-arguments #f))
     (for-each
@@ -497,3 +502,89 @@ commands. EXAMPLES are Scheme call data, never strings to evaluate."
 (define (capabilities)
   "Return the versioned command schema, CLI tool entries and action summaries."
   (%read-capabilities))
+
+(define (format-parameter-line p)
+  (let ((name (assq-ref p 'name))
+        (label (parameter-type-label p))
+        (req (assq-ref p 'required))
+        (default (assq 'default p))
+        (desc (assq-ref p 'description)))
+    (string-append
+     "  " (symbol->string name) ": " label
+     (if req " (required)"
+         (if default (simple-format #f " (default ~s)" (cdr default)) " (optional)"))
+     (if desc (string-append " - " desc) ""))))
+
+(define (format-action-help command)
+  (let* ((usage (command-usage command))
+         (params (command-parameters command))
+         (examples (command-examples command))
+         (lines
+          (append
+           (list (string-append (symbol->string (command-name command))
+                                (if usage (string-append " " usage) "")))
+           (list (command-summary command))
+           (if (and params (pair? params))
+               (cons "Parameters:" (map format-parameter-line params))
+               '())
+           (list (simple-format #f "Completion: ~a, Retry: ~a"
+                                (command-completion command) (command-retry command)))
+           (if (pair? examples)
+               (cons "Example:"
+                     (map (lambda (ex) (simple-format #f "  ~s" ex))
+                          (take examples (min 2 (length examples)))))
+               '()))))
+    (string-join lines "\n")))
+
+(define (format-overview-help)
+  (let* ((typed (filter (lambda (cmd) (command-typed? cmd))
+                        (map command-ref (command-names))))
+         (action-lines
+          (map (lambda (cmd)
+                 (let ((usage (command-usage cmd)))
+                   (string-append "  " (symbol->string (command-name cmd))
+                                  (if usage (string-append " " usage) "")
+                                  " - " (command-summary cmd))))
+               typed)))
+    (string-join
+     (append
+      '("Minde quick reference:"
+        "  mindectl surfaces [WINDOW-ID]                 route browser, a11y, or visual per window"
+        "  mindectl query windows --json                 list windows (id, title, app-id, geometry)"
+        "  mindectl a11y tree WINDOW-ID --interactive    operable GTK/AT-SPI widgets (a11y --help)"
+        "  mindectl browser snapshot WINDOW-ID           browser DOM snapshot when debug bridge is on"
+        "  mindectl call ACTION '((k . v) ...)' --wait   run a typed control action below"
+        "Typed control actions:")
+      action-lines
+      '("Details: mindectl help ACTION (or (help 'ACTION) in Scheme)."))
+     "\n")))
+
+(define* (help #:optional topic)
+  "Return a concise plain-text reference for all typed control actions, or
+detailed usage, parameters, and examples when TOPIC names an action or query."
+  (cond
+   ((not topic) (format-overview-help))
+   ((or (symbol? topic) (string? topic))
+    (let* ((sym (if (symbol? topic) topic (string->symbol topic)))
+           (cmd (command-ref sym)))
+      (cond
+       (cmd (format-action-help cmd))
+       ((memq sym '(a11y mindectl-a11y))
+        (string-append "mindectl a11y - " (assq-ref %widget-tool 'summary) "\n"
+                       "  Start: " (assq-ref %widget-tool 'start) "\n"
+                       "  Help:  " (assq-ref %widget-tool 'help)))
+       (else
+        (let* ((query (if (string? topic) topic (symbol->string topic)))
+               (matches (search-actions query)))
+          (if (null? matches)
+              (simple-format #f "No action matches ~s. Run (help) or mindectl help." topic)
+              (string-join
+               (cons (simple-format #f "Matches for ~s:" query)
+                     (map (lambda (entry)
+                            (let ((usage (assq-ref entry 'usage)))
+                              (string-append "  " (symbol->string (assq-ref entry 'name))
+                                             (if usage (string-append " " usage) "")
+                                             " - " (assq-ref entry 'summary))))
+                          matches))
+               "\n")))))))
+   (else (error "help topic must be a symbol, string, or #f" topic))))

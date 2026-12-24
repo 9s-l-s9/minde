@@ -143,7 +143,7 @@ are explicitly tagged, never inferred to be a JSON object or array."
 (define (control-json value kind)
   "Project known KIND's versioned schema. KIND raw uses lossless Scheme tags.
 Action value and extension fields containing compound data remain tagged."
-  (if (eq? kind 'raw)
+  (if (memq kind '(raw help))
       (raw-scheme-json value)
       (call-with-output-string
        (lambda (port)

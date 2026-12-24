@@ -21,7 +21,7 @@ use std::time::Duration;
 /// The usage text of `scripts/mindectl`, for when no Guile client exists.
 const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl capabilities [--scheme|--json]
-       mindectl help ACTION-OR-TOOL [--scheme|--json]
+       mindectl help [ACTION-OR-TOOL] [--scheme|--json]
        mindectl search QUERY [--scheme|--json]
        mindectl query desktop|windows [--scheme|--json]
        mindectl request [--scheme|--json]
@@ -42,7 +42,7 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl doctor screencast
        mindectl report --output DIRECTORY
 
-For buttons, fields and menus inside an application, start with mindectl a11y --help.
+Start with mindectl surfaces [WINDOW-ID] (routes browser, a11y, or visual), mindectl help, or mindectl a11y --help.
 
 --scheme/--machine preserve the complete IPC envelope; --json projects typed
 control data and tags arbitrary Scheme values as {"$scheme":"..."}.
@@ -265,7 +265,13 @@ fn command_kind(command: &str, args: &[&str]) -> &'static str {
             }
         }
         "call" | "wait" => "action",
-        "help" => "description",
+        "help" => {
+            if args.is_empty() {
+                "help"
+            } else {
+                "description"
+            }
+        }
         "events-since" => "events",
         "capabilities" => "capabilities",
         "search" => "search",
@@ -341,6 +347,7 @@ fn build_expression(command: &str, args: &[&str], options: &Options) -> Result<S
     Ok(match (command, args) {
         ("eval", [expression]) => (*expression).to_string(),
         ("capabilities", []) => "(capabilities)".to_string(),
+        ("help", []) => "(help)".to_string(),
         ("help", [name]) => {
             let name = sexp::symbol(name).ok_or(Abort::Unsure)?;
             format!("(describe-action (quote {}))", written(&name))
@@ -728,8 +735,18 @@ impl Client<'_> {
                 self.put(false, "\n")?;
             }
             Mode::Human if !failed => {
-                self.put(false, &written(&payload(reply)))?;
-                self.put(false, "\n")?;
+                let value = payload(reply);
+                if kind == "help"
+                    && let Datum::Str(text) = &value
+                {
+                    self.put(false, text)?;
+                    if !text.ends_with('\n') {
+                        self.put(false, "\n")?;
+                    }
+                } else {
+                    self.put(false, &written(&value))?;
+                    self.put(false, "\n")?;
+                }
             }
             Mode::Human => {
                 let mut line = String::from("mindectl: ");

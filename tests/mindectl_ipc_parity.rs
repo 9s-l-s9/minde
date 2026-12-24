@@ -632,6 +632,17 @@ fn cases() -> Vec<Case> {
         case("help", &["help", "focus-window!"], vec![r("(ok ((name . focus-window!)))")])
             .requests(&["(describe-action (quote focus-window!))"]),
         case("help json", &["help", "focus-window!", "--json"], vec![r("(ok ((name . focus-window!)))")]),
+        case("help overview human", &["help"], vec![r("(ok \"line1\\nline2\")")])
+            .expect(0, "line1\nline2\n", "")
+            .requests(&["(help)"]),
+        case("help overview json", &["help", "--json"], vec![r("(ok \"line1\\nline2\")")])
+            .expect(0, "\"line1\\nline2\"\n", "")
+            .requests(&["(help)"]),
+        case("help overview scheme", &["help", "--scheme"], vec![r("(ok \"line1\\nline2\")")])
+            .expect(0, "(ok \"line1\\nline2\")\n", "")
+            .requests(&["(help)"]),
+        case("help too many args", &["help", "a", "b"], vec![])
+            .expect(2, "", "mindectl: invalid-argument: invalid command or arguments; run mindectl --help\n"),
         case("search", &["search", "foo \"bar\""], vec![r("(ok ())")])
             .requests(&["(search-actions \"foo \\\"bar\\\"\")"]),
         case("search json", &["search", "x", "--json"], vec![r("(ok ((a . 1)))")]),
@@ -708,8 +719,6 @@ fn cases() -> Vec<Case> {
         case("unknown command", &["--scheme", "frobnicate"], vec![])
             .expect(2, &validation("invalid command or arguments; run mindectl --help"), ""),
         case("capabilities with argument", &["capabilities", "x"], vec![])
-            .expect(2, "", "mindectl: invalid-argument: invalid command or arguments; run mindectl --help\n"),
-        case("help without name", &["help"], vec![])
             .expect(2, "", "mindectl: invalid-argument: invalid command or arguments; run mindectl --help\n"),
         case("query state through client", &["--scheme", "query", "state"], vec![])
             .expect(2, &validation("invalid command or arguments; run mindectl --help"), ""),

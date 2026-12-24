@@ -223,6 +223,7 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
   (match (cons command arguments)
     (("eval" expression) expression)
     (("capabilities") "(capabilities)")
+    (("help") "(help)")
     (("help" name) (scheme-string `(describe-action ',(string->symbol name))))
     (("search" query) (scheme-string `(search-actions ,query)))
     (("query" "desktop") "(desktop-snapshot)")
@@ -253,6 +254,10 @@ reply after sending is an unknown outcome; timeout does not cancel evaluation."
               (if (eq? (car reply) 'error) reply (cadr reply))
               (if (eq? (car reply) 'error) 'ipc-error kind))) (newline))
    ((eq? mode 'scheme) (write reply) (newline))
+   ((and (eq? (car reply) 'ok) (eq? kind 'help) (string? (cadr reply)))
+    (let ((text (cadr reply)))
+      (display text)
+      (unless (string-suffix? "\n" text) (newline))))
    ((eq? (car reply) 'ok) (write (cadr reply)) (newline))
    (else
     (format (current-error-port) "mindectl: ~a: ~a~%" (cadr reply) (list-ref reply 3))
@@ -535,7 +540,7 @@ reconnection always obtains a fresh snapshot, never retries an action."
 (define (command-kind command args)
   (cond ((string=? command "query") (if (equal? args '("desktop")) 'desktop 'windows))
         ((member command '("call" "wait")) 'action)
-        ((string=? command "help") 'description)
+        ((string=? command "help") (if (null? args) 'help 'description))
         ((string=? command "guide")
          (if (and (pair? args) (equal? (car args) "assist-select")) 'action 'guidance))
         ((string=? command "events-since") 'events)
@@ -586,7 +591,7 @@ reconnection always obtains a fresh snapshot, never retries an action."
                     (map (lambda (entry) (symbol->string (assq-ref entry 'name)))
                          (assq-ref (cadr catalog) 'actions)) '()))
          (completion (and readline-module ((binding 'make-completion-function)
-                                          (append '("desktop-snapshot" "describe-action" "perform-action!"
+                                          (append '("help" "desktop-snapshot" "describe-action" "perform-action!"
                                                     "action-status" "new-action-request" ",help" ",quit") names)))))
     (when readline-module
       (false-if-exception ((binding 'read-history) history)))
@@ -616,9 +621,9 @@ reconnection always obtains a fresh snapshot, never retries an action."
          ((and (string-null? source)
                (or (string=? line ",help") (string-prefix? ",help " line)))
           (let ((name (string-trim-both (substring line 5))))
-            (emit-reply (ipc-request path (if (string-null? name) "(capabilities)"
+            (emit-reply (ipc-request path (if (string-null? name) "(help)"
                                              (scheme-string `(describe-action ',(string->symbol name)))))
-                        (if (string-null? name) 'capabilities 'description)))
+                        (if (string-null? name) 'help 'description)))
           (loop ""))
          (else
           (let* ((source (string-append source line "\n"))
