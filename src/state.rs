@@ -129,8 +129,28 @@ enum SyntheticAction {
     FinishSequence {
         token: u64,
         window_id: u64,
+        target_parent: Option<u64>,
+        target_pid: Option<u32>,
         screenshot: Option<crate::guile::SequenceScreenshot>,
     },
+}
+
+/// Authorizes `(screenshot . focused)` after `send-input!` against the live
+/// seat keyboard focus, allowing only the target window, its transient
+/// parent (after a modal dialog closes), a transient child dialog, or a
+/// same-PID sibling/parent window snapshotted before the sequence ran.
+fn focused_capture_target_allowed(
+    window_id: u64,
+    target_parent: Option<u64>,
+    target_pid: Option<u32>,
+    focused_id: u64,
+    focused_parent: Option<u64>,
+    focused_pid: Option<u32>,
+) -> bool {
+    focused_id == window_id
+        || target_parent == Some(focused_id)
+        || focused_parent == Some(window_id)
+        || target_pid.is_some_and(|pid| focused_pid == Some(pid))
 }
 
 /// Placement hints reported by `wm-window-hints`.
@@ -2329,25 +2349,31 @@ impl MindeState {
                 SyntheticAction::FinishSequence {
                     token,
                     window_id,
+                    target_parent,
+                    target_pid,
                     screenshot,
                 } => match screenshot {
                     Some(shot) => {
                         let target = if shot.capture_focused {
                             // Use live seat keyboard focus (never stale desktop
                             // selection while a layer surface holds focus), and
-                            // restrict capture to the target window itself or a
-                            // verified transient/same-PID child dialog.
+                            // restrict capture to the target window, its parent
+                            // (when closing a dialog), a transient child, or a
+                            // same-PID window snapshotted before unmap.
                             let focused_id = self
                                 .keyboard_focus()
                                 .and_then(|surface| window_for_surface(&surface))
                                 .and_then(|window| self.id_for_window(&window));
+                            let effective_pid = target_pid.or_else(|| self.window_pid(window_id));
                             let allowed = focused_id.filter(|&fid| {
-                                fid == window_id
-                                    || self.window_hints(fid).and_then(|h| h.parent)
-                                        == Some(window_id)
-                                    || self
-                                        .window_pid(window_id)
-                                        .is_some_and(|pid| self.window_pid(fid) == Some(pid))
+                                focused_capture_target_allowed(
+                                    window_id,
+                                    target_parent,
+                                    effective_pid,
+                                    fid,
+                                    self.window_hints(fid).and_then(|h| h.parent),
+                                    self.window_pid(fid),
+                                )
                             });
                             let Some(target_id) = allowed else {
                                 record_and_publish(
@@ -2746,6 +2772,8 @@ impl MindeState {
         let expected_focus = self
             .window_by_id(window_id)
             .and_then(|window| window.wl_surface().map(|surface| surface.into_owned()));
+        let target_parent = self.window_hints(window_id).and_then(|h| h.parent);
+        let target_pid = self.window_pid(window_id);
 
         let mut planned: Vec<(SyntheticAction, u64, bool)> = Vec::new();
         let mut needs_keyboard = false;
@@ -2971,6 +2999,8 @@ impl MindeState {
             SyntheticAction::FinishSequence {
                 token,
                 window_id,
+                target_parent,
+                target_pid,
                 screenshot,
             },
             0,
@@ -4400,5 +4430,55 @@ mod tests {
             clamp_point_to_rectangles((12.5, -7.0).into(), []),
             (12.5, -7.0).into()
         );
+    }
+
+    #[test]
+    fn focused_capture_allows_parent_and_same_pid_after_dialog_unmap() {
+        // Target itself is always allowed.
+        assert!(focused_capture_target_allowed(1, None, None, 1, None, None));
+        // Closing a transient dialog (window 1, parent 0) returns focus to 0.
+        assert!(focused_capture_target_allowed(
+            1,
+            Some(0),
+            None,
+            0,
+            None,
+            None
+        ));
+        // Closing a same-PID dialog without xdg parent returns focus to sibling/parent 0.
+        assert!(focused_capture_target_allowed(
+            1,
+            None,
+            Some(4242),
+            0,
+            None,
+            Some(4242)
+        ));
+        // Opening a transient child dialog (window 2, parent 0) captures dialog 2.
+        assert!(focused_capture_target_allowed(
+            0,
+            None,
+            Some(4242),
+            2,
+            Some(0),
+            Some(9999)
+        ));
+        // Unrelated window (different PID, no parent relation) is refused.
+        assert!(!focused_capture_target_allowed(
+            1,
+            Some(0),
+            Some(4242),
+            3,
+            None,
+            Some(7777)
+        ));
+        assert!(!focused_capture_target_allowed(
+            1,
+            None,
+            None,
+            3,
+            Some(0),
+            Some(7777)
+        ));
     }
 }
