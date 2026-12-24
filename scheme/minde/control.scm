@@ -561,7 +561,8 @@ Null denotes unavailable information. Locking forces content redaction."
                 screenshot)
                (else
                 (fail 'invalid-argument
-                      '((command . send-input!) (reason . type-or-constraint) (parameter . screenshot)))))))
+                      '((command . send-input!) (reason . type-or-constraint) (parameter . screenshot))))))
+             (wait-quiet-ms (parse-wait-quiet (assq-ref arguments 'wait-quiet))))
         (let loop ((rest steps) (idx 0))
           (unless (null? rest)
             (let ((step (car rest)))
@@ -577,6 +578,9 @@ Null denotes unavailable information. Locking forces content redaction."
         ;; before focusing or entering the execution stage.
         (when (rust-bound? 'wm-send-input-sequence)
           (let ((pre (cond
+                      ((> wait-quiet-ms 0)
+                       (rust-call 'wm-send-input-sequence
+                                  #f steps settle-ms explicit-shot step-grid wait-quiet-ms))
                       ((and explicit-shot step-grid)
                        (rust-call 'wm-send-input-sequence
                                   #f steps settle-ms explicit-shot step-grid))
@@ -718,6 +722,16 @@ Null denotes unavailable information. Locking forces content redaction."
    (else (fail 'invalid-argument
                `((command . ,command) (reason . type-or-constraint) (parameter . grid))))))
 
+(define (parse-wait-quiet value)
+  (cond
+   ((not value) 0)
+   ((eq? value #t) 2500)
+   ((and (exact-integer? value) (<= 150 value 5000)) value)
+   (else (fail 'invalid-argument
+               '((command . send-input!)
+                 (reason . "wait-quiet must be #f, #t (2500 ms), or an integer 150..5000")
+                 (parameter . wait-quiet))))))
+
 (define (validate-crop-rect rect)
   (unless (and (list? rect) (= (length rect) 4) (every exact-integer? rect)
                (>= (list-ref rect 0) 0) (>= (list-ref rect 1) 0)
@@ -776,10 +790,11 @@ Null denotes unavailable information. Locking forces content redaction."
                 `((captured-window . ,captured-window))
                 '()))))
 
-(define (send-input-target! window steps focus? settle-ms screenshot grid)
+(define (send-input-target! window steps focus? settle-ms screenshot grid wait-quiet)
   (when (rust-call-if-bound 'wm-session-locked?)
     (fail 'locked))
   (let* ((step-grid (parse-grid-step grid 'send-input!))
+         (wait-quiet-ms (parse-wait-quiet wait-quiet))
          (capture-focused? (or (eq? screenshot 'focused)
                                (and (pair? screenshot) (eq? (car screenshot) 'focused))))
          (resolved-shot
@@ -817,6 +832,9 @@ Null denotes unavailable information. Locking forces content redaction."
                               resolved-shot)))
            (result
             (cond
+             ((> wait-quiet-ms 0)
+              (rust-call-if-bound 'wm-send-input-sequence
+                                  window steps settle-ms shot-arg step-grid wait-quiet-ms))
              ((and shot-arg step-grid)
               (rust-call-if-bound 'wm-send-input-sequence
                                   window steps settle-ms shot-arg step-grid))
@@ -969,13 +987,15 @@ Loading this module has no compositor side effects; call after legacy setup."
                   '((name . focus) (type . boolean) (default . #f))
                   '((name . settle-ms) (type . integer) (minimum . 0) (maximum . 2000) (default . 200))
                   '((name . screenshot) (type . any) (default . #f))
-                  '((name . grid) (type . any) (default . #f)))
+                  '((name . grid) (type . any) (default . #f))
+                  '((name . wait-quiet) (type . any) (default . #f)))
             'window '(input focus file) 'automation
-            "Run paced window-relative input steps ((move x y), (click [x y [btn [count]]]), (double-click x y), (right-click x y), (drag x1 y1 x2 y2 [steps]), (key \"ctrl+a\"), (type \"text\" [delay]), (replace \"text\" [delay]), (paste), (scroll [x y] dx dy) where dx/dy are wheel notches -100..100, (sleep ms)) on WINDOW, settle, and optionally capture a trailing PNG (screenshot #t for target window, focused for whichever window holds focus after settle such as a newly opened dialog, or a path; grid #t or 25..400). Settled receipts report focused-window, new-windows, closed-windows, and title-changed. Observe completion with --wait or action-status."
+            "Run paced window-relative input steps ((move x y), (click [x y [btn [count]]]), (double-click x y), (right-click x y), (drag x1 y1 x2 y2 [steps]), (key \"ctrl+a\"), (type \"text\" [delay]), (replace \"text\" [delay]), (paste), (scroll [x y] dx dy) where dx/dy are wheel notches -100..100, (sleep ms)) on WINDOW, settle (set wait-quiet to #t for 2500 ms or integer 150..5000 ms to wait adaptively until repaints/dialogs go quiet for settle-ms clamped to 80..1000 ms instead of guessing sleeps), and optionally capture a trailing PNG (screenshot #t for target window, focused for whichever window holds focus after settle such as a newly opened dialog, or a path; grid #t or 25..400). Settled receipts report focused-window, new-windows, closed-windows, title-changed, and (with wait-quiet) settled and visual-changed. Observe completion with --wait or action-status."
             '(perform-action! 'send-input!
                '((window . 0)
                  (focus . #t)
                  (steps . ((click 320 240) (replace "hello") (key "Return")))
+                 (wait-quiet . #t)
                  (screenshot . focused)
                  (grid . #t)))))
 
@@ -1083,13 +1103,18 @@ they cannot execute again. Allocate before transmitting a retryable action."
                     ((eq? (cadr state) 'pending) #f)
                     ((memq (cadr state) '(done accepted))
                      (vector-set! entry 3 #f)
-                     (let* ((captured (and (pair? (cddr state)) (caddr state)))
+                     (let* ((captured (and (pair? (cddr state)) (exact-integer? (caddr state)) (caddr state)))
+                            (settle-out (and (pair? (cddr state)) (pair? (cdddr state)) (symbol? (cadddr state)) (cadddr state)))
                             (settled
                              (if (eq? (car state) 'input-sequence)
                                  (append value
                                          (input-sequence-delta ctx
                                                                (assq-ref value 'window)
-                                                               captured))
+                                                               captured)
+                                         (if settle-out
+                                             `((settled . ,settle-out)
+                                               (visual-changed . ,(not (eq? settle-out 'no-change))))
+                                             '()))
                                  value)))
                        (settle-result id settled)))
                     (else

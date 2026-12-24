@@ -245,7 +245,7 @@ pub fn rows(wid: &str, socket: &Path, probe: &Json) -> Result<Json> {
         fields.push((
             "tip".into(),
             format!(
-                "For gridded capture (or zoomed crop with rect/zoom) and batched window-relative input without manual sleeps, use: mindectl call screenshot '((window . {wid}) (grid . #t))' --wait and mindectl call send-input! '((window . {wid}) (focus . #t) (steps . ((click X Y) (replace \"...\") (key \"Return\"))) (screenshot . focused) (grid . #t))' --wait (screenshot focused captures newly opened dialogs and reports focused-window/new-windows)"
+                "For gridded capture (or zoomed crop with rect/zoom) and batched window-relative input without manual sleeps, use: mindectl call screenshot '((window . {wid}) (grid . #t))' --wait and mindectl call send-input! '((window . {wid}) (focus . #t) (steps . ((click X Y) (replace \"...\") (key \"Return\"))) (wait-quiet . #t) (screenshot . focused) (grid . #t))' --wait (wait-quiet waits for repaints/dialogs to settle; screenshot focused captures newly opened dialogs and reports focused-window/new-windows/visual-changed)"
             )
             .into(),
         ));

@@ -122,12 +122,14 @@ pub enum WmCommand {
         crop: Option<[i32; 4]>,
         zoom: u32,
     },
-    /// Window-bound, paced input sequence with optional settle delay and
-    /// trailing screenshot; completion via the automation-result registry.
+    /// Window-bound, paced input sequence with optional settle delay,
+    /// adaptive quiet-settle budget, and trailing screenshot; completion via
+    /// the automation-result registry.
     InputSequence {
         window_id: u64,
         steps: Vec<InputStep>,
         settle_ms: u64,
+        wait_quiet_ms: u64,
         screenshot: Option<SequenceScreenshot>,
         token: u64,
     },

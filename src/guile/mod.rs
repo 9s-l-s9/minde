@@ -1564,9 +1564,11 @@ fn parse_input_step(
     }
 }
 
-/// `(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step]])`
+/// `(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step [wait-quiet-ms]]])`
 /// -- validates and queues a window-bound input sequence with optional trailing
-/// screenshot. `screenshot-path` may be `#f`, a path string (captures `window-id`),
+/// screenshot and optional adaptive quiet-settle (`wait-quiet-ms`: `#f` for fixed
+/// `settle-ms`, `#t` for 2500 ms max, or exact integer 150..=5000).
+/// `screenshot-path` may be `#f`, a path string (captures `window-id`),
 /// or `(focused . "/path")` (explicitly captures whichever window holds focus
 /// after settle). Passing `#f` for `window-id` runs pure preflight validation
 /// (returning `#t`, `(invalid-step index reason)`, `'destination-exists`, or `#f`)
@@ -1577,6 +1579,7 @@ unsafe extern "C" fn wm_send_input_sequence(
     settle_ms: Scm,
     screenshot_path: Scm,
     grid_step: Scm,
+    wait_quiet: Scm,
 ) -> Scm {
     let preflight_only = window_id == ffi::SCM_BOOL_F;
     let window_id = if preflight_only {
@@ -1605,6 +1608,20 @@ unsafe extern "C" fn wm_send_input_sequence(
             return from_bool(false);
         }
         Some(step as u32)
+    };
+    let wait_quiet_ms = if wait_quiet == ffi::SCM_UNDEFINED || wait_quiet == ffi::SCM_BOOL_F {
+        0u64
+    } else if wait_quiet == ffi::SCM_BOOL_T {
+        2500u64
+    } else {
+        let Some(ms) = to_i64(wait_quiet) else {
+            return from_bool(false);
+        };
+        if (150..=5000).contains(&ms) {
+            ms as u64
+        } else {
+            return from_bool(false);
+        }
     };
 
     let mut steps = Vec::new();
@@ -1682,6 +1699,7 @@ unsafe extern "C" fn wm_send_input_sequence(
         window_id,
         steps,
         settle_ms: settle_ms as u64,
+        wait_quiet_ms,
         screenshot,
         token,
     }) {
@@ -2007,9 +2025,21 @@ unsafe extern "C" fn wm_automation_status(token: Scm) -> Scm {
     };
     let op = from_symbol(crate::automation_dnd::operation_name(result.operation));
     let status = from_symbol(crate::automation_dnd::status_name(result.status));
-    match result.captured_window {
-        Some(wid) => scm_list(&[op, status, from_i64(wid as i64)]),
-        None => scm_list(&[op, status]),
+    match (result.captured_window, result.settle) {
+        (Some(wid), Some(settle)) => scm_list(&[
+            op,
+            status,
+            from_i64(wid as i64),
+            from_symbol(crate::automation_dnd::settle_name(settle)),
+        ]),
+        (None, Some(settle)) => scm_list(&[
+            op,
+            status,
+            from_bool(false),
+            from_symbol(crate::automation_dnd::settle_name(settle)),
+        ]),
+        (Some(wid), None) => scm_list(&[op, status, from_i64(wid as i64)]),
+        (None, None) => scm_list(&[op, status]),
     }
 }
 
@@ -2531,8 +2561,8 @@ fn register_primitives() {
         register_gsubr(
             "wm-send-input-sequence",
             3,
-            2,
-            gsubr!(wm_send_input_sequence, 5),
+            3,
+            gsubr!(wm_send_input_sequence, 6),
         );
         register_gsubr(
             "wm-warp-pointer-relative",
@@ -3271,11 +3301,32 @@ mod tests {
             WmCommand::InputSequence {
                 window_id: 7,
                 settle_ms: 150,
+                wait_quiet_ms: 0,
                 screenshot: Some(SequenceScreenshot {
                     grid_step: Some(50),
                     capture_focused: true,
                     ..
                 }),
+                ..
+            }
+        ));
+
+        assert_eq!(
+            eval_string("(wm-send-input-sequence #f '((click 10 20)) 200 #f #f 50)"),
+            Some(ffi::SCM_BOOL_F)
+        );
+        assert_eq!(
+            eval_string(
+                "(exact-integer? (wm-send-input-sequence 7 '((click 10 20)) 120 #f #f #t))"
+            ),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WmCommand::InputSequence {
+                window_id: 7,
+                settle_ms: 120,
+                wait_quiet_ms: 2500,
                 ..
             }
         ));

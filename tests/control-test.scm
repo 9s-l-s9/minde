@@ -1193,7 +1193,29 @@
     (check "send-input! rejects unknown step during validation"
            (code bad-step) 'invalid-step)
     (check "send-input! invalid-step reports offending 0-based index"
-           (assq-ref (details bad-step) 'step) 1)))
+           (assq-ref (details bad-step) 'step) 1))
+  ;; Adaptive wait-quiet validates range and exposes settled + visual-changed.
+  (check "send-input! rejects out-of-range wait-quiet"
+         (code (act 'send-input! '((window . 71) (focus . #t) (steps . ((click 10 20))) (wait-quiet . 50))))
+         'invalid-argument)
+  (let* ((quiet-call (act 'send-input!
+                          '((window . 71) (focus . #t) (steps . ((click 10 20))) (wait-quiet . #t))))
+         (tok (assq-ref (assq-ref quiet-call 'value) 'token)))
+    (hash-set! %automation tok '(input-sequence done #f quiet))
+    (let* ((done (action-status (assq-ref quiet-call 'request-id)))
+           (val (assq-ref done 'value)))
+      (check "send-input! wait-quiet reports settled=quiet and visual-changed=#t"
+             (list (status done) (assq-ref val 'settled) (assq-ref val 'visual-changed))
+             '(applied quiet #t))))
+  (let* ((nc-call (act 'send-input!
+                       '((window . 71) (focus . #t) (steps . ((click 10 20))) (wait-quiet . 800))))
+         (tok (assq-ref (assq-ref nc-call 'value) 'token)))
+    (hash-set! %automation tok '(input-sequence done #f no-change))
+    (let* ((done (action-status (assq-ref nc-call 'request-id)))
+           (val (assq-ref done 'value)))
+      (check "send-input! wait-quiet reports settled=no-change and visual-changed=#f"
+             (list (status done) (assq-ref val 'settled) (assq-ref val 'visual-changed))
+             '(applied no-change #f)))))
 
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))

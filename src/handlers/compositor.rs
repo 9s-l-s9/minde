@@ -169,6 +169,51 @@ impl CompositorHandler for MindeState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // Inspect pending buffer and damage before on_commit_buffer_handler
+        // drains them: ignore bufferless callback-only commits and tiny
+        // single-region blinking-caret repaints for adaptive quiet-settle.
+        let meaningful_damage = with_states(surface, |states| {
+            let mut guard = states.cached_state.get::<SurfaceAttributes>();
+            let attrs = guard.current();
+            let has_new_buffer = matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)));
+            if attrs.damage.is_empty() {
+                return has_new_buffer;
+            }
+            let mut buf_bounds: Option<(i32, i32, i32, i32)> = None;
+            let mut surf_bounds: Option<(i32, i32, i32, i32)> = None;
+            for damage in &attrs.damage {
+                let (slot, rect) = match damage {
+                    smithay::wayland::compositor::Damage::Buffer(r) => {
+                        (&mut buf_bounds, (r.loc.x, r.loc.y, r.size.w, r.size.h))
+                    }
+                    smithay::wayland::compositor::Damage::Surface(r) => {
+                        (&mut surf_bounds, (r.loc.x, r.loc.y, r.size.w, r.size.h))
+                    }
+                };
+                if rect.2 <= 0 || rect.3 <= 0 {
+                    continue;
+                }
+                let x2 = rect.0.saturating_add(rect.2);
+                let y2 = rect.1.saturating_add(rect.3);
+                *slot = Some(match *slot {
+                    Some((x1, y1, mx2, my2)) => {
+                        (x1.min(rect.0), y1.min(rect.1), mx2.max(x2), my2.max(y2))
+                    }
+                    None => (rect.0, rect.1, x2, y2),
+                });
+            }
+            match (buf_bounds, surf_bounds) {
+                (Some((x1, y1, x2, y2)), None) | (None, Some((x1, y1, x2, y2))) => {
+                    !crate::state::is_caret_only_damage_rect(
+                        x2.saturating_sub(x1),
+                        y2.saturating_sub(y1),
+                    )
+                }
+                (None, None) => has_new_buffer,
+                // Mixed coordinate spaces: treat conservatively as meaningful.
+                (Some(_), Some(_)) => true,
+            }
+        });
         on_commit_buffer_handler::<Self>(surface);
         // A synchronized child is applied by its parent's commit. It must
         // not wake a renderer while its pending state is still invisible.
@@ -226,6 +271,7 @@ impl CompositorHandler for MindeState {
         };
         if let Some(window) = &window {
             self.captured_commit(window);
+            self.note_quiet_settle_commit(window, meaningful_damage);
         }
         if outputs.is_empty()
             && let Some(window) = &window

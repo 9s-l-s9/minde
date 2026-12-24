@@ -123,16 +123,83 @@ enum SyntheticAction {
     Hover,
     // No-op pacing/settle boundary inside a structured input sequence.
     Wait,
+    // Starts activity observation for an adaptive `wait-quiet` input sequence
+    // before its first step dispatches, so fast repaints during step pacing
+    // are not missed when FinishSequence arms the quiet window.
+    BeginActivityTrack {
+        window_id: u64,
+        target_parent: Option<u64>,
+        target_pid: Option<u32>,
+    },
     // Terminal barrier for `WmCommand::InputSequence`: runs once every prior
     // step and settle delay elapsed, either completing the automation token
-    // immediately or handing it to a trailing screenshot capture.
+    // immediately, arming adaptive quiet-settle, or handing it to a trailing
+    // screenshot capture.
     FinishSequence {
         token: u64,
         window_id: u64,
         target_parent: Option<u64>,
         target_pid: Option<u32>,
+        settle_ms: u64,
+        wait_quiet_ms: u64,
         screenshot: Option<crate::guile::SequenceScreenshot>,
     },
+}
+
+/// Activity observed while an adaptive `wait-quiet` sequence is dispatching
+/// its steps, carried into `PendingQuietSettle` when `FinishSequence` runs.
+struct ActiveSequenceActivity {
+    sequence: u64,
+    window_id: u64,
+    target_parent: Option<u64>,
+    target_pid: Option<u32>,
+    saw_activity: bool,
+}
+
+/// Active compositor-native adaptive quiet-settle barrier for `send-input!`.
+struct PendingQuietSettle {
+    token: u64,
+    window_id: u64,
+    target_parent: Option<u64>,
+    target_pid: Option<u32>,
+    screenshot: Option<crate::guile::SequenceScreenshot>,
+    quiet_ms: u64,
+    deadline: std::time::Instant,
+    saw_activity: bool,
+    timer: Option<smithay::reexports::calloop::RegistrationToken>,
+}
+
+/// Returns true when a committed damage bounding box is small enough to be a
+/// blinking text cursor at 1x or 2x scale, so ambient caret blinks do not
+/// keep adaptive quiet-settle waiting indefinitely.
+pub(crate) fn is_caret_only_damage_rect(w: i32, h: i32) -> bool {
+    w > 0 && h > 0 && w <= 8 && h <= 48
+}
+
+/// Restricts adaptive quiet-settle observation to the visible target window,
+/// its transient parent/child chain, or a same-PID window that currently
+/// holds live seat keyboard focus (never inactive/hidden same-PID windows).
+#[allow(clippy::too_many_arguments)]
+fn quiet_settle_window_relevant(
+    target_id: u64,
+    target_parent: Option<u64>,
+    target_pid: Option<u32>,
+    wid: u64,
+    w_parent: Option<u64>,
+    w_pid: Option<u32>,
+    w_visible: bool,
+    live_focused: Option<u64>,
+    is_unmap: bool,
+) -> bool {
+    let active_or_closing = w_visible || is_unmap;
+    if !active_or_closing {
+        return false;
+    }
+    if wid == target_id || target_parent == Some(wid) || w_parent == Some(target_id) {
+        return true;
+    }
+    target_pid.is_some_and(|pid| w_pid == Some(pid))
+        && (live_focused == Some(wid) || (is_unmap && live_focused == Some(target_id)))
 }
 
 /// Authorizes `(screenshot . focused)` after `send-input!` against the live
@@ -531,6 +598,8 @@ pub struct MindeState {
     /// separate Scheme requests retain ordering and never interleave.
     synthetic_actions: VecDeque<QueuedSyntheticAction>,
     synthetic_timer: Option<smithay::reexports::calloop::RegistrationToken>,
+    active_sequence_activity: Option<ActiveSequenceActivity>,
+    pending_quiet_settle: Option<PendingQuietSettle>,
     next_synthetic_sequence: u64,
     takeover: Option<takeover::Takeover>,
     synthetic_keys: Vec<(u64, u32)>,
@@ -993,6 +1062,8 @@ impl MindeState {
             keyboard_layout_snapshot: None,
             synthetic_actions: VecDeque::new(),
             synthetic_timer: None,
+            active_sequence_activity: None,
+            pending_quiet_settle: None,
             next_synthetic_sequence: 0,
             takeover: None,
             synthetic_keys: Vec::new(),
@@ -1281,14 +1352,23 @@ impl MindeState {
                 crop,
                 zoom,
                 crate::automation_dnd::AutomationOperation::Screenshot,
+                None,
             ),
             WmCommand::InputSequence {
                 window_id,
                 steps,
                 settle_ms,
+                wait_quiet_ms,
                 screenshot,
                 token,
-            } => self.run_input_sequence(window_id, steps, settle_ms, screenshot, token),
+            } => self.run_input_sequence(
+                window_id,
+                steps,
+                settle_ms,
+                wait_quiet_ms,
+                screenshot,
+                token,
+            ),
             WmCommand::ReapplyInputConfig => self.reapply_input_config(),
             WmCommand::SetKeyboardLayout { spec } => self.set_keyboard_layout(spec),
             WmCommand::ConfigureOutput { name, spec } => {
@@ -1732,6 +1812,7 @@ impl MindeState {
         crop: Option<[i32; 4]>,
         zoom: u32,
         operation: crate::automation_dnd::AutomationOperation,
+        settle: Option<crate::automation_dnd::SettleOutcome>,
     ) {
         use crate::automation_dnd::{AutomationStatus, record_and_publish};
         let fail = |token| {
@@ -1813,6 +1894,7 @@ impl MindeState {
                 token,
                 operation,
                 captured_window: window_id,
+                settle,
                 grid_step,
                 grid_origin,
                 zoom,
@@ -2130,7 +2212,7 @@ impl MindeState {
                         target_window: None,
                     }),
             );
-        if self.synthetic_timer.is_none() {
+        if self.synthetic_timer.is_none() && self.pending_quiet_settle.is_none() {
             self.advance_synthetic_input();
         }
     }
@@ -2140,6 +2222,13 @@ impl MindeState {
         sequence: u64,
         status: crate::automation_dnd::AutomationStatus,
     ) {
+        if self
+            .active_sequence_activity
+            .as_ref()
+            .is_some_and(|a| a.sequence == sequence)
+        {
+            self.active_sequence_activity = None;
+        }
         for item in &self.synthetic_actions {
             if item.sequence == sequence
                 && let SyntheticAction::FinishSequence { token, .. } = item.action
@@ -2181,6 +2270,11 @@ impl MindeState {
             self.restore_unicode_keymap();
             if self.locked {
                 self.cancel_synthetic_input();
+                return;
+            }
+            // Never let later queued input overtake an active adaptive settle.
+            if self.pending_quiet_settle.is_some() {
+                self.synthetic_timer = None;
                 return;
             }
             self.check_takeover();
@@ -2346,67 +2440,59 @@ impl MindeState {
                     self.warp_pointer(pos);
                 }
                 SyntheticAction::Wait => {}
+                SyntheticAction::BeginActivityTrack {
+                    window_id,
+                    target_parent,
+                    target_pid,
+                } => {
+                    self.active_sequence_activity = Some(ActiveSequenceActivity {
+                        sequence: queued.sequence,
+                        window_id,
+                        target_parent,
+                        target_pid,
+                        saw_activity: false,
+                    });
+                }
                 SyntheticAction::FinishSequence {
                     token,
                     window_id,
                     target_parent,
                     target_pid,
+                    settle_ms,
+                    wait_quiet_ms,
                     screenshot,
-                } => match screenshot {
-                    Some(shot) => {
-                        let target = if shot.capture_focused {
-                            // Use live seat keyboard focus (never stale desktop
-                            // selection while a layer surface holds focus), and
-                            // restrict capture to the target window, its parent
-                            // (when closing a dialog), a transient child, or a
-                            // same-PID window snapshotted before unmap.
-                            let focused_id = self
-                                .keyboard_focus()
-                                .and_then(|surface| window_for_surface(&surface))
-                                .and_then(|window| self.id_for_window(&window));
-                            let effective_pid = target_pid.or_else(|| self.window_pid(window_id));
-                            let allowed = focused_id.filter(|&fid| {
-                                focused_capture_target_allowed(
-                                    window_id,
-                                    target_parent,
-                                    effective_pid,
-                                    fid,
-                                    self.window_hints(fid).and_then(|h| h.parent),
-                                    self.window_pid(fid),
-                                )
-                            });
-                            let Some(target_id) = allowed else {
-                                record_and_publish(
-                                    token,
-                                    AutomationOperation::InputSequence,
-                                    AutomationStatus::Failed,
-                                );
-                                continue;
-                            };
-                            Some(target_id)
-                        } else {
-                            // Fail closed if the target window disappeared or hid;
-                            // never silently widen capture scope to an entire output.
-                            Some(window_id)
-                        };
-                        self.queue_screenshot(
-                            shot.destination,
-                            target,
+                } => {
+                    let prior_activity = self
+                        .active_sequence_activity
+                        .take()
+                        .is_some_and(|a| a.sequence == queued.sequence && a.saw_activity);
+                    if wait_quiet_ms > 0 {
+                        self.arm_quiet_settle(
                             token,
-                            shot.grid_step,
+                            window_id,
+                            target_parent,
+                            target_pid,
+                            settle_ms,
+                            wait_quiet_ms,
+                            prior_activity,
+                            screenshot,
+                        );
+                        // Pause queue dispatch until this adaptive barrier settles.
+                        if self.pending_quiet_settle.is_some() {
+                            self.synthetic_timer = None;
+                            return;
+                        }
+                    } else {
+                        self.complete_input_sequence(
+                            token,
+                            window_id,
+                            target_parent,
+                            target_pid,
+                            screenshot,
                             None,
-                            1,
-                            AutomationOperation::InputSequence,
                         );
                     }
-                    None => {
-                        record_and_publish(
-                            token,
-                            AutomationOperation::InputSequence,
-                            AutomationStatus::Done,
-                        );
-                    }
-                },
+                }
             }
 
             let mut delay = if self.pending_unicode.is_some() {
@@ -2608,6 +2694,8 @@ impl MindeState {
     /// Cancel queued automation and balance only the presses it owns.
     pub(crate) fn cancel_synthetic_input(&mut self) {
         self.restore_unicode_keymap();
+        self.active_sequence_activity = None;
+        self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Cancelled);
         for item in self.synthetic_actions.drain(..) {
             if let SyntheticAction::FinishSequence { token, .. } = item.action {
                 crate::automation_dnd::record_and_publish(
@@ -2622,6 +2710,292 @@ impl MindeState {
         }
         self.release_synthetic_keys(None);
         self.release_pointer_buttons(|source| matches!(source, PointerButtonSource::Synthetic(_)));
+    }
+
+    fn complete_input_sequence(
+        &mut self,
+        token: u64,
+        window_id: u64,
+        target_parent: Option<u64>,
+        target_pid: Option<u32>,
+        screenshot: Option<crate::guile::SequenceScreenshot>,
+        settle: Option<crate::automation_dnd::SettleOutcome>,
+    ) {
+        use crate::automation_dnd::{
+            AutomationOperation, AutomationStatus, record_and_publish, record_and_publish_details,
+        };
+        if self.locked {
+            record_and_publish(
+                token,
+                AutomationOperation::InputSequence,
+                AutomationStatus::Cancelled,
+            );
+            return;
+        }
+        match screenshot {
+            Some(shot) => {
+                let target = if shot.capture_focused {
+                    // Use live seat keyboard focus (never stale desktop
+                    // selection while a layer surface holds focus), and
+                    // restrict capture to the target window, its parent
+                    // (when closing a dialog), a transient child, or a
+                    // same-PID window snapshotted before unmap.
+                    let focused_id = self
+                        .keyboard_focus()
+                        .and_then(|surface| window_for_surface(&surface))
+                        .and_then(|window| self.id_for_window(&window));
+                    let effective_pid = target_pid.or_else(|| self.window_pid(window_id));
+                    let allowed = focused_id.filter(|&fid| {
+                        focused_capture_target_allowed(
+                            window_id,
+                            target_parent,
+                            effective_pid,
+                            fid,
+                            self.window_hints(fid).and_then(|h| h.parent),
+                            self.window_pid(fid),
+                        )
+                    });
+                    let Some(target_id) = allowed else {
+                        record_and_publish(
+                            token,
+                            AutomationOperation::InputSequence,
+                            AutomationStatus::Failed,
+                        );
+                        return;
+                    };
+                    Some(target_id)
+                } else {
+                    // Fail closed if the target window disappeared or hid;
+                    // never silently widen capture scope to an entire output.
+                    Some(window_id)
+                };
+                self.queue_screenshot(
+                    shot.destination,
+                    target,
+                    token,
+                    shot.grid_step,
+                    None,
+                    1,
+                    AutomationOperation::InputSequence,
+                    settle,
+                );
+            }
+            None => {
+                record_and_publish_details(
+                    token,
+                    AutomationOperation::InputSequence,
+                    AutomationStatus::Done,
+                    None,
+                    settle,
+                );
+            }
+        }
+    }
+
+    fn cancel_quiet_settle(&mut self, status: crate::automation_dnd::AutomationStatus) {
+        if let Some(mut pending) = self.pending_quiet_settle.take() {
+            if let Some(timer) = pending.timer.take() {
+                self.handle.remove(timer);
+            }
+            crate::automation_dnd::record_and_publish(
+                pending.token,
+                crate::automation_dnd::AutomationOperation::InputSequence,
+                status,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arm_quiet_settle(
+        &mut self,
+        token: u64,
+        window_id: u64,
+        target_parent: Option<u64>,
+        target_pid: Option<u32>,
+        settle_ms: u64,
+        wait_quiet_ms: u64,
+        prior_activity: bool,
+        screenshot: Option<crate::guile::SequenceScreenshot>,
+    ) {
+        self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Cancelled);
+        if self.locked {
+            crate::automation_dnd::record_and_publish(
+                token,
+                crate::automation_dnd::AutomationOperation::InputSequence,
+                crate::automation_dnd::AutomationStatus::Cancelled,
+            );
+            return;
+        }
+        let quiet_ms = settle_ms.clamp(80, 1000);
+        let now = std::time::Instant::now();
+        let deadline = now + Duration::from_millis(wait_quiet_ms);
+        let initial_wait_ms = if prior_activity {
+            wait_quiet_ms.min(quiet_ms)
+        } else {
+            wait_quiet_ms.min(quiet_ms.max(450))
+        };
+        self.pending_quiet_settle = Some(PendingQuietSettle {
+            token,
+            window_id,
+            target_parent,
+            target_pid,
+            screenshot,
+            quiet_ms,
+            deadline,
+            saw_activity: prior_activity,
+            timer: None,
+        });
+        self.schedule_quiet_settle_timer(Duration::from_millis(initial_wait_ms));
+    }
+
+    fn schedule_quiet_settle_timer(&mut self, delay: Duration) {
+        let Some(pending) = self.pending_quiet_settle.as_mut() else {
+            return;
+        };
+        if let Some(old) = pending.timer.take() {
+            self.handle.remove(old);
+        }
+        let expected_token = pending.token;
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(delay);
+        match self.handle.insert_source(timer, move |_, _, state| {
+            if state
+                .pending_quiet_settle
+                .as_ref()
+                .is_some_and(|p| p.token == expected_token)
+            {
+                state.finish_quiet_settle();
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        }) {
+            Ok(reg) => {
+                if let Some(pending) = self.pending_quiet_settle.as_mut() {
+                    pending.timer = Some(reg);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to schedule quiet-settle timer");
+                self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Failed);
+            }
+        }
+    }
+
+    fn finish_quiet_settle(&mut self) {
+        let Some(mut pending) = self.pending_quiet_settle.take() else {
+            return;
+        };
+        if let Some(timer) = pending.timer.take() {
+            self.handle.remove(timer);
+        }
+        let outcome = if !pending.saw_activity {
+            crate::automation_dnd::SettleOutcome::NoChange
+        } else if std::time::Instant::now() >= pending.deadline {
+            crate::automation_dnd::SettleOutcome::Timeout
+        } else {
+            crate::automation_dnd::SettleOutcome::Quiet
+        };
+        self.complete_input_sequence(
+            pending.token,
+            pending.window_id,
+            pending.target_parent,
+            pending.target_pid,
+            pending.screenshot,
+            Some(outcome),
+        );
+        // Resume any subsequent queued input now that this barrier has completed.
+        if !self.locked
+            && self.synthetic_timer.is_none()
+            && self.pending_quiet_settle.is_none()
+            && !self.synthetic_actions.is_empty()
+        {
+            self.advance_synthetic_input();
+        }
+    }
+
+    pub(crate) fn note_quiet_settle_commit(&mut self, window: &Window, meaningful_damage: bool) {
+        if !meaningful_damage
+            || (self.pending_quiet_settle.is_none() && self.active_sequence_activity.is_none())
+        {
+            return;
+        }
+        if let Some(wid) = self.id_for_window(window) {
+            self.note_quiet_settle_window_event(wid, false);
+        }
+    }
+
+    fn note_quiet_settle_window_event(&mut self, wid: u64, is_unmap: bool) {
+        if self.locked {
+            self.active_sequence_activity = None;
+            self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Cancelled);
+            return;
+        }
+        if self.active_sequence_activity.is_none() && self.pending_quiet_settle.is_none() {
+            return;
+        }
+        let w_parent = self.window_hints(wid).and_then(|h| h.parent);
+        let w_pid = self.window_pid(wid);
+        let w_visible = self.window_geometry(wid).is_some();
+        let live_focused = self
+            .keyboard_focus()
+            .and_then(|surface| window_for_surface(&surface))
+            .and_then(|window| self.id_for_window(&window));
+
+        if let Some((target_id, target_parent, target_pid)) = self
+            .active_sequence_activity
+            .as_ref()
+            .map(|a| (a.window_id, a.target_parent, a.target_pid))
+        {
+            let effective_pid = target_pid.or_else(|| self.window_pid(target_id));
+            if quiet_settle_window_relevant(
+                target_id,
+                target_parent,
+                effective_pid,
+                wid,
+                w_parent,
+                w_pid,
+                w_visible,
+                live_focused,
+                is_unmap,
+            ) && let Some(active) = self.active_sequence_activity.as_mut()
+            {
+                active.saw_activity = true;
+            }
+        }
+
+        let Some((target_id, target_parent, target_pid)) = self
+            .pending_quiet_settle
+            .as_ref()
+            .map(|p| (p.window_id, p.target_parent, p.target_pid))
+        else {
+            return;
+        };
+        let effective_pid = target_pid.or_else(|| self.window_pid(target_id));
+        if !quiet_settle_window_relevant(
+            target_id,
+            target_parent,
+            effective_pid,
+            wid,
+            w_parent,
+            w_pid,
+            w_visible,
+            live_focused,
+            is_unmap,
+        ) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let Some((deadline, quiet_ms)) = self.pending_quiet_settle.as_mut().map(|p| {
+            p.saw_activity = true;
+            (p.deadline, p.quiet_ms)
+        }) else {
+            return;
+        };
+        if now >= deadline {
+            self.finish_quiet_settle();
+        } else {
+            let remaining = deadline.saturating_duration_since(now);
+            let next = remaining.min(Duration::from_millis(quiet_ms));
+            self.schedule_quiet_settle_timer(next);
+        }
     }
 
     fn synthetic_keymap(&mut self, lookup: Lookup) -> Option<&SyntheticLayout> {
@@ -2744,6 +3118,7 @@ impl MindeState {
         window_id: u64,
         steps: Vec<crate::guile::InputStep>,
         settle_ms: u64,
+        wait_quiet_ms: u64,
         screenshot: Option<crate::guile::SequenceScreenshot>,
         token: u64,
     ) {
@@ -2776,6 +3151,17 @@ impl MindeState {
         let target_pid = self.window_pid(window_id);
 
         let mut planned: Vec<(SyntheticAction, u64, bool)> = Vec::new();
+        if wait_quiet_ms > 0 {
+            planned.push((
+                SyntheticAction::BeginActivityTrack {
+                    window_id,
+                    target_parent,
+                    target_pid,
+                },
+                0,
+                false,
+            ));
+        }
         let mut needs_keyboard = false;
         let in_bounds = |x: i32, y: i32| x >= 0 && y >= 0 && x < ww && y < wh;
 
@@ -2992,7 +3378,7 @@ impl MindeState {
             fail();
             return;
         }
-        if settle_ms > 0 {
+        if wait_quiet_ms == 0 && settle_ms > 0 {
             planned.push((SyntheticAction::Wait, settle_ms, false));
         }
         planned.push((
@@ -3001,6 +3387,8 @@ impl MindeState {
                 window_id,
                 target_parent,
                 target_pid,
+                settle_ms,
+                wait_quiet_ms,
                 screenshot,
             },
             0,
@@ -3020,7 +3408,7 @@ impl MindeState {
                     target_window: Some(window_id),
                 }
             }));
-        if self.synthetic_timer.is_none() {
+        if self.synthetic_timer.is_none() && self.pending_quiet_settle.is_none() {
             self.advance_synthetic_input();
         }
     }
@@ -3194,6 +3582,7 @@ impl MindeState {
             .insert(id, (title.clone(), app_id.clone()));
         self.window_sources.register(id, &title, &app_id);
         self.foreign_toplevel_created(id, title, app_id);
+        self.note_quiet_settle_window_event(id, false);
         id
     }
 
@@ -3277,6 +3666,7 @@ impl MindeState {
             self.focused_window = None;
         }
         let id = self.id_for_window(window)?;
+        self.note_quiet_settle_window_event(id, true);
         self.windows.remove(&id)?;
         self.invalidate_hints(Some(id));
         self.floating_ids.remove(&id);
@@ -4479,6 +4869,92 @@ mod tests {
             3,
             Some(0),
             Some(7777)
+        ));
+    }
+
+    #[test]
+    fn caret_only_damage_filter_ignores_blinking_cursors_only() {
+        assert!(is_caret_only_damage_rect(2, 18));
+        assert!(is_caret_only_damage_rect(4, 36));
+        assert!(is_caret_only_damage_rect(8, 48));
+        assert!(!is_caret_only_damage_rect(0, 18));
+        assert!(!is_caret_only_damage_rect(16, 16));
+        assert!(!is_caret_only_damage_rect(120, 32));
+        assert!(!is_caret_only_damage_rect(4, 80));
+    }
+
+    #[test]
+    fn quiet_settle_ignores_inactive_or_hidden_same_pid_windows() {
+        // Visible target window is relevant.
+        assert!(quiet_settle_window_relevant(
+            1,
+            None,
+            Some(500),
+            1,
+            None,
+            Some(500),
+            true,
+            Some(1),
+            false
+        ));
+        // Hidden target window commit is ignored unless unmapping.
+        assert!(!quiet_settle_window_relevant(
+            1,
+            None,
+            Some(500),
+            1,
+            None,
+            Some(500),
+            false,
+            Some(1),
+            false
+        ));
+        assert!(quiet_settle_window_relevant(
+            1,
+            None,
+            Some(500),
+            1,
+            None,
+            Some(500),
+            false,
+            Some(0),
+            true
+        ));
+        // Inactive same-PID window (e.g., background browser window) is ignored.
+        assert!(!quiet_settle_window_relevant(
+            1,
+            None,
+            Some(500),
+            2,
+            None,
+            Some(500),
+            true,
+            Some(1),
+            false
+        ));
+        // Live-focused same-PID dialog is relevant.
+        assert!(quiet_settle_window_relevant(
+            1,
+            None,
+            Some(500),
+            2,
+            None,
+            Some(500),
+            true,
+            Some(2),
+            false
+        ));
+        // Direct transient child dialog is relevant when visible.
+        assert!(quiet_settle_window_relevant(
+            1,
+            None,
+            Some(500),
+            2,
+            Some(1),
+            Some(999),
+            true,
+            Some(1),
+            false
         ));
     }
 }

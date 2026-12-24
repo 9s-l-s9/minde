@@ -152,8 +152,8 @@
      "Click BUTTON COUNT times after a hover/settle motion; accepts left/middle/right symbols, 1/2/3, or evdev codes.")
     (wm-send-key "(wm-send-key mods keysym-name)"
      "Synthesize a paced key press/release with modifier mask MODS; Enter aliases Return.")
-    (wm-send-input-sequence "(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step]])"
-     "Validate and queue a window-bound input sequence with window-relative pointer coordinates, optional settle delay and optional trailing screenshot (path string, or (focused . path) to capture whichever window holds focus after settle, with optional grid overlay). Passing #f for WINDOW-ID runs pure preflight validation without allocating a token. Returns an automation token (or #t on preflight), (invalid-step index reason), destination-exists, or #f.")
+    (wm-send-input-sequence "(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step [wait-quiet]]])"
+     "Validate and queue a window-bound input sequence with window-relative pointer coordinates, optional settle delay, optional trailing screenshot (path string, or (focused . path) to capture whichever window holds focus after settle, with optional grid overlay), and optional adaptive wait-quiet (#f for fixed settle-ms, #t for 2500 ms max, or integer 150..5000 ms using settle-ms clamped to 80..1000 ms as the quiet window). Passing #f for WINDOW-ID runs pure preflight validation without allocating a token. Returns an automation token (or #t on preflight), (invalid-step index reason), destination-exists, or #f.")
     (wm-paste "(wm-paste)"
      "Send Ctrl+V to the focused surface using the synthetic key queue.")
     (wm-button-press "(wm-button-press button)"
@@ -201,7 +201,7 @@
     (wm-drop-text "(wm-drop-text x y text)"
      "Schedule a native Wayland plain-text copy drop and return its token or #f.")
     (wm-automation-status "(wm-automation-status token)"
-     "Return (OPERATION STATUS) for a recent asynchronous automation token, or #f.")))
+     "Return (OPERATION STATUS), (OPERATION STATUS CAPTURED-WINDOW), or (OPERATION STATUS CAPTURED-WINDOW-OR-#F SETTLE-OUTCOME) for a recent asynchronous automation token, or #f.")))
 
 ;; Hook events and native journal events (automation-result, window-geometry).
 ;; name, payload argument names, one-line description.

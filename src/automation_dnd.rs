@@ -67,6 +67,22 @@ pub fn status_name(status: AutomationStatus) -> &'static str {
     }
 }
 
+/// Terminal outcome of an adaptive `(wait-quiet . ...)` settle on `send-input!`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOutcome {
+    Quiet,
+    Timeout,
+    NoChange,
+}
+
+pub fn settle_name(outcome: SettleOutcome) -> &'static str {
+    match outcome {
+        SettleOutcome::Quiet => "quiet",
+        SettleOutcome::Timeout => "timeout",
+        SettleOutcome::NoChange => "no-change",
+    }
+}
+
 /// Records a terminal automation result and publishes the matching
 /// `automation-result` event line. Callable from render paths that don't
 /// have `MindeState`.
@@ -75,23 +91,24 @@ pub fn record_and_publish(
     operation: AutomationOperation,
     status: AutomationStatus,
 ) {
-    record_and_publish_with_window(token, operation, status, None);
+    record_and_publish_details(token, operation, status, None, None);
 }
 
-/// Like [`record_and_publish`], additionally storing the authoritative window
-/// ID captured by a screenshot or trailing `send-input!` capture so status
-/// polls report the exact window captured at completion time.
-pub fn record_and_publish_with_window(
+/// Records a terminal automation result with optional captured window ID and
+/// adaptive quiet-settle outcome.
+pub fn record_and_publish_details(
     token: AutomationToken,
     operation: AutomationOperation,
     status: AutomationStatus,
     captured_window: Option<u64>,
+    settle: Option<SettleOutcome>,
 ) {
     automation_results().record_and_publish(AutomationResult {
         token,
         operation,
         status,
         captured_window,
+        settle,
     });
 }
 
@@ -101,6 +118,7 @@ pub struct AutomationResult {
     pub operation: AutomationOperation,
     pub status: AutomationStatus,
     pub captured_window: Option<u64>,
+    pub settle: Option<SettleOutcome>,
 }
 
 /// Thread-safe, bounded completion history. Updating an existing token moves it
@@ -145,6 +163,7 @@ impl AutomationResults {
             operation,
             status: AutomationStatus::Pending,
             captured_window: None,
+            settle: None,
         });
         token
     }
@@ -361,6 +380,7 @@ impl AutomationDndSource {
             operation: self.operation,
             status,
             captured_window: None,
+            settle: None,
         });
     }
 }
@@ -489,6 +509,7 @@ mod tests {
                 operation: AutomationOperation::DropFiles,
                 status,
                 captured_window: None,
+                settle: None,
             });
         }
         assert!(results.get(2).is_none());

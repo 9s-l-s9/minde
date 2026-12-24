@@ -86,6 +86,7 @@ pub enum CaptureFrame {
         token: crate::automation_dnd::AutomationToken,
         operation: crate::automation_dnd::AutomationOperation,
         captured_window: Option<u64>,
+        settle: Option<crate::automation_dnd::SettleOutcome>,
         grid_step: Option<u32>,
         grid_origin: (u32, u32),
         zoom: u32,
@@ -955,13 +956,14 @@ pub(crate) fn satisfy_output_captures<R>(
                     token,
                     operation,
                     captured_window,
+                    settle,
                     grid_step,
                     grid_origin,
                     zoom,
                     scale,
                 } => {
                     use crate::automation_dnd::{
-                        AutomationStatus, record_and_publish, record_and_publish_with_window,
+                        AutomationStatus, record_and_publish, record_and_publish_details,
                     };
                     match scene.snapshot_bgra(renderer) {
                         Ok(mut pixels) => {
@@ -1025,12 +1027,17 @@ pub(crate) fn satisfy_output_captures<R>(
                                 };
                                 drop(encoder);
                                 drop(slot);
-                                record_and_publish_with_window(
+                                record_and_publish_details(
                                     token,
                                     operation,
                                     status,
                                     if status == AutomationStatus::Done {
                                         captured_window
+                                    } else {
+                                        None
+                                    },
+                                    if status == AutomationStatus::Done {
+                                        settle
                                     } else {
                                         None
                                     },
@@ -1189,6 +1196,7 @@ mod tests {
                     token: 1,
                     operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     captured_window: None,
+                    settle: None,
                     grid_step: None,
                     grid_origin: (0, 0),
                     zoom: 1,
@@ -1243,6 +1251,7 @@ mod tests {
                     token: 2,
                     operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     captured_window: None,
+                    settle: None,
                     grid_step: None,
                     grid_origin: (0, 0),
                     zoom: 1,
