@@ -75,10 +75,23 @@ pub fn record_and_publish(
     operation: AutomationOperation,
     status: AutomationStatus,
 ) {
+    record_and_publish_with_window(token, operation, status, None);
+}
+
+/// Like [`record_and_publish`], additionally storing the authoritative window
+/// ID captured by a screenshot or trailing `send-input!` capture so status
+/// polls report the exact window captured at completion time.
+pub fn record_and_publish_with_window(
+    token: AutomationToken,
+    operation: AutomationOperation,
+    status: AutomationStatus,
+    captured_window: Option<u64>,
+) {
     automation_results().record_and_publish(AutomationResult {
         token,
         operation,
         status,
+        captured_window,
     });
 }
 
@@ -87,6 +100,7 @@ pub struct AutomationResult {
     pub token: AutomationToken,
     pub operation: AutomationOperation,
     pub status: AutomationStatus,
+    pub captured_window: Option<u64>,
 }
 
 /// Thread-safe, bounded completion history. Updating an existing token moves it
@@ -130,6 +144,7 @@ impl AutomationResults {
             token,
             operation,
             status: AutomationStatus::Pending,
+            captured_window: None,
         });
         token
     }
@@ -345,6 +360,7 @@ impl AutomationDndSource {
             token: self.token,
             operation: self.operation,
             status,
+            captured_window: None,
         });
     }
 }
@@ -472,6 +488,7 @@ mod tests {
                 token,
                 operation: AutomationOperation::DropFiles,
                 status,
+                captured_window: None,
             });
         }
         assert!(results.get(2).is_none());

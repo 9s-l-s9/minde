@@ -153,7 +153,7 @@
     (wm-send-key "(wm-send-key mods keysym-name)"
      "Synthesize a paced key press/release with modifier mask MODS; Enter aliases Return.")
     (wm-send-input-sequence "(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step]])"
-     "Validate and queue a window-bound input sequence with window-relative pointer coordinates, optional settle delay and optional trailing screenshot (with optional grid overlay). Passing #f for WINDOW-ID runs pure preflight validation without allocating a token. Returns an automation token (or #t on preflight), (invalid-step . index), destination-exists, or #f.")
+     "Validate and queue a window-bound input sequence with window-relative pointer coordinates, optional settle delay and optional trailing screenshot (path string, or (focused . path) to capture whichever window holds focus after settle, with optional grid overlay). Passing #f for WINDOW-ID runs pure preflight validation without allocating a token. Returns an automation token (or #t on preflight), (invalid-step index reason), destination-exists, or #f.")
     (wm-paste "(wm-paste)"
      "Send Ctrl+V to the focused surface using the synthetic key queue.")
     (wm-button-press "(wm-button-press button)"
@@ -166,8 +166,8 @@
      "Scroll DX/DY wheel notches (1 = one wheel click) at the current pointer position; sends discrete value120 plus continuous values.")
     (wm-screenshot "(wm-screenshot path [window-id])"
      "Publish a new PNG below wm-screenshot-directory; reject symlinks, traversal and existing files. The complete file appears atomically. Untargeted capture uses the pointer output; WINDOW-ID uses its greatest-overlap output and full rectangle at that output's scale, without stitching. Offscreen targets fail asynchronously. Returns a token or #f; completion via wm-automation-status.")
-    (wm-screenshot-checked "(wm-screenshot-checked path [window-id [grid-step]])"
-     "Like wm-screenshot, but accepts #f for window-id, optional grid-step (#f, #t for 100 px, or integer 25..400) for a coordinate ruler overlay, returns destination-exists on collision, and #f for other rejections.")
+    (wm-screenshot-checked "(wm-screenshot-checked path [window-id [grid-step [rect [zoom]]]])"
+     "Like wm-screenshot, but accepts #f for window-id, optional grid-step (#f, #t for 100 px, or integer 25..400) for a coordinate ruler overlay, optional rect (x y w h) logical crop, optional zoom (1..4) nearest-neighbor upscale, returns destination-exists on collision, and #f for other rejections.")
     (wm-screenshot-directory "(wm-screenshot-directory)"
      "The absolute screenshot directory: MINDE_SCREENSHOT_DIR or the private runtime directory's minde/screenshots child. Returns #f for invalid configuration.")
     (wm-warp-pointer-relative "(wm-warp-pointer-relative dx dy)"

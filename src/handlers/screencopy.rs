@@ -85,7 +85,10 @@ pub enum CaptureFrame {
         destination: crate::screenshot::Destination,
         token: crate::automation_dnd::AutomationToken,
         operation: crate::automation_dnd::AutomationOperation,
+        captured_window: Option<u64>,
         grid_step: Option<u32>,
+        grid_origin: (u32, u32),
+        zoom: u32,
         scale: f64,
     },
 }
@@ -951,30 +954,68 @@ pub(crate) fn satisfy_output_captures<R>(
                     destination,
                     token,
                     operation,
+                    captured_window,
                     grid_step,
+                    grid_origin,
+                    zoom,
                     scale,
                 } => {
-                    use crate::automation_dnd::{AutomationStatus, record_and_publish};
+                    use crate::automation_dnd::{
+                        AutomationStatus, record_and_publish, record_and_publish_with_window,
+                    };
                     match scene.snapshot_bgra(renderer) {
                         Ok(mut pixels) => {
                             let size = capture.size;
                             let spawned = std::thread::Builder::new().name("minde-png".into()).spawn(move || {
+                                let (mut width, mut height) = (size.w as u32, size.h as u32);
+                                let effective_zoom = zoom.clamp(1, 4);
+                                let scaled_buf = if effective_zoom > 1 {
+                                    match crate::screenshot::upscale_bgra(
+                                        &pixels,
+                                        width,
+                                        height,
+                                        effective_zoom,
+                                    ) {
+                                        Some((buf, w, h)) => {
+                                            width = w;
+                                            height = h;
+                                            Some(buf)
+                                        }
+                                        None => {
+                                            record_and_publish(token, operation, AutomationStatus::Failed);
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let mut owned_buf = scaled_buf;
                                 if let Some(step) = grid_step {
-                                    crate::screenshot::overlay_grid(
-                                        std::sync::Arc::make_mut(&mut pixels).as_mut_slice(),
-                                        size.w as u32,
-                                        size.h as u32,
+                                    let buf = match owned_buf.as_mut() {
+                                        Some(buf) => buf.as_mut_slice(),
+                                        None => std::sync::Arc::make_mut(&mut pixels).as_mut_slice(),
+                                    };
+                                    crate::screenshot::overlay_grid_at(
+                                        buf,
+                                        width,
+                                        height,
                                         scale,
+                                        effective_zoom,
                                         step,
+                                        grid_origin.0,
+                                        grid_origin.1,
                                     );
                                 }
+                                let final_pixels: &[u8] = owned_buf
+                                    .as_deref()
+                                    .unwrap_or_else(|| pixels.as_slice());
                                 let slot = capture.file_slot.expect("queued file capture has an encoder");
                                 let mut encoder = slot.lock().unwrap_or_else(|e| e.into_inner());
                                 let status = match destination.write_bgra(
                                     &mut encoder,
-                                    size.w as u32,
-                                    size.h as u32,
-                                    &pixels,
+                                    width,
+                                    height,
+                                    final_pixels,
                                 ) {
                                     Ok(()) => AutomationStatus::Done,
                                     Err(err) => {
@@ -984,7 +1025,16 @@ pub(crate) fn satisfy_output_captures<R>(
                                 };
                                 drop(encoder);
                                 drop(slot);
-                                record_and_publish(token, operation, status);
+                                record_and_publish_with_window(
+                                    token,
+                                    operation,
+                                    status,
+                                    if status == AutomationStatus::Done {
+                                        captured_window
+                                    } else {
+                                        None
+                                    },
+                                );
                             });
                             if let Err(error) = spawned {
                                 tracing::warn!(%error, "wm-screenshot encoder unavailable");
@@ -1138,7 +1188,10 @@ mod tests {
                     destination: destination.clone(),
                     token: 1,
                     operation: crate::automation_dnd::AutomationOperation::Screenshot,
+                    captured_window: None,
                     grid_step: None,
+                    grid_origin: (0, 0),
+                    zoom: 1,
                     scale: 1.0,
                 },
                 draw_cursor,
@@ -1189,7 +1242,10 @@ mod tests {
                     destination: destination.clone(),
                     token: 2,
                     operation: crate::automation_dnd::AutomationOperation::Screenshot,
+                    captured_window: None,
                     grid_step: None,
+                    grid_origin: (0, 0),
+                    zoom: 1,
                     scale: 1.0,
                 },
                 true,

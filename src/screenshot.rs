@@ -228,15 +228,84 @@ impl Destination {
     }
 }
 
+/// Nearest-neighbor integer upscaling (`zoom` in 2..=4) for zoomed screenshot
+/// lenses so UI text and pixel edges stay crisp without interpolation blur.
+/// Returns `None` if dimensions overflow or exceed the 8192 px ceiling.
+pub(crate) fn upscale_bgra(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    zoom: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if zoom <= 1 {
+        return Some((pixels.to_vec(), width, height));
+    }
+    if zoom > 4 || width == 0 || height == 0 {
+        return None;
+    }
+    let out_w = width.checked_mul(zoom)?;
+    let out_h = height.checked_mul(zoom)?;
+    if out_w > 8192 || out_h > 8192 {
+        return None;
+    }
+    let in_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if pixels.len() < in_len {
+        return None;
+    }
+    let out_len = (out_w as usize)
+        .checked_mul(out_h as usize)?
+        .checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+    let z = zoom as usize;
+    let w = width as usize;
+    let ow = out_w as usize;
+    for y in 0..height as usize {
+        let src_row = &pixels[y * w * 4..(y + 1) * w * 4];
+        let mut expanded = vec![0u8; ow * 4];
+        for x in 0..w {
+            let px = &src_row[x * 4..x * 4 + 4];
+            for dx in 0..z {
+                let dst = (x * z + dx) * 4;
+                expanded[dst..dst + 4].copy_from_slice(px);
+            }
+        }
+        for dy in 0..z {
+            let dst_off = (y * z + dy) * ow * 4;
+            out[dst_off..dst_off + ow * 4].copy_from_slice(&expanded);
+        }
+    }
+    Some((out, out_w, out_h))
+}
+
 /// Draws a non-destructive logical-pixel coordinate grid and numeric axis
 /// labels onto a BGRA8 screenshot copy. Runs on the PNG worker thread so live
 /// compositor rendering is unaffected.
+#[cfg(test)]
 pub(crate) fn overlay_grid(
     pixels: &mut [u8],
     width: u32,
     height: u32,
     scale: f64,
     step_logical: u32,
+) {
+    overlay_grid_at(pixels, width, height, scale, 1, step_logical, 0, 0);
+}
+
+/// Like [`overlay_grid`], but labels lines in window-relative logical
+/// coordinates offset by `(origin_x, origin_y)` for cropped zoomed lenses,
+/// locking grid coordinates to the upscaled source pixel grid (`round(delta * scale) * zoom`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn overlay_grid_at(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    scale: f64,
+    zoom: u32,
+    step_logical: u32,
+    origin_x: u32,
+    origin_y: u32,
 ) {
     const DIGITS: [[u8; 7]; 10] = [
         [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e], // 0
@@ -303,11 +372,18 @@ pub(crate) fn overlay_grid(
         }
     };
 
-    let max_lx = (width as f64 / scale).ceil() as u32;
-    let max_ly = (height as f64 / scale).ceil() as u32;
-    let mut lx = step_logical;
+    let zoom = zoom.max(1) as usize;
+    let effective_scale = scale * zoom as f64;
+    let max_lx = origin_x.saturating_add((width as f64 / effective_scale).ceil() as u32);
+    let max_ly = origin_y.saturating_add((height as f64 / effective_scale).ceil() as u32);
+    let first_x = origin_x
+        .checked_div(step_logical)
+        .and_then(|q| q.checked_add(1))
+        .and_then(|q| q.checked_mul(step_logical))
+        .unwrap_or(u32::MAX);
+    let mut lx = first_x;
     while lx < max_lx {
-        let px = ((lx as f64) * scale).round() as usize;
+        let px = ((((lx - origin_x) as f64) * scale).round() as usize).saturating_mul(zoom);
         if px < w {
             for y in 0..h {
                 blend(pixels, px, y, 0, 0, 0, 95);
@@ -319,9 +395,14 @@ pub(crate) fn overlay_grid(
         }
         lx = lx.saturating_add(step_logical);
     }
-    let mut ly = step_logical;
+    let first_y = origin_y
+        .checked_div(step_logical)
+        .and_then(|q| q.checked_add(1))
+        .and_then(|q| q.checked_mul(step_logical))
+        .unwrap_or(u32::MAX);
+    let mut ly = first_y;
     while ly < max_ly {
-        let py = ((ly as f64) * scale).round() as usize;
+        let py = ((((ly - origin_y) as f64) * scale).round() as usize).saturating_mul(zoom);
         if py < h {
             for x in 0..w {
                 blend(pixels, x, py, 0, 0, 0, 95);
@@ -526,5 +607,30 @@ mod tests {
                 "background pixel away from grid line should stay untouched at scale={scale}"
             );
         }
+
+        // Cropped zoomed lens: 2x upscale preserves exact pixels and offsets grid lines.
+        let src = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let (up, uw, uh) = upscale_bgra(&src, 2, 2, 2).unwrap();
+        assert_eq!((uw, uh), (4, 4));
+        assert_eq!(&up[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&up[4..8], &[10, 20, 30, 255]);
+        assert_eq!(&up[(3 * 4 + 3) * 4..(3 * 4 + 4) * 4], &[100, 110, 120, 255]);
+        assert!(upscale_bgra(&src, 2, 2, 5).is_none());
+
+        let mut crop = vec![240u8; 200 * 120 * 4];
+        // Origin at x=800, y=120 with step=50 at 1x scale, 2x zoom: first vertical
+        // line is logical x=850 -> offset 50 * 2 = 100 physical px.
+        overlay_grid_at(&mut crop, 200, 120, 1.0, 2, 50, 800, 120);
+        assert!(crop[(20 * 200 + 100) * 4] < 200);
+        // First horizontal line is logical y=150 -> offset 30 * 2 = 60 physical px.
+        assert!(crop[(60 * 200 + 20) * 4] < 200);
+
+        // Fractional scale (1.25x) + zoom 4 tracks source column round(50 * 1.25) * 4 = 252.
+        let mut frac = vec![240u8; 400 * 120 * 4];
+        overlay_grid_at(&mut frac, 400, 120, 1.25, 4, 50, 0, 0);
+        assert!(frac[(20 * 400 + 252) * 4] < 200);
+        assert_eq!(frac[(20 * 400 + 250) * 4], 240);
     }
 }

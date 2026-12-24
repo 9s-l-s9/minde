@@ -1251,11 +1251,15 @@ impl MindeState {
                 window_id,
                 token,
                 grid_step,
+                crop,
+                zoom,
             } => self.queue_screenshot(
                 destination,
                 window_id,
                 token,
                 grid_step,
+                crop,
+                zoom,
                 crate::automation_dnd::AutomationOperation::Screenshot,
             ),
             WmCommand::InputSequence {
@@ -1698,18 +1702,24 @@ impl MindeState {
     /// the full rectangle of `window_id` using that window's output. A window
     /// spanning outputs uses the scene/scale of its largest intersection.
     /// Completion lands in the automation-result registry after writing PNG.
+    #[allow(clippy::too_many_arguments)]
     fn queue_screenshot(
         &mut self,
         destination: crate::screenshot::Destination,
         window_id: Option<u64>,
         token: u64,
         grid_step: Option<u32>,
+        crop: Option<[i32; 4]>,
+        zoom: u32,
         operation: crate::automation_dnd::AutomationOperation,
     ) {
         use crate::automation_dnd::{AutomationStatus, record_and_publish};
         let fail = |token| {
             record_and_publish(token, operation, AutomationStatus::Failed);
         };
+        if !(1..=4).contains(&zoom) {
+            return fail(token);
+        }
         let window_rect = match window_id {
             Some(id) => {
                 let Some(window) = self.window_by_id(id) else {
@@ -1740,9 +1750,28 @@ impl MindeState {
         if !self.capture_output_available(&output) {
             return fail(token);
         }
-        let (origin, logical_size) = match window_rect {
+        let (base_origin, base_size) = match window_rect {
             None => (Point::from((0, 0)), output_geo.size),
             Some(rect) => (rect.loc - output_geo.loc, rect.size),
+        };
+        let (origin, logical_size, grid_origin) = match crop {
+            None => (base_origin, base_size, (0u32, 0u32)),
+            Some([rx, ry, rw, rh]) => {
+                if rx < 0
+                    || ry < 0
+                    || rw <= 0
+                    || rh <= 0
+                    || rx.saturating_add(rw) > base_size.w
+                    || ry.saturating_add(rh) > base_size.h
+                {
+                    return fail(token);
+                }
+                (
+                    Point::from((base_origin.x + rx, base_origin.y + ry)),
+                    smithay::utils::Size::from((rw, rh)),
+                    (rx as u32, ry as u32),
+                )
+            }
         };
         let scale = output.current_scale().fractional_scale();
         let size: smithay::utils::Size<i32, smithay::utils::Physical> = (
@@ -1750,7 +1779,11 @@ impl MindeState {
             (logical_size.h as f64 * scale).round() as i32,
         )
             .into();
-        if size.w <= 0 || size.h <= 0 {
+        if size.w <= 0
+            || size.h <= 0
+            || (size.w as u64).saturating_mul(u64::from(zoom)) > 8192
+            || (size.h as u64).saturating_mul(u64::from(zoom)) > 8192
+        {
             return fail(token);
         }
         self.enqueue_capture(crate::handlers::screencopy::PendingCapture::new(
@@ -1759,7 +1792,10 @@ impl MindeState {
                 destination,
                 token,
                 operation,
+                captured_window: window_id,
                 grid_step,
+                grid_origin,
+                zoom,
                 scale,
             },
             false,
@@ -2296,13 +2332,44 @@ impl MindeState {
                     screenshot,
                 } => match screenshot {
                     Some(shot) => {
-                        // Fail closed if the target window disappeared or hid;
-                        // never silently widen capture scope to an entire output.
+                        let target = if shot.capture_focused {
+                            // Use live seat keyboard focus (never stale desktop
+                            // selection while a layer surface holds focus), and
+                            // restrict capture to the target window itself or a
+                            // verified transient/same-PID child dialog.
+                            let focused_id = self
+                                .keyboard_focus()
+                                .and_then(|surface| window_for_surface(&surface))
+                                .and_then(|window| self.id_for_window(&window));
+                            let allowed = focused_id.filter(|&fid| {
+                                fid == window_id
+                                    || self.window_hints(fid).and_then(|h| h.parent)
+                                        == Some(window_id)
+                                    || self
+                                        .window_pid(window_id)
+                                        .is_some_and(|pid| self.window_pid(fid) == Some(pid))
+                            });
+                            let Some(target_id) = allowed else {
+                                record_and_publish(
+                                    token,
+                                    AutomationOperation::InputSequence,
+                                    AutomationStatus::Failed,
+                                );
+                                continue;
+                            };
+                            Some(target_id)
+                        } else {
+                            // Fail closed if the target window disappeared or hid;
+                            // never silently widen capture scope to an entire output.
+                            Some(window_id)
+                        };
                         self.queue_screenshot(
                             shot.destination,
-                            Some(window_id),
+                            target,
                             token,
                             shot.grid_step,
+                            None,
+                            1,
                             AutomationOperation::InputSequence,
                         );
                     }

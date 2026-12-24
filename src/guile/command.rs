@@ -119,6 +119,8 @@ pub enum WmCommand {
         window_id: Option<u64>,
         token: u64,
         grid_step: Option<u32>,
+        crop: Option<[i32; 4]>,
+        zoom: u32,
     },
     /// Window-bound, paced input sequence with optional settle delay and
     /// trailing screenshot; completion via the automation-result registry.
@@ -218,6 +220,9 @@ pub enum InputStep {
 pub struct SequenceScreenshot {
     pub destination: crate::screenshot::Destination,
     pub grid_step: Option<u32>,
+    /// When true, capture whichever window holds focus after settle (e.g., a
+    /// newly opened file dialog) instead of the original target window.
+    pub capture_focused: bool,
 }
 
 /// Which XKB layout group `wm-set-keyboard-layout!` should activate.

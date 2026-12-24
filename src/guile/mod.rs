@@ -1107,10 +1107,36 @@ enum ScreenshotReject {
     Rejected,
 }
 
+fn parse_crop_rect(value: Scm) -> Result<Option<[i32; 4]>, ScreenshotReject> {
+    if value == ffi::SCM_UNDEFINED || value == ffi::SCM_BOOL_F {
+        return Ok(None);
+    }
+    let mut cur = value;
+    let mut nums = [0i32; 4];
+    for slot in &mut nums {
+        if !to_bool(unsafe { ffi::scm_pair_p(cur) }) {
+            return Err(ScreenshotReject::Rejected);
+        }
+        let item = unsafe { ffi::scm_car(cur) };
+        *slot = to_i32(item).ok_or(ScreenshotReject::Rejected)?;
+        cur = unsafe { ffi::scm_cdr(cur) };
+    }
+    if !to_bool(unsafe { ffi::scm_null_p(cur) }) {
+        return Err(ScreenshotReject::Rejected);
+    }
+    let [x, y, w, h] = nums;
+    if x < 0 || y < 0 || w <= 0 || h <= 0 || x > 32768 || y > 32768 || w > 8192 || h > 8192 {
+        return Err(ScreenshotReject::Rejected);
+    }
+    Ok(Some(nums))
+}
+
 unsafe fn queue_screenshot(
     path: Scm,
     window_id: Scm,
     grid_step: Scm,
+    rect: Scm,
+    zoom: Scm,
 ) -> Result<i64, ScreenshotReject> {
     let window_id = if window_id == ffi::SCM_UNDEFINED || window_id == ffi::SCM_BOOL_F {
         None
@@ -1127,6 +1153,16 @@ unsafe fn queue_screenshot(
             return Err(ScreenshotReject::Rejected);
         }
         Some(step as u32)
+    };
+    let crop = parse_crop_rect(rect)?;
+    let zoom = if zoom == ffi::SCM_UNDEFINED || zoom == ffi::SCM_BOOL_F {
+        1u32
+    } else {
+        let z = to_i64(zoom).ok_or(ScreenshotReject::Rejected)?;
+        if !(1..=4).contains(&z) {
+            return Err(ScreenshotReject::Rejected);
+        }
+        z as u32
     };
     let path = to_string_lossy(path).ok_or(ScreenshotReject::Rejected)?;
     if !path.starts_with('/') || path.contains('\0') {
@@ -1152,6 +1188,8 @@ unsafe fn queue_screenshot(
         window_id,
         token,
         grid_step,
+        crop,
+        zoom,
     }) {
         Ok(token as i64)
     } else {
@@ -1170,20 +1208,36 @@ unsafe extern "C" fn wm_screenshot(path: Scm, window_id: Scm) -> Scm {
     if window_id == ffi::SCM_BOOL_F {
         return from_bool(false);
     }
-    match unsafe { queue_screenshot(path, window_id, ffi::SCM_UNDEFINED) } {
+    match unsafe {
+        queue_screenshot(
+            path,
+            window_id,
+            ffi::SCM_UNDEFINED,
+            ffi::SCM_UNDEFINED,
+            ffi::SCM_UNDEFINED,
+        )
+    } {
         Ok(token) => from_i64(token),
         Err(_) => from_bool(false),
     }
 }
 
-/// `(wm-screenshot-checked path [window-id [grid-step]])` -- like
+/// `(wm-screenshot-checked path [window-id [grid-step [rect [zoom]]]])` -- like
 /// `wm-screenshot`, but accepts `#f` for `window-id` (pointer output),
 /// optional `grid-step` (`#f`, `#t` for 100 logical px, or integer 25..=400),
-/// returns the symbol `destination-exists` when a file, directory or symlink
-/// already occupies PATH below `wm-screenshot-directory`, and `#f` for other
+/// optional `rect` (`(x y w h)` logical crop inside the captured window or
+/// output), optional `zoom` (`1..=4` nearest-neighbor upscale), returns the
+/// symbol `destination-exists` when a file, directory or symlink already
+/// occupies PATH below `wm-screenshot-directory`, and `#f` for other
 /// rejections.
-unsafe extern "C" fn wm_screenshot_checked(path: Scm, window_id: Scm, grid_step: Scm) -> Scm {
-    match unsafe { queue_screenshot(path, window_id, grid_step) } {
+unsafe extern "C" fn wm_screenshot_checked(
+    path: Scm,
+    window_id: Scm,
+    grid_step: Scm,
+    rect: Scm,
+    zoom: Scm,
+) -> Scm {
+    match unsafe { queue_screenshot(path, window_id, grid_step, rect, zoom) } {
         Ok(token) => from_i64(token),
         Err(ScreenshotReject::DestinationExists) => from_symbol("destination-exists"),
         Err(ScreenshotReject::Rejected) => from_bool(false),
@@ -1310,185 +1364,213 @@ fn parse_input_step(
     mut list: Scm,
     total_sleep_ms: &mut u64,
     total_chars: &mut usize,
-) -> Option<InputStep> {
+) -> Result<InputStep, &'static str> {
     let mut items = Vec::new();
     while to_bool(unsafe { ffi::scm_pair_p(list) }) {
         if items.len() >= 8 {
-            return None;
+            return Err("step has too many arguments");
         }
         items.push(unsafe { ffi::scm_car(list) });
         list = unsafe { ffi::scm_cdr(list) };
     }
     if !to_bool(unsafe { ffi::scm_null_p(list) }) || items.is_empty() {
-        return None;
+        return Err("each step must be a non-empty proper list");
     }
     if !to_bool(unsafe { ffi::scm_symbol_p(items[0]) }) {
-        return None;
+        return Err("step kind must be a symbol");
     }
-    let kind = to_string_lossy(unsafe { ffi::scm_symbol_to_string(items[0]) })?;
+    let kind = to_string_lossy(unsafe { ffi::scm_symbol_to_string(items[0]) })
+        .ok_or("invalid step symbol")?;
     let args = &items[1..];
+    const BAD_COORD: &str = "coordinates must be exact integers in -10000..=10000";
+    const BAD_BUTTON: &str = "button must be left/middle/right or 1/2/3";
     match kind.as_str() {
         "move" => {
             let [x, y] = args else {
-                return None;
+                return Err("move expects (move x y)");
             };
-            Some(InputStep::Move {
-                x: bounded_coord(*x)?,
-                y: bounded_coord(*y)?,
+            Ok(InputStep::Move {
+                x: bounded_coord(*x).ok_or(BAD_COORD)?,
+                y: bounded_coord(*y).ok_or(BAD_COORD)?,
             })
         }
         "click" => match args {
-            [] => Some(InputStep::Click {
+            [] => Ok(InputStep::Click {
                 x: None,
                 y: None,
                 button: 1,
                 count: 1,
             }),
-            [x, y] => Some(InputStep::Click {
-                x: Some(bounded_coord(*x)?),
-                y: Some(bounded_coord(*y)?),
+            [x, y] => Ok(InputStep::Click {
+                x: Some(bounded_coord(*x).ok_or(BAD_COORD)?),
+                y: Some(bounded_coord(*y).ok_or(BAD_COORD)?),
                 button: 1,
                 count: 1,
             }),
-            [x, y, button] => Some(InputStep::Click {
-                x: Some(bounded_coord(*x)?),
-                y: Some(bounded_coord(*y)?),
-                button: button_number(*button)?,
+            [x, y, button] => Ok(InputStep::Click {
+                x: Some(bounded_coord(*x).ok_or(BAD_COORD)?),
+                y: Some(bounded_coord(*y).ok_or(BAD_COORD)?),
+                button: button_number(*button).ok_or(BAD_BUTTON)?,
                 count: 1,
             }),
             [x, y, button, count] => {
-                let count = to_i64(*count)?;
+                let count = to_i64(*count).ok_or("click count must be an exact integer 1..=32")?;
                 if !(1..=32).contains(&count) {
-                    return None;
+                    return Err("click count must be in 1..=32");
                 }
-                Some(InputStep::Click {
-                    x: Some(bounded_coord(*x)?),
-                    y: Some(bounded_coord(*y)?),
-                    button: button_number(*button)?,
+                Ok(InputStep::Click {
+                    x: Some(bounded_coord(*x).ok_or(BAD_COORD)?),
+                    y: Some(bounded_coord(*y).ok_or(BAD_COORD)?),
+                    button: button_number(*button).ok_or(BAD_BUTTON)?,
                     count: count as u32,
                 })
             }
-            _ => None,
+            _ => Err("click expects (click [x y [button [count]]])"),
         },
         "double-click" => {
             let [x, y] = args else {
-                return None;
+                return Err("double-click expects (double-click x y)");
             };
-            Some(InputStep::Click {
-                x: Some(bounded_coord(*x)?),
-                y: Some(bounded_coord(*y)?),
+            Ok(InputStep::Click {
+                x: Some(bounded_coord(*x).ok_or(BAD_COORD)?),
+                y: Some(bounded_coord(*y).ok_or(BAD_COORD)?),
                 button: 1,
                 count: 2,
             })
         }
         "right-click" => {
             let [x, y] = args else {
-                return None;
+                return Err("right-click expects (right-click x y)");
             };
-            Some(InputStep::Click {
-                x: Some(bounded_coord(*x)?),
-                y: Some(bounded_coord(*y)?),
+            Ok(InputStep::Click {
+                x: Some(bounded_coord(*x).ok_or(BAD_COORD)?),
+                y: Some(bounded_coord(*y).ok_or(BAD_COORD)?),
                 button: 3,
                 count: 1,
             })
         }
         "drag" => match args {
-            [x1, y1, x2, y2] => Some(InputStep::Drag {
-                x1: bounded_coord(*x1)?,
-                y1: bounded_coord(*y1)?,
-                x2: bounded_coord(*x2)?,
-                y2: bounded_coord(*y2)?,
+            [x1, y1, x2, y2] => Ok(InputStep::Drag {
+                x1: bounded_coord(*x1).ok_or(BAD_COORD)?,
+                y1: bounded_coord(*y1).ok_or(BAD_COORD)?,
+                x2: bounded_coord(*x2).ok_or(BAD_COORD)?,
+                y2: bounded_coord(*y2).ok_or(BAD_COORD)?,
                 steps: 10,
             }),
             [x1, y1, x2, y2, steps] => {
-                let steps = to_i64(*steps)?;
+                let steps = to_i64(*steps).ok_or("drag steps must be an exact integer 1..=200")?;
                 if !(1..=200).contains(&steps) {
-                    return None;
+                    return Err("drag steps must be in 1..=200");
                 }
-                Some(InputStep::Drag {
-                    x1: bounded_coord(*x1)?,
-                    y1: bounded_coord(*y1)?,
-                    x2: bounded_coord(*x2)?,
-                    y2: bounded_coord(*y2)?,
+                Ok(InputStep::Drag {
+                    x1: bounded_coord(*x1).ok_or(BAD_COORD)?,
+                    y1: bounded_coord(*y1).ok_or(BAD_COORD)?,
+                    x2: bounded_coord(*x2).ok_or(BAD_COORD)?,
+                    y2: bounded_coord(*y2).ok_or(BAD_COORD)?,
                     steps: steps as u32,
                 })
             }
-            _ => None,
+            _ => Err("drag expects (drag x1 y1 x2 y2 [steps])"),
         },
         "key" => {
             let [chord] = args else {
-                return None;
+                return Err("key expects (key \"chord\")");
             };
-            let chord = to_string_lossy(*chord)?;
-            let (mods, keysym) = parse_chord(&chord)?;
-            Some(InputStep::Key { mods, keysym })
+            let chord = to_string_lossy(*chord).ok_or("key chord must be a string")?;
+            let (mods, keysym) = parse_chord(&chord).ok_or(
+                "unknown key chord or keysym (examples: \"Return\", \"Escape\", \"ctrl+a\")",
+            )?;
+            Ok(InputStep::Key { mods, keysym })
         }
         "type" | "replace" => {
             let (text, delay_ms) = match args {
-                [text] => (to_string_lossy(*text)?, 10u64),
+                [text] => (
+                    to_string_lossy(*text).ok_or("type/replace text must be a string")?,
+                    10u64,
+                ),
                 [text, delay] => {
-                    let delay = to_i64(*delay)?;
+                    let delay =
+                        to_i64(*delay).ok_or("type/replace delay must be an integer 0..=250")?;
                     if !(0..=250).contains(&delay) {
-                        return None;
+                        return Err("type/replace delay must be in 0..=250 ms");
                     }
-                    (to_string_lossy(*text)?, delay as u64)
+                    (
+                        to_string_lossy(*text).ok_or("type/replace text must be a string")?,
+                        delay as u64,
+                    )
                 }
-                _ => return None,
+                _ => return Err("type/replace expects (type \"text\" [delay-ms])"),
             };
             if text.contains('\0') {
-                return None;
+                return Err("type/replace text cannot contain NUL bytes");
             }
-            *total_chars = total_chars.checked_add(text.chars().count())?;
+            *total_chars = total_chars
+                .checked_add(text.chars().count())
+                .ok_or("typed text length overflow")?;
             if *total_chars > 4096 {
-                return None;
+                return Err("total typed characters across steps must be <= 4096");
             }
             if kind == "type" {
-                Some(InputStep::Type { text, delay_ms })
+                Ok(InputStep::Type { text, delay_ms })
             } else {
-                Some(InputStep::Replace { text, delay_ms })
+                Ok(InputStep::Replace { text, delay_ms })
             }
         }
-        "paste" => args.is_empty().then_some(InputStep::Paste),
-        "scroll" => match args {
-            [dx, dy] => Some(InputStep::Scroll {
-                x: None,
-                y: None,
-                dx: bounded_scroll(*dx)?,
-                dy: bounded_scroll(*dy)?,
-            }),
-            [x, y, dx, dy] => Some(InputStep::Scroll {
-                x: Some(bounded_coord(*x)?),
-                y: Some(bounded_coord(*y)?),
-                dx: bounded_scroll(*dx)?,
-                dy: bounded_scroll(*dy)?,
-            }),
-            _ => None,
-        },
+        "paste" => {
+            if args.is_empty() {
+                Ok(InputStep::Paste)
+            } else {
+                Err("paste expects (paste) with no arguments")
+            }
+        }
+        "scroll" => {
+            const BAD_SCROLL: &str =
+                "scroll dx/dy must be wheel notches in -100..=100 (1 notch ~= 15 px, not pixels)";
+            match args {
+                [dx, dy] => Ok(InputStep::Scroll {
+                    x: None,
+                    y: None,
+                    dx: bounded_scroll(*dx).ok_or(BAD_SCROLL)?,
+                    dy: bounded_scroll(*dy).ok_or(BAD_SCROLL)?,
+                }),
+                [x, y, dx, dy] => Ok(InputStep::Scroll {
+                    x: Some(bounded_coord(*x).ok_or(BAD_COORD)?),
+                    y: Some(bounded_coord(*y).ok_or(BAD_COORD)?),
+                    dx: bounded_scroll(*dx).ok_or(BAD_SCROLL)?,
+                    dy: bounded_scroll(*dy).ok_or(BAD_SCROLL)?,
+                }),
+                _ => Err("scroll expects (scroll dx dy) or (scroll x y dx dy)"),
+            }
+        }
         "sleep" => {
             let [ms] = args else {
-                return None;
+                return Err("sleep expects (sleep ms)");
             };
-            let ms = to_i64(*ms)?;
+            let ms = to_i64(*ms).ok_or("sleep duration must be an exact integer 0..=2000")?;
             if !(0..=2000).contains(&ms) {
-                return None;
+                return Err("sleep duration must be in 0..=2000 ms");
             }
-            *total_sleep_ms = total_sleep_ms.checked_add(ms as u64)?;
+            *total_sleep_ms = total_sleep_ms
+                .checked_add(ms as u64)
+                .ok_or("total sleep duration overflow")?;
             if *total_sleep_ms > 10_000 {
-                return None;
+                return Err("total sleep across steps must be <= 10000 ms");
             }
-            Some(InputStep::Sleep { ms: ms as u64 })
+            Ok(InputStep::Sleep { ms: ms as u64 })
         }
-        _ => None,
+        _ => Err(
+            "unknown step kind (expected move, click, double-click, right-click, drag, key, type, replace, paste, scroll, or sleep)",
+        ),
     }
 }
 
 /// `(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step]])`
 /// -- validates and queues a window-bound input sequence with optional trailing
-/// screenshot. Passing `#f` for `window-id` runs pure preflight validation
-/// (returning `#t`, `(invalid-step . index)`, `'destination-exists`, or `#f`)
-/// without allocating a token or queueing any command. Otherwise returns an
-/// automation token, `(invalid-step . index)` when step INDEX fails validation,
-/// `'destination-exists` on screenshot collision, or `#f` for other rejections.
+/// screenshot. `screenshot-path` may be `#f`, a path string (captures `window-id`),
+/// or `(focused . "/path")` (explicitly captures whichever window holds focus
+/// after settle). Passing `#f` for `window-id` runs pure preflight validation
+/// (returning `#t`, `(invalid-step index reason)`, `'destination-exists`, or `#f`)
+/// without allocating a token or queueing any command.
 unsafe extern "C" fn wm_send_input_sequence(
     window_id: Scm,
     steps_scm: Scm,
@@ -1536,11 +1618,13 @@ unsafe extern "C" fn wm_send_input_sequence(
         }
         let item = unsafe { ffi::scm_car(cur) };
         match parse_input_step(item, &mut total_sleep_ms, &mut total_chars) {
-            Some(parsed) => steps.push(parsed),
-            None => {
-                return unsafe {
-                    ffi::scm_cons(from_symbol("invalid-step"), from_i64(index as i64))
-                };
+            Ok(parsed) => steps.push(parsed),
+            Err(reason) => {
+                return scm_list(&[
+                    from_symbol("invalid-step"),
+                    from_i64(index as i64),
+                    from_str(reason),
+                ]);
             }
         }
         cur = unsafe { ffi::scm_cdr(cur) };
@@ -1554,7 +1638,19 @@ unsafe extern "C" fn wm_send_input_sequence(
     {
         None
     } else {
-        let Some(path) = to_string_lossy(screenshot_path) else {
+        let (capture_focused, path_scm) = if to_bool(unsafe { ffi::scm_pair_p(screenshot_path) }) {
+            let tag = unsafe { ffi::scm_car(screenshot_path) };
+            if !to_bool(unsafe { ffi::scm_symbol_p(tag) })
+                || to_string_lossy(unsafe { ffi::scm_symbol_to_string(tag) }).as_deref()
+                    != Some("focused")
+            {
+                return from_bool(false);
+            }
+            (true, unsafe { ffi::scm_cdr(screenshot_path) })
+        } else {
+            (false, screenshot_path)
+        };
+        let Some(path) = to_string_lossy(path_scm) else {
             return from_bool(false);
         };
         if !path.starts_with('/') || path.contains('\0') {
@@ -1564,6 +1660,7 @@ unsafe extern "C" fn wm_send_input_sequence(
             Ok(destination) => Some(SequenceScreenshot {
                 destination,
                 grid_step,
+                capture_focused,
             }),
             Err(crate::screenshot::PrepareError::DestinationExists) => {
                 return from_symbol("destination-exists");
@@ -1908,10 +2005,12 @@ unsafe extern "C" fn wm_automation_status(token: Scm) -> Scm {
     let Some(result) = crate::automation_dnd::automation_results().get(token as u64) else {
         return from_bool(false);
     };
-    scm_list(&[
-        from_symbol(crate::automation_dnd::operation_name(result.operation)),
-        from_symbol(crate::automation_dnd::status_name(result.status)),
-    ])
+    let op = from_symbol(crate::automation_dnd::operation_name(result.operation));
+    let status = from_symbol(crate::automation_dnd::status_name(result.status));
+    match result.captured_window {
+        Some(wid) => scm_list(&[op, status, from_i64(wid as i64)]),
+        None => scm_list(&[op, status]),
+    }
 }
 
 unsafe extern "C" fn wm_request_paste() -> Scm {
@@ -2446,8 +2545,8 @@ fn register_primitives() {
         register_gsubr(
             "wm-screenshot-checked",
             1,
-            2,
-            gsubr!(wm_screenshot_checked, 3),
+            4,
+            gsubr!(wm_screenshot_checked, 5),
         );
         register_gsubr(
             "wm-screenshot-directory",
@@ -3120,7 +3219,13 @@ mod tests {
         );
         assert_eq!(
             eval_string(
-                "(equal? (wm-send-input-sequence #f '((click 10 20) (key \"ctrl+bogus_xyz\")) 200) '(invalid-step . 1))"
+                "(let ((r (wm-send-input-sequence #f '((click 10 20) (key \"ctrl+bogus_xyz\")) 200))) (and (list? r) (eq? (car r) 'invalid-step) (= (cadr r) 1) (string? (caddr r))))"
+            ),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert_eq!(
+            eval_string(
+                "(let ((r (wm-send-input-sequence #f '((scroll 0 1500)) 200))) (and (list? r) (eq? (car r) 'invalid-step) (= (cadr r) 0) (string-contains (caddr r) \"wheel notches\") #t))"
             ),
             Some(ffi::SCM_BOOL_T)
         );
@@ -3139,7 +3244,7 @@ mod tests {
         );
         assert_eq!(
             eval_string(
-                "(equal? (wm-send-input-sequence 0 '((click 10 20) (key \"ctrl+bogus_xyz\")) 200) '(invalid-step . 1))"
+                "(let ((r (wm-send-input-sequence 0 '((click 10 20) (key \"ctrl+bogus_xyz\")) 200))) (and (list? r) (eq? (car r) 'invalid-step) (= (cadr r) 1)))"
             ),
             Some(ffi::SCM_BOOL_T)
         );
@@ -3155,7 +3260,7 @@ mod tests {
         let seq_shot_str = seq_shot.to_string_lossy().replace('"', "\\\"");
         assert_eq!(
             eval_string(&format!(
-                "(exact-integer? (wm-send-input-sequence 7 '((click 120 80) (replace \"secret-pass\") (key \"Return\")) 150 \"{seq_shot_str}\" 50))"
+                "(exact-integer? (wm-send-input-sequence 7 '((click 120 80) (replace \"secret-pass\") (key \"Return\")) 150 (cons 'focused \"{seq_shot_str}\") 50))"
             )),
             Some(ffi::SCM_BOOL_T)
         );
@@ -3168,8 +3273,28 @@ mod tests {
                 settle_ms: 150,
                 screenshot: Some(SequenceScreenshot {
                     grid_step: Some(50),
+                    capture_focused: true,
                     ..
                 }),
+                ..
+            }
+        ));
+
+        let crop_shot = shot_dir.join("crop.png");
+        let crop_shot_str = crop_shot.to_string_lossy().replace('"', "\\\"");
+        assert_eq!(
+            eval_string(&format!(
+                "(exact-integer? (wm-screenshot-checked \"{crop_shot_str}\" 7 50 '(100 50 200 120) 2))"
+            )),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WmCommand::Screenshot {
+                window_id: Some(7),
+                grid_step: Some(50),
+                crop: Some([100, 50, 200, 120]),
+                zoom: 2,
                 ..
             }
         ));

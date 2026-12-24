@@ -54,6 +54,7 @@
 (define %screenshot-seq 0)
 (define %receipt-floor 0)
 (define %receipts (make-hash-table))
+(define %pending-input-context #f)
 (define %performing? #f)
 
 (define (note-desktop-change! . ignored)
@@ -500,17 +501,42 @@ Null denotes unavailable information. Locking forces content redaction."
         (when reason (fail 'target-unavailable `((reason . ,reason))))))
     (when (eq? name 'screenshot)
       (let ((path (assq-ref arguments 'path))
-            (grid (assq-ref arguments 'grid)))
+            (grid (assq-ref arguments 'grid))
+            (focus? (assq-ref arguments 'focus))
+            (rect (assq-ref arguments 'rect))
+            (zoom (assq-ref arguments 'zoom)))
+        (when (and focus? (rust-call-if-bound 'wm-session-locked?))
+          (fail 'locked))
         (if path
-            (unless (screenshot-path-valid? path) (fail 'invalid-path))
+            (begin
+              (unless (screenshot-path-valid? path) (fail 'invalid-path))
+              (when (false-if-exception (lstat path))
+                (fail 'destination-exists `((path . ,path)))))
             (unless (string? (rust-call-if-bound 'wm-screenshot-directory))
               (fail 'invalid-path)))
-        (when grid (parse-grid-step grid)))
-      (when (and window (not (rust-call-if-bound 'wm-window-geometry window)))
+        (when grid (parse-grid-step grid))
+        (when rect
+          (validate-crop-rect rect)
+          (let ((rw (list-ref rect 2)) (rh (list-ref rect 3)))
+            (when (or (> (* rw zoom) 8192) (> (* rh zoom) 8192))
+              (fail 'invalid-argument
+                    '((command . screenshot)
+                      (reason . "cropped dimensions times zoom must be <= 8192 px")
+                      (parameter . zoom)))))
+          (let ((geo (and window (rust-call-if-bound 'wm-window-geometry window))))
+            (when (and geo (= (length geo) 4))
+              (when (or (> (+ (list-ref rect 0) (list-ref rect 2)) (list-ref geo 2))
+                        (> (+ (list-ref rect 1) (list-ref rect 3)) (list-ref geo 3)))
+                (fail 'invalid-argument
+                      '((command . screenshot)
+                        (reason . "rect exceeds target window bounds")
+                        (parameter . rect))))))))
+      (when (and window (not (assq-ref arguments 'focus))
+                 (not (rust-call-if-bound 'wm-window-geometry window)))
         (fail 'target-unavailable
               `((window . ,window)
                 (reason . window-not-visible)
-                (hint . "Window has no visible geometry; focus it first with focus-window! or omit window to capture the output.")))))
+                (hint . "Window has no visible geometry; pass (focus . #t), focus it first with focus-window!, or omit window to capture the output.")))))
     (when (eq? name 'send-input!)
       (when (rust-call-if-bound 'wm-session-locked?)
         (fail 'locked))
@@ -523,10 +549,13 @@ Null denotes unavailable information. Locking forces content redaction."
              (explicit-shot
               (cond
                ((not screenshot) #f)
-               ((eq? screenshot #t)
+               ((or (eq? screenshot #t) (eq? screenshot 'focused))
                 (unless (string? (rust-call-if-bound 'wm-screenshot-directory))
                   (fail 'invalid-path))
                 #f)
+               ((and (pair? screenshot) (eq? (car screenshot) 'focused) (string? (cdr screenshot)))
+                (unless (screenshot-path-valid? (cdr screenshot)) (fail 'invalid-path))
+                screenshot)
                ((string? screenshot)
                 (unless (screenshot-path-valid? screenshot) (fail 'invalid-path))
                 screenshot)
@@ -540,7 +569,9 @@ Null denotes unavailable information. Locking forces content redaction."
                            (memq (car step)
                                  '(move click double-click right-click drag
                                    key type replace paste scroll sleep)))
-                (fail 'invalid-step `((step . ,idx)))))
+                (fail 'invalid-step
+                      `((step . ,idx)
+                        (reason . "unknown step kind (expected move, click, double-click, right-click, drag, key, type, replace, paste, scroll, or sleep)")))))
             (loop (cdr rest) (+ idx 1))))
         ;; Preflight steps, chords and any explicit screenshot path in Rust
         ;; before focusing or entering the execution stage.
@@ -556,9 +587,10 @@ Null denotes unavailable information. Locking forces content redaction."
                        (rust-call 'wm-send-input-sequence #f steps settle-ms)))))
             (cond
              ((and (pair? pre) (eq? (car pre) 'invalid-step))
-              (fail 'invalid-step `((step . ,(cdr pre)))))
+              (fail-invalid-step pre))
              ((eq? pre 'destination-exists)
-              (fail 'destination-exists `((path . ,explicit-shot))))
+              (fail 'destination-exists
+                    `((path . ,(if (pair? explicit-shot) (cdr explicit-shot) explicit-shot)))))
              ((not pre)
               (fail 'invalid-argument
                     '((command . send-input!) (reason . type-or-constraint) (parameter . steps)))))))
@@ -686,14 +718,78 @@ Null denotes unavailable information. Locking forces content redaction."
    (else (fail 'invalid-argument
                `((command . ,command) (reason . type-or-constraint) (parameter . grid))))))
 
+(define (validate-crop-rect rect)
+  (unless (and (list? rect) (= (length rect) 4) (every exact-integer? rect)
+               (>= (list-ref rect 0) 0) (>= (list-ref rect 1) 0)
+               (> (list-ref rect 2) 0) (> (list-ref rect 3) 0)
+               (<= (list-ref rect 0) 32768) (<= (list-ref rect 1) 32768)
+               (<= (list-ref rect 2) 8192) (<= (list-ref rect 3) 8192))
+    (fail 'invalid-argument
+          '((command . screenshot) (reason . "rect must be (x y w h) with x,y>=0 and w,h>=1")
+            (parameter . rect)))))
+
+(define (fail-invalid-step reply)
+  (let ((rest (cdr reply)))
+    (if (pair? rest)
+        (fail 'invalid-step
+              (append `((step . ,(car rest)))
+                      (if (and (pair? (cdr rest)) (string? (cadr rest)))
+                          `((reason . ,(cadr rest)))
+                          '())))
+        (fail 'invalid-step `((step . ,rest))))))
+
+(define (all-window-ids)
+  (let ((seen (make-hash-table)))
+    (for-each
+     (lambda (g)
+       (for-each (lambda (id) (hashv-set! seen id #t)) (group-floats g))
+       (for-each (lambda (entry)
+                   (for-each (lambda (f)
+                               (for-each (lambda (id) (hashv-set! seen id #t))
+                                         (frame-window-ids f)))
+                             (frame-leaves (cdr entry))))
+                 (group-head-trees g)))
+     (groups))
+    (sort (hash-map->list (lambda (id _) id) seen) <)))
+
+(define (window-title-digest id)
+  (and (window-group id)
+       (call-with-values (lambda () (window-metadata id))
+         (lambda (title _app)
+           (sha256-hex (string-append %session (string #\nul) title))))))
+
+(define (input-sequence-delta ctx window captured-window)
+  (let* ((locked? (and (rust-call-if-bound 'wm-session-locked?) #t))
+         (after-ids (all-window-ids))
+         (before-ids (if ctx (list-ref ctx 0) after-ids))
+         (before-title-hash (and ctx (list-ref ctx 1)))
+         (new-ids (filter (lambda (id) (not (memv id before-ids))) after-ids))
+         (closed-ids (filter (lambda (id) (not (memv id after-ids))) before-ids))
+         (focused (or (focused-window-id) 'null))
+         (title-changed? (and (not locked?) ctx
+                              (not (equal? before-title-hash (window-title-digest window))))))
+    (append `((focused-window . ,focused)
+              (new-windows . ,(list->vector new-ids))
+              (closed-windows . ,(list->vector closed-ids))
+              (title-changed . ,title-changed?))
+            (if captured-window
+                `((captured-window . ,captured-window))
+                '()))))
+
 (define (send-input-target! window steps focus? settle-ms screenshot grid)
   (when (rust-call-if-bound 'wm-session-locked?)
     (fail 'locked))
   (let* ((step-grid (parse-grid-step grid 'send-input!))
+         (capture-focused? (or (eq? screenshot 'focused)
+                               (and (pair? screenshot) (eq? (car screenshot) 'focused))))
          (resolved-shot
           (cond
            ((not screenshot) #f)
-           ((eq? screenshot #t) (next-screenshot-path))
+           ((or (eq? screenshot #t) (eq? screenshot 'focused)) (next-screenshot-path))
+           ((and (pair? screenshot) (eq? (car screenshot) 'focused) (string? (cdr screenshot)))
+            (unless (screenshot-path-valid? (cdr screenshot))
+              (fail 'invalid-path `((path . ,(cdr screenshot)))))
+            (cdr screenshot))
            ((string? screenshot)
             (unless (screenshot-path-valid? screenshot)
               (fail 'invalid-path `((path . ,screenshot))))
@@ -713,54 +809,75 @@ Null denotes unavailable information. Locking forces content redaction."
             `((window . ,window)
               (reason . window-not-visible)
               (hint . "Window has no visible geometry; focus it first with focus-window!."))))
-    (let ((result
-           (cond
-            ((and resolved-shot step-grid)
-             (rust-call-if-bound 'wm-send-input-sequence
-                                 window steps settle-ms resolved-shot step-grid))
-            (resolved-shot
-             (rust-call-if-bound 'wm-send-input-sequence
-                                 window steps settle-ms resolved-shot))
-            (else
-             (rust-call-if-bound 'wm-send-input-sequence window steps settle-ms)))))
+    (let* ((before-ids (all-window-ids))
+           (before-title-hash (window-title-digest window))
+           (shot-arg (and resolved-shot
+                          (if capture-focused?
+                              (cons 'focused resolved-shot)
+                              resolved-shot)))
+           (result
+            (cond
+             ((and shot-arg step-grid)
+              (rust-call-if-bound 'wm-send-input-sequence
+                                  window steps settle-ms shot-arg step-grid))
+             (shot-arg
+              (rust-call-if-bound 'wm-send-input-sequence
+                                  window steps settle-ms shot-arg))
+             (else
+              (rust-call-if-bound 'wm-send-input-sequence window steps settle-ms)))))
       (cond
        ((and (pair? result) (eq? (car result) 'invalid-step))
-        (fail 'invalid-step `((step . ,(cdr result)))))
+        (fail-invalid-step result))
        ((eq? result 'destination-exists)
         (fail 'destination-exists `((path . ,resolved-shot))))
        ((not (exact-integer? result))
         (fail 'request-rejected))
        (else
+        ;; Stored into slot 3 of the receipt entry so lifetime is bounded by
+        ;; the 256-receipt ring and evicted automatically.
+        (set! %pending-input-context (list before-ids before-title-hash))
         (append `((token . ,result) (operation . input-sequence)
                   (window . ,window) (step-count . ,(length steps)))
                 (if resolved-shot `((screenshot . ,resolved-shot)) '())
                 (if (and resolved-shot step-grid) `((grid . ,step-grid)) '())))))))
 
-(define (screenshot-target! path window grid)
+(define (screenshot-target! path window grid focus? rect zoom)
+  (when (and focus? (rust-call-if-bound 'wm-session-locked?))
+    (fail 'locked))
   (let* ((step (parse-grid-step grid))
+         (_ (when rect (validate-crop-rect rect)))
+         (checked? (rust-bound? 'wm-screenshot-checked))
          (resolved (if path
                        (begin
                          (unless (screenshot-path-valid? path)
                            (fail 'invalid-path `((path . ,path))))
                          path)
                        (next-screenshot-path))))
+    (when (and (not checked?) (or rect (> zoom 1) step))
+      (fail 'unsupported-context
+            '((reason . "grid, rect and zoom require wm-screenshot-checked"))))
     (when window
       (require-window window)
+      (when (and focus? (not (eqv? window (focused-window-id))))
+        (focus-target! window))
       (unless (rust-call-if-bound 'wm-window-geometry window)
         (fail 'target-unavailable
               `((window . ,window)
                 (reason . window-not-visible)
-                (hint . "Window has no visible geometry; focus it first with focus-window! or omit window to capture the output.")))))
-    (let* ((checked? (rust-bound? 'wm-screenshot-checked))
-           (result (cond
-                    (checked?
-                     (if step
-                         (rust-call-if-bound 'wm-screenshot-checked resolved window step)
-                         (if window
-                             (rust-call-if-bound 'wm-screenshot-checked resolved window)
-                             (rust-call-if-bound 'wm-screenshot-checked resolved))))
-                    (window (rust-call-if-bound 'wm-screenshot resolved window))
-                    (else (rust-call-if-bound 'wm-screenshot resolved)))))
+                (hint . "Window has no visible geometry; pass (focus . #t), focus it first with focus-window!, or omit window to capture the output.")))))
+    (let ((result (cond
+                   (checked?
+                    (cond
+                     ((or rect (> zoom 1))
+                      (rust-call-if-bound 'wm-screenshot-checked resolved window step rect zoom))
+                     (step
+                      (rust-call-if-bound 'wm-screenshot-checked resolved window step))
+                     (window
+                      (rust-call-if-bound 'wm-screenshot-checked resolved window))
+                     (else
+                      (rust-call-if-bound 'wm-screenshot-checked resolved))))
+                   (window (rust-call-if-bound 'wm-screenshot resolved window))
+                   (else (rust-call-if-bound 'wm-screenshot resolved)))))
       (cond
        ((eq? result 'destination-exists)
         (fail 'destination-exists `((path . ,resolved))))
@@ -768,7 +885,9 @@ Null denotes unavailable information. Locking forces content redaction."
         (fail 'request-rejected))
        (else
         (append `((token . ,result) (operation . screenshot) (path . ,resolved))
-                (if step `((grid . ,step)) '())))))))
+                (if step `((grid . ,step)) '())
+                (if rect `((rect . ,(list->vector rect))) '())
+                (if (> zoom 1) `((zoom . ,zoom)) '())))))))
 
 (define (register-control-commands!)
   "Registers the typed desktop control surface in the ordinary command registry.
@@ -838,8 +957,11 @@ Loading this module has no compositor side effects; call after legacy setup."
   (register 'screenshot screenshot-target!
             (list '((name . path) (type . (maybe string)) (default . #f))
                   '((name . window) (type . (maybe integer)) (default . #f))
-                  '((name . grid) (type . any) (default . #f)))
-            'desktop '(file) 'automation "Queue a new PNG below wm-screenshot-directory (omit path to auto-name; set grid to #t or 25..400 for a logical coordinate ruler). Reject symlinks and existing files (destination-exists); publish atomically. Observe completion with action-status or mindectl wait."
+                  '((name . grid) (type . any) (default . #f))
+                  '((name . focus) (type . boolean) (default . #f))
+                  '((name . rect) (type . (maybe list)) (default . #f))
+                  '((name . zoom) (type . integer) (minimum . 1) (maximum . 4) (default . 1)))
+            'desktop '(file focus) 'automation "Queue a new PNG below wm-screenshot-directory (omit path to auto-name; set grid to #t or 25..400 for a logical coordinate ruler; pass (focus . #t) to focus window first; pass (rect . (x y w h)) and (zoom . 1..4) for a cropped zoomed lens with window-relative grid labels). Reject symlinks and existing files (destination-exists); publish atomically. Observe completion with action-status or mindectl wait."
             '(perform-action! 'screenshot '((window . 0) (grid . #t))))
   (register 'send-input! send-input-target!
             (list window
@@ -849,11 +971,12 @@ Loading this module has no compositor side effects; call after legacy setup."
                   '((name . screenshot) (type . any) (default . #f))
                   '((name . grid) (type . any) (default . #f)))
             'window '(input focus file) 'automation
-            "Run paced window-relative input steps ((move x y), (click [x y [btn [count]]]), (double-click x y), (right-click x y), (drag x1 y1 x2 y2 [steps]), (key \"ctrl+a\"), (type \"text\" [delay]), (replace \"text\" [delay]), (paste), (scroll [x y] dx dy), (sleep ms)) on WINDOW, settle, and optionally capture a trailing PNG (screenshot #t or path, grid #t or 25..400). Observe completion with --wait or action-status."
+            "Run paced window-relative input steps ((move x y), (click [x y [btn [count]]]), (double-click x y), (right-click x y), (drag x1 y1 x2 y2 [steps]), (key \"ctrl+a\"), (type \"text\" [delay]), (replace \"text\" [delay]), (paste), (scroll [x y] dx dy) where dx/dy are wheel notches -100..100, (sleep ms)) on WINDOW, settle, and optionally capture a trailing PNG (screenshot #t for target window, focused for whichever window holds focus after settle such as a newly opened dialog, or a path; grid #t or 25..400). Settled receipts report focused-window, new-windows, closed-windows, and title-changed. Observe completion with --wait or action-status."
             '(perform-action! 'send-input!
                '((window . 0)
+                 (focus . #t)
                  (steps . ((click 320 240) (replace "hello") (key "Return")))
-                 (screenshot . #t)
+                 (screenshot . focused)
                  (grid . #t)))))
 
 (define* (result id status value error #:optional (session %session))
@@ -912,7 +1035,7 @@ Loading this module has no compositor side effects; call after legacy setup."
     (do ((n (+ %receipt-floor 1) (+ n 1))) ((> n floor))
       (hash-remove! %receipts n))
     (set! %receipt-floor floor))
-  (hash-set! %receipts %issued (vector #f #f #f))
+  (hash-set! %receipts %issued (vector #f #f #f #f))
   (let ((id (string-append %receipt-prefix (number->string %issued))))
     (set! %request-id-length (string-length id))
     id))
@@ -950,13 +1073,33 @@ they cannot execute again. Allocate before transmitting a retryable action."
                  (and (not (window-group (assq-ref value 'window)))
                       (settle-result id value)))
                 ((automation)
-                 (let ((state (rust-call-if-bound 'wm-automation-status (assq-ref value 'token))))
+                 (let* ((token (assq-ref value 'token))
+                        (state (rust-call-if-bound 'wm-automation-status token))
+                        (ctx (vector-ref entry 3)))
                    (cond
-                    ((not state) (error-result id 'outcome-unknown 'observation '()))
+                    ((not state)
+                     (vector-set! entry 3 #f)
+                     (error-result id 'outcome-unknown 'observation '()))
                     ((eq? (cadr state) 'pending) #f)
-                    ((memq (cadr state) '(done accepted)) (settle-result id value))
-                    (else (error-result id 'operation-failed 'observation
-                                        `((operation . ,(car state)) (status . ,(cadr state))))))))
+                    ((memq (cadr state) '(done accepted))
+                     (vector-set! entry 3 #f)
+                     (let* ((captured (and (pair? (cddr state)) (caddr state)))
+                            (settled
+                             (if (eq? (car state) 'input-sequence)
+                                 (append value
+                                         (input-sequence-delta ctx
+                                                               (assq-ref value 'window)
+                                                               captured))
+                                 value)))
+                       (settle-result id settled)))
+                    (else
+                     (vector-set! entry 3 #f)
+                     (let ((extra (if (eq? (car state) 'input-sequence)
+                                      (input-sequence-delta ctx (assq-ref value 'window) #f)
+                                      '())))
+                       (error-result id 'operation-failed 'observation
+                                     (append `((operation . ,(car state)) (status . ,(cadr state)))
+                                             extra)))))))
                 (else #f))))
         (when updated
           (vector-set! entry 1 updated)
@@ -1113,7 +1256,10 @@ This procedure never waits or silently retries."
                    (before (and compare? (cached-desktop-body)))
                    (value
                     (dynamic-wind
-                      (lambda () (set! %performing? #t) (set! stage 'execution))
+                      (lambda ()
+                        (set! %pending-input-context #f)
+                        (set! %performing? #t)
+                        (set! stage 'execution))
                       (lambda () (apply (command-procedure command) positional))
                       (lambda () (set! %performing? #f)))))
               (set! stage 'result-encoding)
@@ -1143,6 +1289,8 @@ This procedure never waits or silently retries."
                      (response (seal-result (result id status value #f))))
                 (vector-set! entry 1 response)
                 (vector-set! entry 2 (and pending? completion))
+                (vector-set! entry 3 (and pending? %pending-input-context))
+                (set! %pending-input-context #f)
                 (copy-datum response)))))))
       (lambda (key . args)
         (let* ((known? (and (memq key '(control-error command-validation-error ipc-data-error))

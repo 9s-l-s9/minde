@@ -1061,7 +1061,7 @@
   (when window
     (set! %seq-calls (cons (list window steps settle-ms rest) %seq-calls)))
   (case %seq-mode
-    ((invalid-step) '(invalid-step . 1))
+    ((invalid-step) '(invalid-step 1 "unknown key chord"))
     ((exists) 'destination-exists)
     ((reject) #f)
     (else
@@ -1083,11 +1083,12 @@
                             '((window . 71)
                               (focus . #t)
                               (steps . ((click 10 20) (key "ctrl+bogus")))))))
-    (check "send-input! preflight rejects invalid step at validation stage"
+    (check "send-input! preflight rejects invalid step at validation stage with reason"
            (list (code bad-preflight)
                  (assq-ref (details bad-preflight) 'step)
+                 (assq-ref (details bad-preflight) 'reason)
                  (assq-ref (assq-ref bad-preflight 'error) 'effects-may-have-occurred))
-           '(invalid-step 1 #f))
+           '(invalid-step 1 "unknown key chord" #f))
     (check "send-input! preflight failure does not switch focus"
            (focused-window-id) 70))
   (set! %seq-mode 'exists)
@@ -1116,7 +1117,7 @@
                          '((window . 71)
                            (focus . #t)
                            (steps . ((click 120 80) (replace "top-secret-42") (key "Return")))
-                           (screenshot . #t)
+                           (screenshot . focused)
                            (grid . #t)))))
     (check "send-input! with (focus . #t) focuses window and queues pending receipt"
            (status auto-focus) 'pending)
@@ -1126,8 +1127,23 @@
                  (assq-ref (assq-ref auto-focus 'value) 'step-count)
                  (assq-ref (assq-ref auto-focus 'value) 'grid))
            '(input-sequence 3 100))
-    (check-true "send-input! with (screenshot . #t) auto-generates path"
+    (check-true "send-input! with (screenshot . focused) auto-generates path"
                 (string? (assq-ref (assq-ref auto-focus 'value) 'screenshot)))
+    ;; Simulate dialog window 72 opening, getting captured (reported in
+    ;; wm-automation-status), and then closing before action-status polls:
+    ;; captured-window must still report the authoritative captured ID 72.
+    (handle-window-map! 72 "Open File" "chrome")
+    (focus-window-by-id! 72)
+    (hash-set! %automation (assq-ref (assq-ref auto-focus 'value) 'token) '(input-sequence done 72))
+    (handle-window-unmap! 72)
+    (focus-window-by-id! 71)
+    (let* ((done (action-status (assq-ref auto-focus 'request-id)))
+           (val (assq-ref done 'value)))
+      (check "send-input! settled receipt preserves authoritative captured-window after focus change"
+             (list (status done)
+                   (assq-ref val 'focused-window)
+                   (assq-ref val 'captured-window))
+             '(applied 71 72)))
     (let* ((rid (assq-ref auto-focus 'request-id))
            (num ((@@ (minde control) receipt-number) rid))
            (fp (vector-ref (hash-ref (@@ (minde control) %receipts) num) 0)))
@@ -1135,6 +1151,28 @@
              (and (string? fp) (string-prefix? "sha256:" fp)
                   (not (string-contains fp "top-secret-42")))
              #t)))
+  ;; Screenshot (focus . #t) rejects oversized zoom BEFORE switching focus.
+  (focus-window-by-id! 71)
+  (let ((bad-zoom (act 'screenshot
+                       '((window . 70) (focus . #t)
+                         (rect . (0 0 2100 100)) (zoom . 4)))))
+    (check "screenshot rejects oversized crop*zoom at validation stage without focusing"
+           (list (code bad-zoom) (focused-window-id))
+           '(invalid-argument 71)))
+  ;; Screenshot (focus . #t) + (rect . (x y w h)) + (zoom . 2) zoomed lens.
+  (let ((lens (act 'screenshot
+                   '((window . 70) (focus . #t) (grid . 50)
+                     (rect . (100 50 200 120)) (zoom . 2)))))
+    (check "screenshot lens focuses target and records rect/zoom/grid"
+           (list (status lens) (focused-window-id)
+                 (assq-ref (assq-ref lens 'value) 'rect)
+                 (assq-ref (assq-ref lens 'value) 'zoom)
+                 (assq-ref (assq-ref lens 'value) 'grid))
+           '(pending 70 #(100 50 200 120) 2 50)))
+  (check "screenshot rejects malformed crop rect"
+         (code (act 'screenshot '((rect . (-1 0 100 100))))) 'invalid-argument)
+  (check "screenshot rejects zoom outside 1..4"
+         (code (act 'screenshot '((zoom . 5)))) 'invalid-argument)
   ;; Malformed nested payload still gets SHA-256 hashed and conflicts on distinct retry.
   (let* ((req (new-action-request))
          (bad1 (act 'send-input! '((window . 71) (steps . ((type ("nested-secret"))))) req))
