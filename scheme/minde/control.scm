@@ -598,10 +598,18 @@ Null denotes unavailable information. Locking forces content redaction."
     (require-window window)
     (unless (rust-call-if-bound 'wm-window-geometry window)
       (fail 'target-unavailable `((window . ,window)))))
-  (let ((token (if window (rust-call-if-bound 'wm-screenshot path window)
-                  (rust-call-if-bound 'wm-screenshot path))))
-    (unless token (fail 'request-rejected))
-    `((token . ,token) (operation . screenshot) (path . ,path))))
+  (let* ((call (if (rust-bound? 'wm-screenshot-checked)
+                   'wm-screenshot-checked
+                   'wm-screenshot))
+         (result (if window (rust-call-if-bound call path window)
+                     (rust-call-if-bound call path))))
+    (cond
+     ((eq? result 'destination-exists)
+      (fail 'destination-exists `((path . ,path))))
+     ((not (integer? result))
+      (fail 'request-rejected))
+     (else
+      `((token . ,result) (operation . screenshot) (path . ,path))))))
 
 (define (register-control-commands!)
   "Registers the typed desktop control surface in the ordinary command registry.
@@ -671,7 +679,7 @@ Loading this module has no compositor side effects; call after legacy setup."
   (register 'screenshot screenshot-target!
             (list '((name . path) (type . string) (min-length . 1))
                   '((name . window) (type . (maybe integer)) (default . #f)))
-            'desktop '(file) 'automation "Queue a new PNG below wm-screenshot-directory. Reject symlinks and existing files; publish atomically. Observe completion with action-status or mindectl wait."
+            'desktop '(file) 'automation "Queue a new PNG below wm-screenshot-directory. Reject symlinks and existing files (destination-exists); publish atomically. Observe completion with action-status or mindectl wait."
             '(perform-action! 'screenshot
                               `((path . ,(string-append (wm-screenshot-directory) "/minde.png"))))))
 

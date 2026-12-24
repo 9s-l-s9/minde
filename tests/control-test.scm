@@ -979,5 +979,39 @@
     (check "inactive group rejection reports no effects"
            (assq-ref (assq-ref wrong-grp 'error) 'effects-may-have-occurred) #f)))
 
+;; Checked screenshot primitive distinguishes destination-exists collisions from
+;; generic rejections without falling back to legacy wm-screenshot.
+(define %checked-shot-mode 'ok)
+(define (wm-screenshot-checked path . window)
+  (case %checked-shot-mode
+    ((exists) 'destination-exists)
+    ((reject) #f)
+    (else
+     (set! %next-token (+ %next-token 1))
+     (hash-set! %automation %next-token '(screenshot pending))
+     %next-token)))
+(let ((legacy-before (length %captures))
+      (path "/tmp/minde-control-screenshots/checked.png"))
+  (set! %checked-shot-mode 'ok)
+  (let ((reply (act 'screenshot `((path . ,path)))))
+    (check "checked screenshot queues pending automation receipt"
+           (status reply) 'pending)
+    (check "checked screenshot skips legacy wm-screenshot"
+           (length %captures) legacy-before))
+  (set! %checked-shot-mode 'exists)
+  (let ((reply (act 'screenshot `((path . ,path)))))
+    (check "checked screenshot surfaces destination-exists on collision"
+           (code reply) 'destination-exists)
+    (check "destination-exists carries colliding path detail"
+           (assq-ref (details reply) 'path) path)
+    (check "collision does not retry legacy wm-screenshot"
+           (length %captures) legacy-before))
+  (set! %checked-shot-mode 'reject)
+  (let ((reply (act 'screenshot `((path . ,path)))))
+    (check "checked screenshot maps #f to request-rejected"
+           (code reply) 'request-rejected)
+    (check "checked rejection does not retry legacy wm-screenshot"
+           (length %captures) legacy-before)))
+
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))

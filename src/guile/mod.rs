@@ -1102,6 +1102,47 @@ unsafe extern "C" fn wm_drag(x1: Scm, y1: Scm, x2: Scm, y2: Scm, steps: Scm) -> 
     }))
 }
 
+enum ScreenshotReject {
+    DestinationExists,
+    Rejected,
+}
+
+unsafe fn queue_screenshot(path: Scm, window_id: Scm) -> Result<i64, ScreenshotReject> {
+    let window_id = if window_id == ffi::SCM_UNDEFINED {
+        None
+    } else {
+        Some(to_id(window_id).ok_or(ScreenshotReject::Rejected)?)
+    };
+    let path = to_string_lossy(path).ok_or(ScreenshotReject::Rejected)?;
+    if !path.starts_with('/') || path.contains('\0') {
+        return Err(ScreenshotReject::Rejected);
+    }
+    let destination =
+        match crate::screenshot::Destination::prepare_checked(std::path::Path::new(&path)) {
+            Ok(destination) => destination,
+            Err(error) => {
+                tracing::warn!(%error, %path, "wm-screenshot destination rejected");
+                return Err(match error {
+                    crate::screenshot::PrepareError::DestinationExists => {
+                        ScreenshotReject::DestinationExists
+                    }
+                    crate::screenshot::PrepareError::Other(_) => ScreenshotReject::Rejected,
+                });
+            }
+        };
+    let token = crate::automation_dnd::automation_results()
+        .allocate(crate::automation_dnd::AutomationOperation::Screenshot);
+    if send_command(WmCommand::Screenshot {
+        destination,
+        window_id,
+        token,
+    }) {
+        Ok(token as i64)
+    } else {
+        Err(ScreenshotReject::Rejected)
+    }
+}
+
 /// `(wm-screenshot path [window-id])` -- deferred PNG screenshot of the
 /// output under the pointer, or the rectangle of `window-id` using its
 /// largest-overlap output's scene and scale. Returns an
@@ -1110,32 +1151,21 @@ unsafe extern "C" fn wm_drag(x1: Scm, y1: Scm, x2: Scm, y2: Scm, steps: Scm) -> 
 /// PATH must name a new file below wm-screenshot-directory. Symlinks are
 /// rejected, and publication never overwrites an existing directory entry.
 unsafe extern "C" fn wm_screenshot(path: Scm, window_id: Scm) -> Scm {
-    let window_id = if window_id == ffi::SCM_UNDEFINED {
-        None
-    } else {
-        Some(checked_arg!(to_id(window_id)))
-    };
-    let path = checked_arg!(to_string_lossy(path));
-    if !path.starts_with('/') || path.contains('\0') {
-        return from_bool(false);
+    match unsafe { queue_screenshot(path, window_id) } {
+        Ok(token) => from_i64(token),
+        Err(_) => from_bool(false),
     }
-    let destination = match crate::screenshot::Destination::prepare(std::path::Path::new(&path)) {
-        Ok(destination) => destination,
-        Err(error) => {
-            tracing::warn!(%error, %path, "wm-screenshot destination rejected");
-            return from_bool(false);
-        }
-    };
-    let token = crate::automation_dnd::automation_results()
-        .allocate(crate::automation_dnd::AutomationOperation::Screenshot);
-    if send_command(WmCommand::Screenshot {
-        destination,
-        window_id,
-        token,
-    }) {
-        from_i64(token as i64)
-    } else {
-        from_bool(false)
+}
+
+/// `(wm-screenshot-checked path [window-id])` -- like `wm-screenshot`, but
+/// returns the symbol `destination-exists` when a file, directory or symlink
+/// already occupies PATH below `wm-screenshot-directory`, and `#f` for other
+/// rejections.
+unsafe extern "C" fn wm_screenshot_checked(path: Scm, window_id: Scm) -> Scm {
+    match unsafe { queue_screenshot(path, window_id) } {
+        Ok(token) => from_i64(token),
+        Err(ScreenshotReject::DestinationExists) => from_symbol("destination-exists"),
+        Err(ScreenshotReject::Rejected) => from_bool(false),
     }
 }
 
@@ -2001,6 +2031,12 @@ fn register_primitives() {
         register_gsubr("wm-paste", 0, 0, gsubr!(wm_paste_key, 0));
         register_gsubr("wm-screenshot", 1, 1, gsubr!(wm_screenshot, 2));
         register_gsubr(
+            "wm-screenshot-checked",
+            1,
+            1,
+            gsubr!(wm_screenshot_checked, 2),
+        );
+        register_gsubr(
             "wm-screenshot-directory",
             0,
             0,
@@ -2412,6 +2448,7 @@ mod tests {
                 format!("(wm-send-string \"text\" {invalid})"),
                 format!("(wm-message \"text\" {invalid})"),
                 format!("(wm-screenshot \"/tmp/minde-boundary.png\" {invalid})"),
+                format!("(wm-screenshot-checked \"/tmp/minde-boundary.png\" {invalid})"),
                 format!("(wm-configure-input-rule! \"test\" 1 {invalid} \"\" \"\" #f)"),
                 format!("(wm-set-keyboard-repeat! {invalid} 200)"),
                 format!("(wm-set-keyboard-repeat! 25 {invalid})"),
@@ -2596,5 +2633,26 @@ mod tests {
             );
             assert!(receiver.try_recv().is_err());
         }
+        let shot_dir = crate::screenshot::directory().unwrap();
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        let existing = shot_dir.join(format!("minde-test-collision-{}.png", std::process::id()));
+        std::fs::write(&existing, b"existing").unwrap();
+        let existing_str = existing.to_string_lossy().replace('"', "\\\"");
+        assert_eq!(
+            eval_string(&format!("(wm-screenshot \"{existing_str}\")")),
+            Some(ffi::SCM_BOOL_F)
+        );
+        assert_eq!(
+            eval_string(&format!(
+                "(eq? (wm-screenshot-checked \"{existing_str}\") 'destination-exists)"
+            )),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert_eq!(
+            eval_string("(wm-screenshot-checked \"/tmp/minde-outside-shot.png\")"),
+            Some(ffi::SCM_BOOL_F)
+        );
+        let _ = std::fs::remove_file(&existing);
+        assert!(receiver.try_recv().is_err());
     }
 }

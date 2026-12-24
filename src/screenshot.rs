@@ -42,6 +42,34 @@ fn descend(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     Ok(openat(parent, name, DIRECTORY_FLAGS, Mode::empty())?.into())
 }
 
+#[derive(Debug)]
+pub(crate) enum PrepareError {
+    DestinationExists,
+    Other(io::Error),
+}
+
+impl PrepareError {
+    #[cfg(test)]
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::DestinationExists => io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "screenshot destination already exists",
+            ),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DestinationExists => f.write_str("screenshot destination already exists"),
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Destination {
     parent: Arc<File>,
@@ -50,16 +78,27 @@ pub struct Destination {
 }
 
 impl Destination {
+    #[cfg(test)]
     pub(crate) fn prepare(path: &Path) -> io::Result<Self> {
-        Self::prepare_at(&directory()?, path)
+        Self::prepare_checked(path).map_err(PrepareError::into_io)
     }
 
+    pub(crate) fn prepare_checked(path: &Path) -> Result<Self, PrepareError> {
+        let root = directory().map_err(PrepareError::Other)?;
+        Self::prepare_at_checked(&root, path)
+    }
+
+    #[cfg(test)]
     fn prepare_at(root: &Path, path: &Path) -> io::Result<Self> {
+        Self::prepare_at_checked(root, path).map_err(PrepareError::into_io)
+    }
+
+    fn prepare_at_checked(root: &Path, path: &Path) -> Result<Self, PrepareError> {
         let invalid = || {
-            io::Error::new(
+            PrepareError::Other(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "screenshot path must stay below its configured directory",
-            )
+            ))
         };
         if !root.is_absolute()
             || path.as_os_str().as_bytes().ends_with(b"/")
@@ -74,7 +113,7 @@ impl Destination {
                 Component::Normal(name) => Ok(name),
                 _ => Err(invalid()),
             })
-            .collect::<io::Result<_>>()?;
+            .collect::<Result<_, _>>()?;
         let name = parts.pop().ok_or_else(invalid)?.to_os_string();
         // The configured root is trusted and may lie behind a symbolic link,
         // such as a linked home or picture directory. Only the requested
@@ -82,25 +121,22 @@ impl Destination {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(root)?;
+            .create(root)
+            .map_err(PrepareError::Other)?;
         let mut parent: File = open(
             root,
             DIRECTORY_FLAGS.difference(OFlags::NOFOLLOW),
             Mode::empty(),
-        )?
+        )
+        .map_err(|error| PrepareError::Other(error.into()))?
         .into();
         for name in parts {
-            parent = descend(&parent, name)?;
+            parent = descend(&parent, name).map_err(PrepareError::Other)?;
         }
         match statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => (),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "screenshot destination already exists",
-                ));
-            }
-            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(PrepareError::DestinationExists),
+            Err(error) => return Err(PrepareError::Other(error.into())),
         }
         Ok(Self {
             parent: Arc::new(parent),
@@ -217,6 +253,16 @@ mod tests {
             root.prepare("image.png").unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+        assert!(matches!(
+            Destination::prepare_at_checked(&root.0, &root.0.join("image.png")),
+            Err(PrepareError::DestinationExists)
+        ));
+        let file_root = root.0.join("not-a-dir");
+        fs::write(&file_root, b"occupied").unwrap();
+        assert!(matches!(
+            Destination::prepare_at_checked(&file_root, &file_root.join("shot.png")),
+            Err(PrepareError::Other(_))
+        ));
     }
 
     #[test]
