@@ -91,6 +91,25 @@ impl State {
             "/frame" if self.case == "other-window" => &[],
             "/other" if self.case == "other-window" => &["/panel"],
             "/frame" if self.case == "duplicate-scope" => &["/panel", "/panel2"],
+            "/frame" if self.case == "duplicate-menu" || self.case == "lock-on-ambiguous" => {
+                &["/image", "/layer"]
+            }
+            "/image" if self.case == "duplicate-menu" || self.case == "lock-on-ambiguous" => {
+                &["/img-transform"]
+            }
+            "/layer" if self.case == "duplicate-menu" || self.case == "lock-on-ambiguous" => {
+                &["/lay-transform"]
+            }
+            "/img-transform"
+                if self.case == "duplicate-menu" || self.case == "lock-on-ambiguous" =>
+            {
+                &["/img-flip"]
+            }
+            "/lay-transform"
+                if self.case == "duplicate-menu" || self.case == "lock-on-ambiguous" =>
+            {
+                &["/lay-flip"]
+            }
             "/frame" if self.case == "limit" || self.case == "exact-limit" => {
                 let n = if self.case == "limit" { 4096 } else { 4095 };
                 return (0..n).map(|i| format!("/child{i}")).collect();
@@ -122,6 +141,8 @@ impl State {
             "/panel" if self.case == "locate-menu" => (33, "menu"),
             "/panel" if self.case == "locate-clip" => (68, "viewport"),
             "/panel" | "/panel2" | "/action" | "/selection" | "/value" => (39, "panel"),
+            "/image" | "/layer" | "/img-transform" | "/lay-transform" => (33, "menu"),
+            "/img-flip" | "/lay-flip" => (35, "menu item"),
             "/entry" if self.case == "password" => (40, "password text"),
             "/entry" if self.case == "extended" => (70, "custom widget"),
             "/entry" => (61, "text"),
@@ -137,6 +158,10 @@ impl State {
             "/other" if self.case == "other-window" => "Unrelated",
             "/other" => TITLE,
             "/panel" | "/panel2" => "Section",
+            "/image" => "Image",
+            "/layer" => "Layer",
+            "/img-transform" | "/lay-transform" => "Transform",
+            "/img-flip" | "/lay-flip" => "Flip Vertically",
             "/entry" if self.case == "size" => return "é".repeat(1_450_000),
             "/entry" if !cache && (self.renamed || self.case == "stale-name") => "Edited",
             "/entry" => "Übersicht",
@@ -247,7 +272,12 @@ impl State {
                     {
                         s("Other")
                     }
-                    "Name" => s(&self.name(path, false)),
+                    "Name" => {
+                        if self.case == "lock-on-ambiguous" && path == "/lay-flip" {
+                            self.locked = true;
+                        }
+                        s(&self.name(path, false))
+                    }
                     "ChildCount" => V::I32(self.children(path).len() as i32),
                     "NActions" => V::I32(1),
                     "CharacterCount" => V::I32(5000),
@@ -1478,4 +1508,42 @@ fn window_lookup_distinguishes_empty_registry_pid_and_title_mismatch() {
         "{bad_title}"
     );
     assert!(!bad_title.contains(TITLE), "{bad_title}");
+}
+
+#[test]
+fn ambiguous_match_reports_ancestor_breadcrumbs_for_disambiguation() {
+    let f = Fixture::new("duplicate-menu");
+    let body = status(f.call(&["find", "42", "--name", "Flip Vertically"], ""), 1);
+    assert!(body.contains(r#""error": "ambiguous""#), "{body}");
+    assert!(body.contains("--within-name"), "{body}");
+    assert!(
+        body.contains("Image") && body.contains("Transform"),
+        "{body}"
+    );
+    assert!(body.contains("Layer"), "{body}");
+    // Disambiguating with --within-name succeeds cleanly.
+    let ok = status(
+        f.call(
+            &[
+                "find",
+                "42",
+                "--within-name",
+                "Image",
+                "--name",
+                "Flip Vertically",
+            ],
+            "",
+        ),
+        0,
+    );
+    assert!(ok.contains(r#""ok": true"#), "{ok}");
+
+    // Locking mid-lookup must discard breadcrumb diagnostics and report locked.
+    let locked = Fixture::new("lock-on-ambiguous");
+    let body = status(locked.call(&["find", "42", "--role", "menu-item"], ""), 1);
+    assert!(body.contains(r#""error": "locked""#), "{body}");
+    assert!(
+        !body.contains("Image") && !body.contains("Layer") && !body.contains("Flip Vertically"),
+        "{body}"
+    );
 }

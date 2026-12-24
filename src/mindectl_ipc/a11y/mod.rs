@@ -64,6 +64,19 @@ impl Failure {
     fn ambiguous(label: &str) -> Self {
         Self::new("ambiguous", format!("More than one matching {label}"))
     }
+    fn ambiguous_matches(label: &str, matches: &[String], truncated: bool) -> Self {
+        if matches.is_empty() {
+            return Self::ambiguous(label);
+        }
+        let suffix = if truncated { "; ..." } else { "" };
+        Self::new(
+            "ambiguous",
+            format!(
+                "More than one matching {label}. Narrow with --within-name or --within-role; matches: {}{suffix}",
+                matches.join("; ")
+            ),
+        )
+    }
     fn too_large() -> Self {
         Self::new("response-too-large", "Response exceeds size limit")
     }
@@ -506,7 +519,7 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
         )
     };
     o.validate(&target)?;
-    let mut recheck = || {
+    let verify_target = || {
         if let Some(id) = &args.window {
             if ipc::identity(&socket, id, deadline)? != target {
                 return Err(Failure::new(
@@ -514,11 +527,17 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
                     "window identity changed during request",
                 ));
             }
-            if let Some(permit) = &args.permit {
-                ipc::claim(&socket, permit, id, o, deadline)?;
-            }
         } else if guarded {
             ipc::lock(&socket, deadline)?;
+        }
+        Ok(())
+    };
+    let mut recheck = || {
+        verify_target()?;
+        if let Some(id) = &args.window
+            && let Some(permit) = &args.permit
+        {
+            ipc::claim(&socket, permit, id, o, deadline)?;
         }
         Ok(())
     };
@@ -547,7 +566,15 @@ fn execute(args: Args, out: &mut Output, progress: &mut BatchProgress) -> Res<St
             window: args.window.as_deref(),
             deadline,
         };
-        selector::request(bus, &target, op, snapshot, &mapper, &mut recheck)
+        selector::request(
+            bus,
+            &target,
+            op,
+            snapshot,
+            &mapper,
+            &verify_target,
+            &mut recheck,
+        )
     };
     if !batch {
         let value = request(o)?;

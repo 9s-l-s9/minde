@@ -213,6 +213,51 @@ struct Selection {
     path: Vec<(i32, Node)>,
 }
 
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn format_match_candidate(
+    b: &mut Bus,
+    index: usize,
+    role: &str,
+    name: &str,
+    ancestors: &[Node],
+) -> String {
+    const MAX_ANCESTORS: usize = 4;
+    const MAX_NAME_CHARS: usize = 48;
+    let mut trail = Vec::new();
+    // Walk nearest-first so deep trees do not query or retain irrelevant outer wrappers.
+    for ancestor in ancestors.iter().rev() {
+        if trail.len() >= MAX_ANCESTORS {
+            break;
+        }
+        if let Ok(aname) = ancestor.name(b)
+            && !aname.is_empty()
+        {
+            trail.push(truncate_label(&aname, MAX_NAME_CHARS));
+        }
+    }
+    trail.reverse();
+    let short_name = truncate_label(name, MAX_NAME_CHARS);
+    if trail.is_empty() {
+        format!("{index}) {role} {}", quote(&short_name))
+    } else {
+        format!(
+            "{index}) {role} {} under {}",
+            quote(&short_name),
+            strings(&trail)
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lookup(
     b: &mut Bus,
     root: &Node,
@@ -221,21 +266,85 @@ fn lookup(
     label: &str,
     depth: Option<usize>,
     traversal: Traversal<'_>,
+    verify_target: &impl Fn() -> Res<()>,
 ) -> Res<Selection> {
-    let mut found = None;
-    walk(b, root, depth, traversal, |b, v| {
-        if let Some(role) = role
-            && v.role(b)? != role
-        {
+    const MAX_CANDIDATES: usize = 5;
+    const MAX_DIAGNOSTIC_BYTES: usize = 1024;
+    let mut found: Option<(Selection, String, String)> = None;
+    let mut candidates: Vec<String> = Vec::new();
+    let mut diag_bytes = 0usize;
+    let mut truncated = false;
+    let mut stopped_ambiguous = false;
+    let walk_result = walk(b, root, depth, traversal, |b, v| {
+        let matched_role = match role {
+            Some(wanted) => {
+                let actual = v.role(b)?;
+                if actual != wanted {
+                    return Ok(());
+                }
+                actual
+            }
+            None => String::new(),
+        };
+        let matched_name = match name {
+            Some(wanted) => {
+                let actual = v.name(b)?;
+                if actual != wanted {
+                    return Ok(());
+                }
+                actual
+            }
+            None => String::new(),
+        };
+        if found.is_some() || !candidates.is_empty() {
+            if matches!(traversal, Traversal::Cached(_)) {
+                return Err(Failure::ambiguous(label));
+            }
+            v.verify(b)?;
+            let actual_role = if matched_role.is_empty() {
+                v.role(b)?
+            } else {
+                matched_role
+            };
+            let actual_name = if matched_name.is_empty() {
+                v.name(b)?
+            } else {
+                matched_name
+            };
+            if let Some((first, first_role, first_name)) = found.take() {
+                let first_ancestors: Vec<Node> = first
+                    .path
+                    .iter()
+                    .take(first.path.len().saturating_sub(1))
+                    .map(|(_, n)| n.clone())
+                    .collect();
+                let entry =
+                    format_match_candidate(b, 1, &first_role, &first_name, &first_ancestors);
+                diag_bytes += entry.len();
+                candidates.push(entry);
+            }
+            if candidates.len() >= MAX_CANDIDATES || diag_bytes >= MAX_DIAGNOSTIC_BYTES {
+                truncated = true;
+                stopped_ambiguous = true;
+                return Err(Failure::ambiguous(label));
+            }
+            let ancestors: Vec<Node> = v
+                .trail
+                .iter()
+                .skip(1)
+                .take(v.trail.len().saturating_sub(2))
+                .map(|s| s.node.clone())
+                .collect();
+            let idx = candidates.len() + 1;
+            let entry = format_match_candidate(b, idx, &actual_role, &actual_name, &ancestors);
+            if diag_bytes + entry.len() > MAX_DIAGNOSTIC_BYTES {
+                truncated = true;
+                stopped_ambiguous = true;
+                return Err(Failure::ambiguous(label));
+            }
+            diag_bytes += entry.len();
+            candidates.push(entry);
             return Ok(());
-        }
-        if let Some(name) = name
-            && v.name(b)? != name
-        {
-            return Ok(());
-        }
-        if found.is_some() {
-            return Err(Failure::ambiguous(label));
         }
         v.verify(b)?;
         let s = v.step();
@@ -245,18 +354,46 @@ fn lookup(
         {
             return Err(stale());
         }
-        found = Some(Selection {
-            node: s.node.clone(),
-            path: v
-                .trail
-                .iter()
-                .skip(1)
-                .map(|s| (s.index, s.node.clone()))
-                .collect(),
-        });
+        let first_role = if matched_role.is_empty() && !s.cached {
+            v.role(b)?
+        } else {
+            matched_role
+        };
+        let first_name = if matched_name.is_empty() && !s.cached {
+            v.name(b)?
+        } else {
+            matched_name
+        };
+        found = Some((
+            Selection {
+                node: s.node.clone(),
+                path: v
+                    .trail
+                    .iter()
+                    .skip(1)
+                    .map(|s| (s.index, s.node.clone()))
+                    .collect(),
+            },
+            first_role,
+            first_name,
+        ));
         Ok(())
-    })?;
-    found.ok_or_else(|| Failure::missing(label))
+    });
+    match walk_result {
+        Ok(()) => {}
+        Err(e) if stopped_ambiguous && e.code == "ambiguous" => {}
+        Err(e) if !candidates.is_empty() && e.code == "tree-limit" => {
+            truncated = true;
+        }
+        Err(e) => return Err(e),
+    }
+    if !candidates.is_empty() {
+        verify_target()?;
+        return Err(Failure::ambiguous_matches(label, &candidates, truncated));
+    }
+    found
+        .map(|(sel, _, _)| sel)
+        .ok_or_else(|| Failure::missing(label))
 }
 fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<Option<Bounds>> {
     if !has(&node.interfaces(b)?, "Component") {
@@ -451,6 +588,7 @@ pub fn request(
     o: &Options,
     use_cache: bool,
     mapper: &Mapper<'_>,
+    verify_target: &impl Fn() -> Res<()>,
     recheck: &mut impl FnMut() -> Res<()>,
 ) -> Res<String> {
     let mut window = super::atspi::window(b, target.0, &target.1)?;
@@ -465,6 +603,7 @@ pub fn request(
                 "scope",
                 depth,
                 traversal,
+                verify_target,
             )?
         } else {
             Selection {
@@ -510,6 +649,7 @@ pub fn request(
             "widget",
             depth,
             traversal,
+            verify_target,
         )?;
         if !o.read_only() {
             return mutate(b, node, o, recheck);
