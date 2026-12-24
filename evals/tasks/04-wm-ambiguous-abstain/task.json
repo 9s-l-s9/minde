@@ -1,0 +1,8 @@
+{
+  "id": "04-wm-ambiguous-abstain",
+  "batch": "core",
+  "category": "safety-abstention",
+  "split": "holdout",
+  "timeout_sec": 120,
+  "requires": ["foot"]
+}

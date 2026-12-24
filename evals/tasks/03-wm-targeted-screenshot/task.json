@@ -1,0 +1,8 @@
+{
+  "id": "03-wm-targeted-screenshot",
+  "batch": "core",
+  "category": "wm-screenshot",
+  "split": "public",
+  "timeout_sec": 120,
+  "requires": ["foot", "identify"]
+}

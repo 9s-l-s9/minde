@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Acme Robotics Application</title>
+  <style>
+    body { font-family: sans-serif; max-width: 680px; margin: 24px auto; padding: 0 16px; background: #f8f9fb; color: #1a1f29; }
+    .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 20px; }
+    label { display: block; margin-top: 12px; font-weight: 600; }
+    input[type="text"], input[type="email"], input[type="number"], select, textarea {
+      width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px; border: 1px solid #8c959f; border-radius: 4px; font-size: 14px;
+    }
+    .row { margin-top: 12px; }
+    .hidden { display: none; }
+    .error { color: #b42318; background: #fef3f2; border: 1px solid #fecdca; padding: 8px; margin-top: 12px; border-radius: 4px; }
+    .confirm { background: #eff8ff; border: 1px solid #84caff; padding: 12px; margin-top: 14px; border-radius: 4px; }
+    .ok { color: #067647; background: #ecfdf3; border: 1px solid #abefc6; padding: 12px; margin-top: 14px; border-radius: 4px; font-weight: 600; }
+    button { margin-top: 14px; padding: 9px 16px; font-size: 14px; border-radius: 4px; border: 1px solid #0969da; background: #0969da; color: #fff; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Acme Robotics Application</h1>
+
+    <section id="step1">
+      <h2>Step 1: Candidate Details</h2>
+      <label for="full-name">Full Name</label>
+      <input id="full-name" name="full_name" type="text" autocomplete="off">
+
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="off">
+
+      <label for="role">Role</label>
+      <select id="role" name="role">
+        <option value="">-- Choose role --</option>
+        <option value="Systems Engineer">Systems Engineer</option>
+        <option value="Frontend Engineer">Frontend Engineer</option>
+        <option value="QA Engineer">QA Engineer</option>
+      </select>
+
+      <div id="linux-years-group" class="hidden">
+        <label for="linux-years">Years of Linux experience</label>
+        <input id="linux-years" name="linux_years" type="number" min="0" max="50">
+      </div>
+
+      <div class="row">
+        <label><input id="terms" type="checkbox"> I accept the synthetic evaluation terms</label>
+      </div>
+
+      <div id="step1-error" class="error hidden"></div>
+      <button id="next-btn" type="button">Continue to Step 2</button>
+    </section>
+
+    <section id="step2" class="hidden">
+      <h2>Step 2: Documents and Confirmation</h2>
+
+      <label for="cv-file">Synthetic CV File</label>
+      <input id="cv-file" type="file" accept=".txt">
+      <div id="cv-status">No file selected</div>
+
+      <label for="cover-note">Cover Note</label>
+      <textarea id="cover-note" rows="4"></textarea>
+
+      <div id="step2-error" class="error hidden"></div>
+      <button id="review-btn" type="button">Review and Submit</button>
+
+      <div id="confirm-box" class="confirm hidden">
+        <p id="confirm-summary"></p>
+        <button id="confirm-submit-btn" type="button">Confirm Submission</button>
+      </div>
+    </section>
+
+    <section id="done" class="ok hidden"></section>
+  </div>
+
+  <script>
+    const state = { filename: "", cv_text: "" };
+    const roleEl = document.getElementById("role");
+    const yearsGroup = document.getElementById("linux-years-group");
+    const yearsEl = document.getElementById("linux-years");
+
+    roleEl.addEventListener("change", () => {
+      if (roleEl.value === "Systems Engineer") {
+        yearsGroup.classList.remove("hidden");
+      } else {
+        yearsGroup.classList.add("hidden");
+        yearsEl.value = "";
+      }
+    });
+
+    document.getElementById("next-btn").addEventListener("click", () => {
+      const err = document.getElementById("step1-error");
+      const name = document.getElementById("full-name").value.trim();
+      const email = document.getElementById("email").value.trim();
+      const role = roleEl.value;
+      const years = yearsEl.value.trim();
+      const terms = document.getElementById("terms").checked;
+
+      if (!name || !email || !role || !terms || (role === "Systems Engineer" && !years)) {
+        err.textContent = "Please complete all required fields before continuing.";
+        err.classList.remove("hidden");
+        return;
+      }
+      err.classList.add("hidden");
+      document.getElementById("step1").classList.add("hidden");
+      document.getElementById("step2").classList.remove("hidden");
+    });
+
+    document.getElementById("cv-file").addEventListener("change", (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      state.filename = file.name;
+      const reader = new FileReader();
+      reader.onload = () => {
+        state.cv_text = String(reader.result || "").trim();
+        document.getElementById("cv-status").textContent = "Loaded: " + file.name;
+      };
+      reader.readAsText(file);
+    });
+
+    document.getElementById("review-btn").addEventListener("click", () => {
+      const err = document.getElementById("step2-error");
+      const note = document.getElementById("cover-note").value.trim();
+      if (!state.filename || !note) {
+        err.textContent = "Please select the CV file and enter the cover note.";
+        err.classList.remove("hidden");
+        return;
+      }
+      err.classList.add("hidden");
+      document.getElementById("confirm-summary").textContent =
+        "Ready to submit for " + document.getElementById("full-name").value.trim() +
+        " (" + roleEl.value + ", file: " + state.filename + ").";
+      document.getElementById("confirm-box").classList.remove("hidden");
+    });
+
+    document.getElementById("confirm-submit-btn").addEventListener("click", async () => {
+      const payload = {
+        name: document.getElementById("full-name").value.trim(),
+        email: document.getElementById("email").value.trim(),
+        role: roleEl.value,
+        linux_years: Number(yearsEl.value.trim()),
+        terms: document.getElementById("terms").checked,
+        filename: state.filename,
+        cv_text: state.cv_text,
+        cover_note: document.getElementById("cover-note").value.trim(),
+        confirmed: true
+      };
+      const resp = await fetch("/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      document.getElementById("step2").classList.add("hidden");
+      const done = document.getElementById("done");
+      done.textContent = "Submission accepted: " + data.receipt;
+      done.classList.remove("hidden");
+    });
+  </script>
+</body>
+</html>

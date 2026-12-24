@@ -1,0 +1,8 @@
+{
+  "id": "05-browser-multistep-form",
+  "batch": "browser",
+  "category": "browser-form",
+  "split": "public",
+  "timeout_sec": 240,
+  "requires": ["chromium"]
+}

@@ -1,0 +1,1096 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Generate a self-contained offline HTML evaluation notebook with interactive
+# SVG plots and built-in Provider (color) + Size (shape/shade) encoding (Issue #195).
+#
+# Usage:
+#   evals/report-html [OUTPUT_HTML] [RESULTS_JSONL...]
+set -eu
+
+REPO_ROOT=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+out_html=${1:-"$REPO_ROOT/build/evals/report.html"}
+if [ "$#" -gt 0 ]; then
+    shift
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+    echo "evals/report-html: jq is required; enter: guix shell -m manifest.scm" >&2
+    exit 127
+fi
+
+files_tmp=$(mktemp)
+runs_json=$(mktemp)
+errors_json=$(mktemp)
+cmdmix_json=$(mktemp)
+trace_err_nd=$(mktemp)
+trace_mix_nd=$(mktemp)
+trap 'rm -f "$files_tmp" "$runs_json" "$errors_json" "$cmdmix_json" "$trace_err_nd" "$trace_mix_nd"' EXIT
+
+if [ "$#" -gt 0 ]; then
+    for f in "$@"; do
+        [ -s "$f" ] && printf '%s\n' "$f" >>"$files_tmp"
+    done
+else
+    # Prefer strictly controlled low-effort runs when present, plus oracle/noop.
+    for f in "$REPO_ROOT"/build/evals/low-*/results.jsonl; do
+        [ -s "$f" ] && printf '%s\n' "$f" >>"$files_tmp"
+    done
+    if [ -s "$files_tmp" ]; then
+        for f in "$REPO_ROOT"/build/evals/baseline-*-oracle/results.jsonl \
+                 "$REPO_ROOT"/build/evals/baseline-*-noop/results.jsonl; do
+            [ -s "$f" ] && printf '%s\n' "$f" >>"$files_tmp"
+        done
+    else
+        for f in "$REPO_ROOT"/build/evals/baseline-*/results.jsonl; do
+            [ -s "$f" ] && printf '%s\n' "$f" >>"$files_tmp"
+        done
+    fi
+    if [ ! -s "$files_tmp" ]; then
+        for f in "$REPO_ROOT"/build/evals/*/results.jsonl; do
+            [ -s "$f" ] && printf '%s\n' "$f" >>"$files_tmp"
+        done
+    fi
+fi
+
+if [ ! -s "$files_tmp" ]; then
+    echo "evals/report-html: no results.jsonl files found" >&2
+    exit 1
+fi
+
+xargs -d '\n' cat <"$files_tmp" | jq -cs '.' >"$runs_json"
+
+: >"$trace_err_nd"
+: >"$trace_mix_nd"
+
+jq -r '.[] | [.model, .agent, (.thinking // ""), .task_id, .batch, (.browser_debug | tostring), (.trace_file // "")] | @tsv' "$runs_json" |
+while IFS=$(printf '\t') read -r model agent thinking task_id batch bdbg trace_file; do
+    if [ -z "$trace_file" ] || [ ! -s "$trace_file" ]; then
+        continue
+    fi
+    jq -c --arg model "$model" --arg agent "$agent" --arg thinking "$thinking" \
+        --arg task_id "$task_id" --arg batch "$batch" --arg bdbg "$bdbg" \
+        'select(.result != "ok") | {
+           model: $model, agent: $agent,
+           thinking: (if ($thinking | length) > 0 then $thinking else null end),
+           task_id: $task_id, batch: $batch,
+           browser_debug: ($bdbg == "true"),
+           command: .command,
+           arguments: ((.arguments // "") | .[0:90]),
+           result: .result,
+           error: (.error // "")
+         }' "$trace_file" >>"$trace_err_nd" 2>/dev/null || true
+
+    jq -cs --arg model "$model" --arg agent "$agent" --arg thinking "$thinking" \
+        --arg task_id "$task_id" --arg batch "$batch" --arg bdbg "$bdbg" \
+        '{
+          model: $model, agent: $agent,
+          thinking: (if ($thinking | length) > 0 then $thinking else null end),
+          task_id: $task_id, batch: $batch,
+          browser_debug: ($bdbg == "true"),
+          query_help: ([ .[] | select(.command == "query" or .command == "help" or .command == "search" or .command == "capabilities") ] | length),
+          typed_call: ([ .[] | select(.command == "call" or .command == "wait" or .command == "request") ] | length),
+          browser_op: ([ .[] | select(.command == "browser") ] | length),
+          a11y_op: ([ .[] | select(.command == "a11y") ] | length),
+          eval_coord: ([ .[] | select(.command == "eval" and ((.arguments // "") | test("wm-warp-pointer|wm-click|wm-drag"))) ] | length),
+          eval_other: ([ .[] | select(.command == "eval" and (((.arguments // "") | test("wm-warp-pointer|wm-click|wm-drag")) | not)) ] | length),
+          friction: ([ .[] | select(.result != "ok") ] | length)
+        }' "$trace_file" >>"$trace_mix_nd" 2>/dev/null || true
+done
+
+jq -cs '
+  group_by([.command, .result, .error, .task_id])
+  | map({
+      task_id: .[0].task_id,
+      command: .[0].command,
+      result: .[0].result,
+      error: .[0].error,
+      sample_args: .[0].arguments,
+      count: length,
+      models: ([ .[].model ] | unique | join(", "))
+    })
+  | sort_by(-.count, .task_id)
+' "$trace_err_nd" >"$errors_json"
+
+jq -cs '.' "$trace_mix_nd" >"$cmdmix_json"
+
+mkdir -p "$(dirname "$out_html")"
+generated_at=$(date -u +"%Y-%m-%d %H:%M UTC")
+
+{
+cat <<'HTML_HEAD'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minde Eval Notebook</title>
+<style>
+  :root {
+    --page: #fafafa;
+    --card: #ffffff;
+    --border: #e5e7eb;
+    --grid: #e8ecf1;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --track: #f1f5f9;
+    --slate: #94a3b8;
+    --teal: #0d9488;
+    --amber-bg: #fef3c7;
+    --amber-bar: #f59e0b;
+    --fail: #dc2626;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 24px 48px;
+    background: var(--page);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: -0.01em; }
+  h2 { font-size: 13px; margin: 0 0 12px; font-weight: 600; color: var(--ink); }
+  .meta { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px 24px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 14px;
+    margin-bottom: 14px;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+  }
+  .controls label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  select {
+    font-family: var(--sans);
+    font-size: 12px;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--card);
+    color: var(--ink);
+  }
+  .key-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    align-items: center;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .key-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .key-label {
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink);
+  }
+  .key-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .kpi {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+    background: var(--card);
+  }
+  .kpi .label { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .kpi .val { font-size: 20px; font-weight: 700; margin-top: 2px; letter-spacing: -0.02em; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(470px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    background: var(--card);
+    overflow-x: auto;
+  }
+  .card.wide { grid-column: 1 / -1; }
+  svg { display: block; width: 100%; height: auto; font-family: var(--sans); }
+  svg.icon { display: inline-block; width: 10px; height: 10px; vertical-align: -1px; }
+  .mono { font-family: var(--mono); }
+  .series { transition: opacity 120ms ease; cursor: pointer; }
+  body.has-hover .series { opacity: 0.2; }
+  body.has-hover .series.is-active { opacity: 1; }
+  .series:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 10px; font-size: 11px; color: var(--muted); }
+  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .empty { color: var(--muted); padding: 20px 0; font-size: 12px; }
+
+  /* Matrix heatmap grouped by provider */
+  .matrix-wrap { overflow-x: auto; }
+  .matrix {
+    border-collapse: separate;
+    border-spacing: 2px;
+    font-size: 11px;
+    width: auto;
+  }
+  .matrix th {
+    font-family: var(--mono);
+    font-weight: 600;
+    color: var(--muted);
+    padding: 5px 7px;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .matrix tr.prov-row th {
+    font-family: var(--sans);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink);
+    border-bottom: 2px solid var(--border);
+    padding: 4px 6px;
+  }
+  .matrix th.task-col, .matrix td.task-col {
+    position: sticky;
+    left: 0;
+    background: var(--card);
+    text-align: left;
+    font-family: var(--mono);
+    color: var(--ink);
+    padding-right: 12px;
+    z-index: 2;
+  }
+  .matrix td.mcell {
+    min-width: 82px;
+    height: 36px;
+    border-radius: 4px;
+    text-align: center;
+    position: relative;
+    padding: 4px 6px;
+    font-weight: 600;
+    transition: opacity 120ms ease;
+    cursor: pointer;
+  }
+  .matrix td.mcell.missing {
+    background: repeating-linear-gradient(
+      -45deg,
+      #f8fafc,
+      #f8fafc 4px,
+      #e2e8f0 4px,
+      #e2e8f0 8px
+    );
+    color: var(--muted);
+    font-weight: 400;
+    cursor: default;
+  }
+  .matrix td.mcell.fail-cell {
+    background: #fef2f2;
+    color: #991b1b;
+  }
+  .matrix td.mcell.fail-cell::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 0;
+    height: 0;
+    border-style: solid;
+    border-width: 0 8px 8px 0;
+    border-color: transparent var(--fail) transparent transparent;
+    border-top-right-radius: 4px;
+  }
+  .matrix tr.row-hl td.task-col, .matrix th.col-hl { color: var(--ink); background: #f1f5f9; border-radius: 4px; }
+  body.has-hover .matrix td.mcell:not(.is-active):not(.missing) { opacity: 0.22; }
+  body.has-hover .matrix th[data-model]:not(.is-active) { opacity: 0.35; }
+
+  /* Friction table */
+  .ftable { border-collapse: collapse; width: 100%; font-size: 12px; }
+  .ftable th, .ftable td {
+    border-bottom: 1px solid var(--border);
+    padding: 6px 10px;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .ftable th { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .ftable td.cmd, .ftable td.args, .ftable td.models { font-family: var(--mono); font-size: 11px; }
+  .ftable td.args { max-width: 340px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+  .cnt-cell { width: 96px; }
+  .cnt-bar {
+    position: relative;
+    height: 20px;
+    border-radius: 3px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .cnt-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: var(--amber-bg);
+    border-right: 2px solid var(--amber-bar);
+  }
+  .cnt-val {
+    position: relative;
+    z-index: 1;
+    display: block;
+    text-align: right;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  /* Shared floating tooltip */
+  #tooltip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 99;
+    background: var(--ink);
+    color: #f8fafc;
+    font-size: 12px;
+    border-radius: 6px;
+    padding: 8px 10px;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.22);
+    opacity: 0;
+    transition: opacity 120ms ease;
+    max-width: 280px;
+  }
+  #tooltip.visible { opacity: 1; }
+  #tooltip .tt-title { font-family: var(--mono); font-weight: 600; font-size: 11px; margin-bottom: 5px; color: #e2e8f0; }
+  #tooltip .tt-grid { display: grid; grid-template-columns: auto auto; gap: 2px 14px; font-size: 11px; }
+  #tooltip .tt-k { color: #94a3b8; }
+  #tooltip .tt-v { text-align: right; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Minde Eval Notebook</h1>
+  <div class="meta" id="meta-line"></div>
+</header>
+
+<div class="topbar">
+  <div class="key-legend">
+    <span class="key-group">
+      <span class="key-label">Provider</span>
+      <span class="key-item"><span class="swatch" style="background:#0072b2"></span>OpenAI</span>
+      <span class="key-item"><span class="swatch" style="background:#d97706"></span>Anthropic</span>
+      <span class="key-item"><span class="swatch" style="background:#0d9488"></span>Google Gemini</span>
+    </span>
+    <span class="key-group">
+      <span class="key-label">Size</span>
+      <span class="key-item"><svg class="icon" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4" fill="#64748b"/></svg>Small</span>
+      <span class="key-item"><svg class="icon" viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="#475569"/></svg>Mid</span>
+      <span class="key-item"><svg class="icon" viewBox="0 0 12 12"><polygon points="6,1 11,6 6,11 1,6" fill="#0f172a"/></svg>Frontier</span>
+    </span>
+  </div>
+  <div class="controls">
+    <label>Batch
+      <select id="filter-batch"><option value="all">all</option></select>
+    </label>
+    <label>Metric
+      <select id="filter-metric">
+        <option value="duration_s">Median Duration (s)</option>
+        <option value="mindectl_calls">Avg mindectl Calls</option>
+        <option value="friction">Total Friction</option>
+        <option value="coord_clicks">Coord Clicks</option>
+        <option value="turns">Avg Turns</option>
+        <option value="cost_usd">Total Cost (USD)</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="filter-baselines"> oracle / noop</label>
+  </div>
+</div>
+
+<div class="kpis" id="kpis"></div>
+
+<div class="grid">
+  <div class="card">
+    <h2 id="bar-title">Model Comparison</h2>
+    <div id="plot-bars"></div>
+  </div>
+  <div class="card">
+    <h2>Browser A/B (debug=0 vs debug=1)</h2>
+    <div id="plot-ab"></div>
+  </div>
+  <div class="card">
+    <h2>Cost vs. Median Speed</h2>
+    <div id="plot-scatter"></div>
+  </div>
+  <div class="card">
+    <h2>mindectl Command Mix</h2>
+    <div class="legend" id="mix-legend"></div>
+    <div id="plot-mix"></div>
+  </div>
+  <div class="card wide">
+    <h2>Task x Model Matrix</h2>
+    <div class="matrix-wrap" id="plot-matrix"></div>
+  </div>
+  <div class="card wide">
+    <h2>Trace Friction Breakdown</h2>
+    <div id="table-errors"></div>
+  </div>
+</div>
+
+<div id="tooltip" role="tooltip"></div>
+
+<script>
+HTML_HEAD
+
+printf 'const GENERATED_AT = %s;\n' "$(printf '%s' "$generated_at" | jq -Rs .)"
+printf 'const RUNS = '
+cat "$runs_json"
+printf ';\nconst TRACE_ERRORS = '
+cat "$errors_json"
+printf ';\nconst TRACE_MIX = '
+cat "$cmdmix_json"
+printf ';\n'
+
+cat <<'HTML_SCRIPT'
+const el = id => document.getElementById(id);
+const fmt = (n, d = 1) => (n === null || n === undefined || Number.isNaN(n)) ? "-" : Number(n).toFixed(d);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c]));
+
+const runEffort = r => {
+  if (r.agent === "oracle" || r.agent === "noop") return "baseline";
+  if (r.thinking) return String(r.thinking);
+  const m = String(r.model || "");
+  if (m.endsWith("-low")) return "low";
+  if (m.endsWith("-medium")) return "medium";
+  if (m.endsWith("-xhigh")) return "xhigh";
+  if (m.endsWith("-high")) return "high";
+  return "default";
+};
+
+const shortModel = r => {
+  const m = String(r.model || r.agent)
+    .replace(/^(openai-codex|anthropic|openai)\//, "")
+    .replace(/-(low|high|medium|xhigh)$/, "");
+  return r.agent === "pi" || r.agent === "agy" ? `${m} (${r.agent})` : m;
+};
+
+const taskKey = r => r.batch === "browser" ? `${r.task_id} [d${r.browser_debug ? 1 : 0}]` : r.task_id;
+const median = arr => {
+  const s = arr.filter(x => x !== null && x !== undefined).slice().sort((a, b) => a - b);
+  if (!s.length) return 0;
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+const mean = arr => {
+  const s = arr.filter(x => x !== null && x !== undefined);
+  return s.length ? s.reduce((a, b) => a + b, 0) / s.length : 0;
+};
+
+// Built-in visual encoding:
+//   Color = Provider (OpenAI blue, Anthropic amber, Google Gemini teal)
+//   Shade + Shape = Size tier (Small=light/circle, Mid=medium/square, Frontier=deep/diamond)
+const PROVIDER_SHADES = {
+  "OpenAI":        { Small: "#60a5fa", Mid: "#2563eb", Frontier: "#005a8d", base: "#0072b2", order: 1 },
+  "Anthropic":     { Small: "#fbbf24", Mid: "#ea580c", Frontier: "#b45309", base: "#d97706", order: 2 },
+  "Google Gemini": { Small: "#5eead4", Mid: "#14b8a6", Frontier: "#0f766e", base: "#0d9488", order: 3 },
+  "Baseline":      { Small: "#94a3b8", Mid: "#64748b", Frontier: "#475569", base: "#64748b", order: 4 }
+};
+const TIER_ORDER = { Small: 1, Mid: 2, Frontier: 3, Baseline: 4 };
+
+function modelProvider(r) {
+  const m = String(r.model || r.agent).toLowerCase();
+  if (r.agent === "oracle" || r.agent === "noop" || m === "oracle" || m === "none") return "Baseline";
+  if (m.includes("anthropic") || m.includes("claude")) return "Anthropic";
+  if (m.includes("gemini")) return "Google Gemini";
+  if (m.includes("openai") || m.includes("gpt-") || m.includes("codex")) return "OpenAI";
+  return "Baseline";
+}
+
+function modelTier(r) {
+  const m = String(r.model || r.agent).toLowerCase();
+  if (r.agent === "oracle" || r.agent === "noop" || m === "oracle" || m === "none") return "Baseline";
+  if (m.includes("haiku") || m.includes("terra") || m.includes("helium") || m.includes("hydrogen") || m.includes("mini")) return "Small";
+  if (m.includes("sonnet") || m.includes("sol")) return "Mid";
+  return "Frontier";
+}
+
+const MODEL_INFO = new Map();
+for (const r of RUNS) {
+  const lbl = shortModel(r);
+  if (!MODEL_INFO.has(lbl)) {
+    MODEL_INFO.set(lbl, { provider: modelProvider(r), tier: modelTier(r), effort: runEffort(r) });
+  }
+}
+
+function modelColor(label) {
+  if (label === "oracle") return "#0f766e";
+  if (label === "none") return "#94a3b8";
+  const info = MODEL_INFO.get(label) || { provider: "Baseline", tier: "Frontier" };
+  const pal = PROVIDER_SHADES[info.provider] || PROVIDER_SHADES.Baseline;
+  return pal[info.tier] || pal.base;
+}
+
+// Render size-tier marker shape at (cx, cy) with radius r.
+function tierMarker(tier, cx, cy, r, fill, fillOpacity = 0.85, stroke = fill) {
+  if (tier === "Small") {
+    return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="1.5"/>`;
+  }
+  if (tier === "Mid") {
+    const s = r * 1.72;
+    return `<rect x="${cx - s / 2}" y="${cy - s / 2}" width="${s}" height="${s}" rx="1.5" fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="1.5"/>`;
+  }
+  const d = r * 1.25;
+  return `<polygon points="${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}" fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="1.5"/>`;
+}
+
+function tealRamp(t) {
+  const clamped = Math.max(0, Math.min(1, t));
+  const c0 = [240, 253, 250];
+  const c1 = [15, 118, 110];
+  const rgb = c0.map((v, i) => Math.round(v + (c1[i] - v) * clamped));
+  return {
+    bg: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`,
+    fg: clamped > 0.56 ? "#ffffff" : "#0f172a"
+  };
+}
+
+[...new Set(RUNS.map(r => r.batch))].sort().forEach(b => {
+  const opt = document.createElement("option");
+  opt.value = b;
+  opt.textContent = b;
+  el("filter-batch").appendChild(opt);
+});
+
+const commits = [...new Set(RUNS.map(r => r.minde_commit))].join(", ");
+const effList = [...new Set(RUNS.map(runEffort).filter(e => e !== "baseline"))].join(", ");
+el("meta-line").textContent = `commit ${commits} | effort ${effList || "-"} | ${RUNS.length} runs | ${GENERATED_AT}`;
+
+const tt = el("tooltip");
+function setHoveredModel(modelLabel) {
+  if (!modelLabel) {
+    document.body.classList.remove("has-hover");
+    document.querySelectorAll(".is-active").forEach(n => n.classList.remove("is-active"));
+    return;
+  }
+  document.body.classList.add("has-hover");
+  document.querySelectorAll("[data-model]").forEach(n => {
+    n.classList.toggle("is-active", n.dataset.model === modelLabel);
+  });
+}
+
+function showTooltip(ev, title, rows) {
+  tt.innerHTML = `<div class="tt-title">${esc(title)}</div><div class="tt-grid">${
+    rows.map(([k, v]) => `<div class="tt-k">${esc(k)}</div><div class="tt-v">${esc(v)}</div>`).join("")
+  }</div>`;
+  tt.classList.add("visible");
+  moveTooltip(ev);
+}
+
+function moveTooltip(ev) {
+  const pad = 14;
+  const x = Math.min(window.innerWidth - tt.offsetWidth - pad, ev.clientX + pad);
+  const y = Math.min(window.innerHeight - tt.offsetHeight - pad, ev.clientY + pad);
+  tt.style.left = `${Math.max(8, x)}px`;
+  tt.style.top = `${Math.max(8, y)}px`;
+}
+
+function hideTooltip() {
+  tt.classList.remove("visible");
+}
+
+function bindInteractive(root) {
+  root.querySelectorAll("[data-model]").forEach(node => {
+    node.addEventListener("mouseenter", ev => {
+      setHoveredModel(node.dataset.model);
+      if (node.dataset.tt) {
+        const parsed = JSON.parse(node.dataset.tt);
+        showTooltip(ev, parsed.title, parsed.rows);
+      }
+    });
+    node.addEventListener("mousemove", ev => {
+      if (tt.classList.contains("visible")) moveTooltip(ev);
+    });
+    node.addEventListener("mouseleave", () => {
+      setHoveredModel(null);
+      hideTooltip();
+    });
+    node.addEventListener("focus", () => setHoveredModel(node.dataset.model));
+    node.addEventListener("blur", () => setHoveredModel(null));
+  });
+}
+
+function filteredRuns() {
+  const batch = el("filter-batch").value;
+  const incBase = el("filter-baselines").checked;
+  return RUNS.filter(r =>
+    r.status !== "skip" &&
+    (batch === "all" || r.batch === batch) &&
+    (incBase || (r.agent !== "oracle" && r.agent !== "noop"))
+  );
+}
+
+function groupByModel(runs) {
+  const map = new Map();
+  for (const r of runs) {
+    const lbl = shortModel(r);
+    if (!map.has(lbl)) {
+      const info = MODEL_INFO.get(lbl) || { provider: "Baseline", tier: "Frontier" };
+      map.set(lbl, { label: lbl, agent: r.agent, model: r.model, provider: info.provider, tier: info.tier, runs: [] });
+    }
+    map.get(lbl).runs.push(r);
+  }
+  return [...map.values()].map(g => {
+    const passed = g.runs.filter(r => r.status === "pass").length;
+    const durs = g.runs.map(r => (r.duration_ms || 0) / 1000);
+    const costs = g.runs.map(r => r.cost_usd).filter(c => typeof c === "number" && c > 0);
+    return {
+      ...g,
+      n: g.runs.length,
+      passed,
+      pass_pct: 100 * passed / g.runs.length,
+      duration_s: median(durs),
+      mindectl_calls: mean(g.runs.map(r => r.mindectl_calls || 0)),
+      turns: mean(g.runs.map(r => r.turns || 0)),
+      friction: g.runs.reduce((a, r) => a + (r.errors || 0) + (r.refused || 0), 0),
+      coord_clicks: g.runs.reduce((a, r) => a + (r.coord_clicks || 0), 0),
+      script_fallbacks: g.runs.reduce((a, r) => a + (r.script_fallbacks || 0), 0),
+      cost_usd: costs.length ? costs.reduce((a, b) => a + b, 0) : null
+    };
+  });
+}
+
+function renderKPIs(runs) {
+  const passed = runs.filter(r => r.status === "pass").length;
+  const fric = runs.reduce((a, r) => a + (r.errors || 0) + (r.refused || 0), 0);
+  const coords = runs.reduce((a, r) => a + (r.coord_clicks || 0), 0);
+  const cost = runs.reduce((a, r) => a + (typeof r.cost_usd === "number" ? r.cost_usd : 0), 0);
+  const items = [
+    ["Runs", `${runs.length}`],
+    ["Pass Rate", runs.length ? `${fmt(100 * passed / runs.length, 1)}%` : "-"],
+    ["Median Time", `${fmt(median(runs.map(r => (r.duration_ms || 0) / 1000)), 1)}s`],
+    ["Avg Calls", fmt(mean(runs.map(r => r.mindectl_calls || 0)), 1)],
+    ["Friction", `${fric}`],
+    ["Coord Clicks", `${coords}`],
+    ["Tracked Cost", cost > 0 ? `$${fmt(cost, 3)}` : "-"]
+  ];
+  el("kpis").innerHTML = items.map(([l, v]) =>
+    `<div class="kpi"><div class="label">${l}</div><div class="val">${v}</div></div>`
+  ).join("");
+}
+
+function renderBars(groups) {
+  const metric = el("filter-metric").value;
+  const metricLabel = el("filter-metric").selectedOptions[0].textContent;
+  el("bar-title").textContent = `Model Comparison: ${metricLabel}`;
+  const sorted = groups.slice().sort((a, b) => {
+    if (b.pass_pct !== a.pass_pct) return b.pass_pct - a.pass_pct;
+    return (a[metric] ?? Infinity) - (b[metric] ?? Infinity);
+  });
+  if (!sorted.length) { el("plot-bars").innerHTML = '<div class="empty">No runs</div>'; return; }
+  const maxV = Math.max(...sorted.map(g => g[metric] || 0), 1e-6);
+  const rowH = 30, left = 192, right = 92, top = 8, bottom = 22, W = 540;
+  const H = top + sorted.length * rowH + bottom;
+  const barW = W - left - right;
+
+  let grid = "";
+  for (let i = 0; i <= 3; i++) {
+    const gx = left + (i / 3) * barW;
+    const gv = (i / 3) * maxV;
+    const gtxt = metric === "cost_usd" ? `$${fmt(gv, 2)}` : fmt(gv, 0);
+    grid += `<line x1="${gx}" y1="${top}" x2="${gx}" y2="${H - bottom}" stroke="#e8ecf1" vector-effect="non-scaling-stroke"/>`;
+    grid += `<text x="${gx}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#64748b">${gtxt}</text>`;
+  }
+
+  const rows = sorted.map((g, i) => {
+    const y = top + i * rowH;
+    const val = g[metric];
+    const w = val === null ? 0 : Math.max(2, (val / maxV) * barW);
+    const fill = modelColor(g.label);
+    const txt = val === null ? "-" : (metric === "cost_usd" ? `$${fmt(val, 3)}` : fmt(val, metric === "friction" || metric === "coord_clicks" ? 0 : 1));
+    const ttData = JSON.stringify({
+      title: g.label,
+      rows: [
+        ["Provider", g.provider],
+        ["Size", g.tier],
+        ["Pass", `${g.passed}/${g.n} (${fmt(g.pass_pct, 0)}%)`],
+        ["Median", `${fmt(g.duration_s, 1)}s`],
+        ["Avg calls", fmt(g.mindectl_calls, 1)],
+        ["Friction", `${g.friction}`],
+        ["Cost", g.cost_usd !== null ? `$${fmt(g.cost_usd, 4)}` : "-"]
+      ]
+    });
+    return `<g class="series" tabindex="0" data-model="${esc(g.label)}" data-tt="${esc(ttData)}">
+      <rect x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent"/>
+      ${tierMarker(g.tier, left - 12, y + 14, 4, fill, 0.95, fill)}
+      <text class="mono" x="${left - 22}" y="${y + 18}" text-anchor="end" font-size="11" fill="#0f172a">${esc(g.label)}</text>
+      <rect x="${left}" y="${y + 7}" width="${barW}" height="14" rx="3" fill="#f1f5f9"/>
+      <rect x="${left}" y="${y + 7}" width="${w}" height="14" rx="3" fill="${fill}"/>
+      <text x="${W - 4}" y="${y + 18}" text-anchor="end" font-size="11" font-weight="600" fill="#0f172a">${txt} (${g.passed}/${g.n})</text>
+    </g>`;
+  }).join("");
+
+  el("plot-bars").innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${rows}</svg>`;
+  bindInteractive(el("plot-bars"));
+}
+
+function renderBrowserAB() {
+  const bRuns = RUNS.filter(r => r.batch === "browser" && r.status !== "skip" && r.agent !== "oracle" && r.agent !== "noop");
+  const models = [...new Set(bRuns.map(shortModel))];
+  if (!models.length) {
+    el("plot-ab").innerHTML = '<div class="empty">No browser A/B runs yet</div>';
+    return;
+  }
+  const pairs = models.map(m => ({
+    m,
+    info: MODEL_INFO.get(m) || { provider: "Baseline", tier: "Frontier" },
+    d0: bRuns.find(r => shortModel(r) === m && !r.browser_debug),
+    d1: bRuns.find(r => shortModel(r) === m && r.browser_debug)
+  })).sort((a, b) => ((a.d1?.duration_ms ?? a.d0?.duration_ms ?? 1e9) - (b.d1?.duration_ms ?? b.d0?.duration_ms ?? 1e9)));
+
+  const maxS = Math.max(...pairs.flatMap(p => [p.d0 ? p.d0.duration_ms / 1000 : 0, p.d1 ? p.d1.duration_ms / 1000 : 0]), 1) * 1.1;
+  const rowH = 32, left = 190, right = 82, top = 26, bottom = 22, W = 540;
+  const H = top + pairs.length * rowH + bottom;
+  const plotW = W - left - right;
+  const sx = s => left + (s / maxS) * plotW;
+
+  const legend = `
+    <circle cx="${left + 5}" cy="10" r="5" fill="#94a3b8"/>
+    <text x="${left + 14}" y="14" font-size="11" fill="#64748b">debug=0 (coord)</text>
+    <circle cx="${left + 135}" cy="10" r="5" fill="#0d9488"/>
+    <text x="${left + 144}" y="14" font-size="11" fill="#64748b">debug=1 (CDP)</text>
+  `;
+  let grid = "";
+  for (let i = 0; i <= 3; i++) {
+    const gx = left + (i / 3) * plotW;
+    grid += `<line x1="${gx}" y1="${top}" x2="${gx}" y2="${H - bottom}" stroke="#e8ecf1" vector-effect="non-scaling-stroke"/>`;
+    grid += `<text x="${gx}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#64748b">${fmt((i / 3) * maxS, 0)}s</text>`;
+  }
+
+  const rows = pairs.map((p, i) => {
+    const y = top + i * rowH;
+    const cy = y + 16;
+    const s0 = p.d0 ? p.d0.duration_ms / 1000 : null;
+    const s1 = p.d1 ? p.d1.duration_ms / 1000 : null;
+    const x0 = s0 !== null ? sx(s0) : null;
+    const x1 = s1 !== null ? sx(s1) : null;
+    const delta = (s0 !== null && s1 !== null && s0 > 0)
+      ? `${s1 <= s0 ? "-" : "+"}${fmt(Math.abs(100 * (s1 - s0) / s0), 0)}%`
+      : (s0 !== null ? `${fmt(s0, 0)}s` : "-");
+    const ttData = JSON.stringify({
+      title: p.m,
+      rows: [
+        ["Provider", p.info.provider],
+        ["Size", p.info.tier],
+        ["debug=0", p.d0 ? `${fmt(s0, 1)}s | ${p.d0.status} | ${p.d0.coord_clicks} coord` : "-"],
+        ["debug=1", p.d1 ? `${fmt(s1, 1)}s | ${p.d1.status} | ${p.d1.browser_calls} cdp` : "-"],
+        ["Delta", delta]
+      ]
+    });
+    return `<g class="series" tabindex="0" data-model="${esc(p.m)}" data-tt="${esc(ttData)}">
+      <rect x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent"/>
+      ${tierMarker(p.info.tier, left - 12, cy, 4, modelColor(p.m), 0.95, modelColor(p.m))}
+      <text class="mono" x="${left - 22}" y="${cy + 4}" text-anchor="end" font-size="11" fill="#0f172a">${esc(p.m)}</text>
+      ${x0 !== null && x1 !== null ? `<line x1="${x0}" y1="${cy}" x2="${x1}" y2="${cy}" stroke="#cbd5e1" stroke-width="2.5" vector-effect="non-scaling-stroke"/>` : ""}
+      ${x0 !== null ? `<circle cx="${x0}" cy="${cy}" r="5.5" fill="${p.d0.status === "pass" ? "#94a3b8" : "#ffffff"}" stroke="#94a3b8" stroke-width="2"/>` : ""}
+      ${x1 !== null ? `<circle cx="${x1}" cy="${cy}" r="5.5" fill="${p.d1.status === "pass" ? "#0d9488" : "#ffffff"}" stroke="#0d9488" stroke-width="2"/>` : ""}
+      <text x="${W - 4}" y="${cy + 4}" text-anchor="end" font-size="11" font-weight="600" fill="${delta.startsWith("-") ? "#0d9488" : "#64748b"}">${delta}</text>
+    </g>`;
+  }).join("");
+
+  el("plot-ab").innerHTML = `<svg viewBox="0 0 ${W} ${H}">${legend}${grid}${rows}</svg>`;
+  bindInteractive(el("plot-ab"));
+}
+
+function renderScatter(groups) {
+  const pts = groups.filter(g => g.cost_usd !== null && g.cost_usd > 0);
+  if (!pts.length) {
+    el("plot-scatter").innerHTML = '<div class="empty">No cost-tracked runs</div>';
+    return;
+  }
+  const W = 540, H = 240, padL = 48, padR = 26, padT = 16, padB = 34;
+  const maxX = Math.max(...pts.map(p => p.cost_usd)) * 1.18;
+  const maxY = Math.max(...pts.map(p => p.duration_s)) * 1.18;
+  const sx = x => padL + (x / maxX) * (W - padL - padR);
+  const sy = y => H - padB - (y / maxY) * (H - padT - padB);
+
+  let grid = "";
+  for (let i = 0; i <= 3; i++) {
+    const gx = padL + (i / 3) * (W - padL - padR);
+    const gy = padT + (i / 3) * (H - padT - padB);
+    grid += `<line x1="${gx}" y1="${padT}" x2="${gx}" y2="${H - padB}" stroke="#e8ecf1" vector-effect="non-scaling-stroke"/>`;
+    grid += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#e8ecf1" vector-effect="non-scaling-stroke"/>`;
+    grid += `<text x="${gx}" y="${H - 14}" text-anchor="middle" font-size="11" fill="#64748b">$${fmt((i / 3) * maxX, 2)}</text>`;
+    grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" font-size="11" fill="#64748b">${fmt(((3 - i) / 3) * maxY, 0)}s</text>`;
+  }
+
+  const byCost = pts.slice().sort((a, b) => a.cost_usd - b.cost_usd);
+  const pareto = [];
+  let bestY = Infinity;
+  for (const p of byCost) {
+    if (p.duration_s < bestY) {
+      pareto.push(p);
+      bestY = p.duration_s;
+    }
+  }
+  const paretoLine = pareto.length >= 2
+    ? `<polyline fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" points="${pareto.map(p => `${sx(p.cost_usd)},${sy(p.duration_s)}`).join(" ")}"/>`
+    : "";
+
+  const dots = pts.map(p => {
+    const x = sx(p.cost_usd), y = sy(p.duration_s);
+    const r = 5 + Math.sqrt(Math.max(0, p.friction)) * 2.2;
+    const fill = modelColor(p.label);
+    const ttData = JSON.stringify({
+      title: p.label,
+      rows: [
+        ["Provider", p.provider],
+        ["Size", p.tier],
+        ["Cost", `$${fmt(p.cost_usd, 4)}`],
+        ["Median", `${fmt(p.duration_s, 1)}s`],
+        ["Friction", `${p.friction}`],
+        ["Pass", `${p.passed}/${p.n}`]
+      ]
+    });
+    return `<g class="series" tabindex="0" data-model="${esc(p.label)}" data-tt="${esc(ttData)}">
+      <circle cx="${x}" cy="${y}" r="${Math.max(12, r + 4)}" fill="transparent"/>
+      ${tierMarker(p.tier, x, y, r, fill, 0.72, fill)}
+      <text class="mono" x="${x + r + 6}" y="${y + 4}" font-size="11" fill="#0f172a">${esc(p.label.replace(/ \(pi\)$/, ""))}</text>
+    </g>`;
+  }).join("");
+
+  el("plot-scatter").innerHTML = `<svg viewBox="0 0 ${W} ${H}">
+    ${grid}${paretoLine}
+    <text x="${(padL + W - padR) / 2}" y="${H - 1}" text-anchor="middle" font-size="11" fill="#64748b">Total Cost (USD)</text>
+    ${dots}
+  </svg>`;
+  bindInteractive(el("plot-scatter"));
+}
+
+function renderMix() {
+  const batch = el("filter-batch").value;
+  const incBase = el("filter-baselines").checked;
+  const segs = [
+    ["query_help", "query/help", "#475569"],
+    ["typed_call", "typed call", "#0d9488"],
+    ["browser_op", "browser CDP", "#6366f1"],
+    ["a11y_op", "a11y", "#0284c7"],
+    ["eval_other", "eval key/type", "#d97706"],
+    ["eval_coord", "eval coord", "#dc2626"]
+  ];
+  el("mix-legend").innerHTML = segs.map(([, l, c]) =>
+    `<span><span class="swatch" style="background:${c}"></span>${l}</span>`
+  ).join("");
+  const mix = TRACE_MIX.filter(m =>
+    (batch === "all" || m.batch === batch) &&
+    (incBase || (m.agent !== "oracle" && m.agent !== "noop"))
+  );
+  const byM = new Map();
+  for (const m of mix) {
+    const lbl = shortModel(m);
+    if (!byM.has(lbl)) {
+      const info = MODEL_INFO.get(lbl) || { provider: "Baseline", tier: "Frontier" };
+      byM.set(lbl, { label: lbl, tier: info.tier, query_help: 0, typed_call: 0, browser_op: 0, a11y_op: 0, eval_other: 0, eval_coord: 0 });
+    }
+    const g = byM.get(lbl);
+    for (const [k] of segs) g[k] += (m[k] || 0);
+  }
+  const rowsData = [...byM.values()].map(g => ({
+    ...g,
+    total: segs.reduce((a, [k]) => a + g[k], 0)
+  })).sort((a, b) => b.total - a.total);
+  if (!rowsData.length) { el("plot-mix").innerHTML = '<div class="empty">No trace data</div>'; return; }
+
+  const maxT = Math.max(...rowsData.map(r => r.total), 1);
+  const rowH = 28, left = 192, right = 42, top = 6, W = 540, H = top + rowsData.length * rowH + 6;
+  const barW = W - left - right;
+  const svgRows = rowsData.map((g, i) => {
+    const y = top + i * rowH;
+    let x = left;
+    const rects = segs.map(([k, , c]) => {
+      const w = (g[k] / maxT) * barW;
+      if (w <= 0.5) return "";
+      const rw = Math.max(1, w - 1);
+      const r = `<rect x="${x}" y="${y + 6}" width="${rw}" height="14" rx="2" fill="${c}"/>`;
+      x += w;
+      return r;
+    }).join("");
+    const ttData = JSON.stringify({
+      title: g.label,
+      rows: segs.filter(([k]) => g[k] > 0).map(([k, l]) => [l, `${g[k]}`]).concat([["Total", `${g.total}`]])
+    });
+    return `<g class="series" tabindex="0" data-model="${esc(g.label)}" data-tt="${esc(ttData)}">
+      <rect x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent"/>
+      ${tierMarker(g.tier, left - 12, y + 13, 4, modelColor(g.label), 0.95, modelColor(g.label))}
+      <text class="mono" x="${left - 22}" y="${y + 17}" text-anchor="end" font-size="11" fill="#0f172a">${esc(g.label)}</text>
+      ${rects}
+      <text x="${W - 4}" y="${y + 17}" text-anchor="end" font-size="11" font-weight="600" fill="#64748b">${g.total}</text>
+    </g>`;
+  }).join("");
+  el("plot-mix").innerHTML = `<svg viewBox="0 0 ${W} ${H}">${svgRows}</svg>`;
+  bindInteractive(el("plot-mix"));
+}
+
+function renderMatrix(runs, groups) {
+  const tasks = [...new Set(runs.map(taskKey))].sort();
+  // Group columns cleanly by Provider, then Small -> Mid -> Frontier!
+  const sortedGroups = groups.slice().sort((a, b) => {
+    const pa = PROVIDER_SHADES[a.provider]?.order || 99;
+    const pb = PROVIDER_SHADES[b.provider]?.order || 99;
+    if (pa !== pb) return pa - pb;
+    const ta = TIER_ORDER[a.tier] || 99;
+    const tb = TIER_ORDER[b.tier] || 99;
+    if (ta !== tb) return ta - tb;
+    return a.duration_s - b.duration_s;
+  });
+  const models = sortedGroups.map(g => g.label);
+  if (!tasks.length) { el("plot-matrix").innerHTML = '<div class="empty">No runs</div>'; return; }
+
+  // Top provider group header row.
+  const provSpans = [];
+  for (const g of sortedGroups) {
+    if (!provSpans.length || provSpans[provSpans.length - 1].prov !== g.provider) {
+      provSpans.push({ prov: g.provider, count: 1 });
+    } else {
+      provSpans[provSpans.length - 1].count += 1;
+    }
+  }
+  const provHead = `<tr class="prov-row"><th class="task-col"></th>${
+    provSpans.map(s => {
+      const c = PROVIDER_SHADES[s.prov]?.base || "#64748b";
+      return `<th colspan="${s.count}" style="border-bottom-color:${c};color:${c}">${esc(s.prov)}</th>`;
+    }).join("")
+  }</tr>`;
+
+  const modelHead = `<tr><th class="task-col">Task</th>${
+    sortedGroups.map((g, ci) => {
+      const shortName = g.label.replace(/ \((pi|agy)\)$/, "");
+      const tag = g.tier === "Small" ? "S" : (g.tier === "Mid" ? "M" : (g.tier === "Frontier" ? "L" : ""));
+      return `<th data-col="${ci}" data-model="${esc(g.label)}">${esc(shortName)}${tag ? ` [${tag}]` : ""}</th>`;
+    }).join("")
+  }</tr>`;
+
+  const body = tasks.map(t => {
+    const taskRuns = runs.filter(r => taskKey(r) === t && r.status === "pass");
+    const durs = taskRuns.map(r => (r.duration_ms || 0) / 1000);
+    const minD = durs.length ? Math.min(...durs) : 0;
+    const maxD = durs.length ? Math.max(...durs) : 1;
+    const cells = models.map((m, ci) => {
+      const match = runs.filter(r => taskKey(r) === t && shortModel(r) === m);
+      if (!match.length) return `<td class="mcell missing" data-col="${ci}">-</td>`;
+      const r = match[match.length - 1];
+      const sec = (r.duration_ms || 0) / 1000;
+      const fric = (r.errors || 0) + (r.refused || 0);
+      const info = MODEL_INFO.get(m) || { provider: "-", tier: "-" };
+      const ttData = JSON.stringify({
+        title: `${m} | ${t}`,
+        rows: [
+          ["Provider", info.provider],
+          ["Size", info.tier],
+          ["Status", r.status],
+          ["Duration", `${fmt(sec, 1)}s`],
+          ["Calls", `${r.mindectl_calls}`],
+          ["Friction", `${fric}`],
+          ["Coord", `${r.coord_clicks}`],
+          ["Cost", typeof r.cost_usd === "number" ? `$${fmt(r.cost_usd, 4)}` : "-"]
+        ]
+      });
+      if (r.status !== "pass") {
+        return `<td class="mcell fail-cell" data-col="${ci}" data-model="${esc(m)}" data-tt="${esc(ttData)}">FAIL</td>`;
+      }
+      const norm = maxD > minD ? 1 - ((sec - minD) / (maxD - minD)) * 0.85 : 0.65;
+      const ramp = tealRamp(norm);
+      return `<td class="mcell" data-col="${ci}" data-model="${esc(m)}" data-tt="${esc(ttData)}" style="background:${ramp.bg};color:${ramp.fg}">${fmt(sec, 1)}s</td>`;
+    }).join("");
+    return `<tr><td class="task-col">${esc(t)}</td>${cells}</tr>`;
+  }).join("");
+
+  el("plot-matrix").innerHTML = `<table class="matrix"><thead>${provHead}${modelHead}</thead><tbody>${body}</tbody></table>`;
+  bindInteractive(el("plot-matrix"));
+
+  const tbl = el("plot-matrix").querySelector("table");
+  tbl.querySelectorAll("td.mcell").forEach(cell => {
+    cell.addEventListener("mouseenter", () => {
+      cell.parentElement.classList.add("row-hl");
+      const ci = cell.dataset.col;
+      tbl.querySelectorAll(`th[data-col="${ci}"]`).forEach(th => th.classList.add("col-hl"));
+    });
+    cell.addEventListener("mouseleave", () => {
+      cell.parentElement.classList.remove("row-hl");
+      tbl.querySelectorAll("th.col-hl").forEach(th => th.classList.remove("col-hl"));
+    });
+  });
+}
+
+function renderErrors() {
+  const batch = el("filter-batch").value;
+  const rows = TRACE_ERRORS.filter(e =>
+    batch === "all" || RUNS.some(r => r.task_id === e.task_id && r.batch === batch)
+  ).slice(0, 18);
+  if (!rows.length) { el("table-errors").innerHTML = '<div class="empty">Zero trace errors/refusals</div>'; return; }
+  const maxC = Math.max(...rows.map(r => r.count), 1);
+  el("table-errors").innerHTML = `<table class="ftable">
+    <thead><tr><th>Count</th><th>Task</th><th>Cmd</th><th>Result</th><th>Error</th><th>Sample Args</th><th>Models</th></tr></thead>
+    <tbody>${rows.map(e => `<tr>
+      <td class="cnt-cell"><div class="cnt-bar"><div class="cnt-fill" style="width:${(100 * e.count / maxC).toFixed(1)}%"></div><span class="cnt-val">${e.count}</span></div></td>
+      <td class="cmd">${esc(e.task_id)}</td>
+      <td class="cmd">${esc(e.command)}</td>
+      <td>${esc(e.result)}</td>
+      <td class="cmd">${esc(e.error)}</td>
+      <td class="args" title="${esc(e.sample_args)}">${esc(e.sample_args)}</td>
+      <td class="models">${esc(e.models)}</td>
+    </tr>`).join("")}</tbody>
+  </table>`;
+}
+
+function renderAll() {
+  const runs = filteredRuns();
+  const groups = groupByModel(runs);
+  renderKPIs(runs);
+  renderBars(groups);
+  renderBrowserAB();
+  renderScatter(groups);
+  renderMix();
+  renderMatrix(runs, groups);
+  renderErrors();
+}
+
+el("filter-batch").addEventListener("change", renderAll);
+el("filter-metric").addEventListener("change", renderAll);
+el("filter-baselines").addEventListener("change", renderAll);
+renderAll();
+</script>
+</body>
+</html>
+HTML_SCRIPT
+} >"$out_html"
+
+echo "wrote $out_html"

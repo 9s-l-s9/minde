@@ -1,0 +1,8 @@
+{
+  "id": "06-gui-inkscape-svg",
+  "batch": "gui",
+  "category": "complex-gui",
+  "split": "public",
+  "timeout_sec": 240,
+  "requires": ["inkscape"]
+}

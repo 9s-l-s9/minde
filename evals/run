@@ -1,0 +1,322 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Main benchmark runner for Minde agent evaluations (Issue #195).
+set -eu
+
+REPO_ROOT=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+export REPO_ROOT
+cd "$REPO_ROOT"
+
+# shellcheck source=evals/lib/harness.sh
+. "$REPO_ROOT/evals/lib/harness.sh"
+
+usage() {
+    cat <<'EOF'
+usage: evals/run [OPTIONS]
+
+Options:
+  --agent NAME          Adapter to run: oracle, noop, pi, agy (default: oracle)
+  --model ID            Model ID for the agent adapter (required for pi, agy)
+  --thinking LEVEL      Optional thinking level passed to pi (e.g. low, medium)
+  --pi-tools LIST       Comma-separated pi tool allowlist (default: read,bash,edit,write)
+  --batch NAME          Task batch filter: core, browser, gui, all (default: core)
+  --task ID             Run only matching task ID (repeatable)
+  --split NAME          Filter split: public, holdout, all (default: all)
+  --runs N              Repetitions per task (default: 1)
+  --browser-debug 0|1   Toggle Chromium remote debugging for browser tasks (default: 0)
+  --out DIR             Output directory (default: build/evals/<timestamp>-<agent>)
+  --no-build            Skip cargo build when target/debug binaries already exist
+  -h, --help            Show this help
+EOF
+}
+
+EVAL_AGENT=oracle
+EVAL_MODEL=''
+EVAL_THINKING=''
+EVAL_BATCH=core
+EVAL_SPLIT=all
+EVAL_TASKS=''
+EVAL_RUNS=1
+EVAL_OUT=''
+MINDE_EVAL_BROWSER_DEBUG=${MINDE_EVAL_BROWSER_DEBUG:-0}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --agent) EVAL_AGENT=$2; shift 2 ;;
+        --model) EVAL_MODEL=$2; shift 2 ;;
+        --thinking) EVAL_THINKING=$2; shift 2 ;;
+        --pi-tools) MINDE_EVAL_PI_TOOLS=$2; export MINDE_EVAL_PI_TOOLS; shift 2 ;;
+        --batch) EVAL_BATCH=$2; shift 2 ;;
+        --task) EVAL_TASKS="$EVAL_TASKS $2"; shift 2 ;;
+        --split) EVAL_SPLIT=$2; shift 2 ;;
+        --runs) EVAL_RUNS=$2; shift 2 ;;
+        --browser-debug) MINDE_EVAL_BROWSER_DEBUG=$2; shift 2 ;;
+        --out) EVAL_OUT=$2; shift 2 ;;
+        --no-build) MINDE_EVAL_NO_BUILD=1; export MINDE_EVAL_NO_BUILD; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "evals/run: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+export EVAL_AGENT EVAL_MODEL EVAL_THINKING MINDE_EVAL_BROWSER_DEBUG
+
+adapter="$REPO_ROOT/evals/adapters/$EVAL_AGENT.sh"
+if [ ! -f "$adapter" ]; then
+    echo "evals/run: unknown agent adapter: $EVAL_AGENT" >&2
+    exit 2
+fi
+
+if { [ "$EVAL_AGENT" = pi ] || [ "$EVAL_AGENT" = agy ]; } && [ -z "$EVAL_MODEL" ]; then
+    echo "evals/run: --model is required for --agent $EVAL_AGENT" >&2
+    exit 2
+fi
+
+for req in jq Xvfb guile; do
+    if ! command -v "$req" >/dev/null 2>&1; then
+        echo "evals/run: missing required tool '$req'; enter: guix shell -m manifest.scm" >&2
+        exit 127
+    fi
+done
+
+run_stamp=$(date -u +%Y%m%dT%H%M%SZ)
+if [ -z "$EVAL_OUT" ]; then
+    safe_model=$(printf '%s' "${EVAL_MODEL:-$EVAL_AGENT}" | tr '/: ' '---')
+    EVAL_OUT="$REPO_ROOT/build/evals/${run_stamp}-${EVAL_AGENT}-${safe_model}"
+fi
+mkdir -p "$EVAL_OUT"
+EVAL_OUT=$(CDPATH='' cd -P "$EVAL_OUT" && pwd)
+RESULTS_FILE="$EVAL_OUT/results.jsonl"
+: >"$RESULTS_FILE"
+
+MINDE_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+MINDE_DIRTY=false
+if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then
+    MINDE_DIRTY=true
+fi
+
+eval_ensure_built
+nested_install_cleanup eval_cleanup
+
+task_selected() {
+    task_id=$1
+    task_batch=$2
+    task_split=$3
+    if [ -n "$EVAL_TASKS" ]; then
+        matched=0
+        for wanted in $EVAL_TASKS; do
+            [ "$wanted" = "$task_id" ] && matched=1
+        done
+        [ "$matched" -eq 1 ] || return 1
+    else
+        if [ "$EVAL_BATCH" != all ] && [ "$task_batch" != "$EVAL_BATCH" ]; then
+            return 1
+        fi
+    fi
+    if [ "$EVAL_SPLIT" != all ] && [ "$task_split" != "$EVAL_SPLIT" ]; then
+        return 1
+    fi
+    return 0
+}
+
+summarize_trace() {
+    trace_path=$1
+    if [ ! -s "$trace_path" ]; then
+        jq -cn '{mindectl_calls:0, refused:0, errors:0, coord_clicks:0, eval_calls:0, a11y_calls:0, browser_calls:0, typed_calls:0}'
+        return 0
+    fi
+    jq -cs '
+      {
+        mindectl_calls: length,
+        refused: ([ .[] | select(.result == "refused") ] | length),
+        errors: ([ .[] | select(.result == "error") ] | length),
+        coord_clicks: ([ .[] | select(.command == "eval" and ((.arguments // "") | test("wm-warp-pointer|wm-click|wm-drag"))) ] | length),
+        eval_calls: ([ .[] | select(.command == "eval") ] | length),
+        a11y_calls: ([ .[] | select(.command == "a11y") ] | length),
+        browser_calls: ([ .[] | select(.command == "browser") ] | length),
+        typed_calls: ([ .[] | select(.command == "call") ] | length)
+      }
+    ' "$trace_path"
+}
+
+run_index=0
+total_runs=0
+total_passed=0
+total_skipped=0
+
+printf '%-28s %-8s %-6s %-8s %-6s %-6s %s\n' \
+    "TASK" "STATUS" "SEC" "CALLS" "ERR" "COORD" "DETAIL"
+
+for task_meta in "$REPO_ROOT"/evals/tasks/*/task.json; do
+    [ -f "$task_meta" ] || continue
+    EVAL_TASK_DIR=$(dirname "$task_meta")
+    task_id=$(jq -r '.id' "$task_meta")
+    task_batch=$(jq -r '.batch' "$task_meta")
+    task_category=$(jq -r '.category' "$task_meta")
+    task_split=$(jq -r '.split' "$task_meta")
+    EVAL_TIMEOUT_SEC=$(jq -r '.timeout_sec // 120' "$task_meta")
+    export EVAL_TASK_DIR EVAL_TIMEOUT_SEC
+
+    task_selected "$task_id" "$task_batch" "$task_split" || continue
+
+    # Check task-specific executable prerequisites.
+    missing_req=''
+    for req in $(jq -r '.requires[]?' "$task_meta"); do
+        if ! command -v "$req" >/dev/null 2>&1; then
+            missing_req="$missing_req $req"
+        fi
+    done
+    if [ -n "$missing_req" ]; then
+        total_skipped=$((total_skipped + 1))
+        printf '%-28s %-8s %-6s %-8s %-6s %-6s %s\n' \
+            "$task_id" "SKIP" "-" "-" "-" "-" "missing:$missing_req"
+        jq -cn \
+            --arg run_id "$run_stamp" \
+            --arg minde_commit "$MINDE_COMMIT" \
+            --argjson minde_dirty "$MINDE_DIRTY" \
+            --arg task_id "$task_id" \
+            --arg batch "$task_batch" \
+            --arg category "$task_category" \
+            --arg split "$task_split" \
+            --arg agent "$EVAL_AGENT" \
+            --arg model "${EVAL_MODEL:-$EVAL_AGENT}" \
+            --arg reason "missing:$missing_req" \
+            '{schema_version:1, run_id:$run_id, minde_commit:$minde_commit,
+              minde_dirty:$minde_dirty, task_id:$task_id, batch:$batch,
+              category:$category, split:$split, attempt:0, status:"skip",
+              reward:null, duration_ms:0, reason:$reason, agent:$agent, model:$model}' \
+            >>"$RESULTS_FILE"
+        continue
+    fi
+
+    eval_attempt=1
+    while [ "$eval_attempt" -le "$EVAL_RUNS" ]; do
+        run_index=$((run_index + 1))
+        total_runs=$((total_runs + 1))
+        display_num=$((EVAL_DISPLAY_BASE + (run_index % 60)))
+        run_dir="$EVAL_OUT/${task_id}-r${eval_attempt}"
+
+        eval_session_start "$run_dir" ":$display_num"
+        setup_ok=1
+        # Source setup.sh in the current shell so background PIDs are tracked
+        # in EVAL_TASK_PIDS for clean teardown.
+        # shellcheck disable=SC1090,SC1091
+        if ! . "$EVAL_TASK_DIR/setup.sh" >"$run_dir/setup.log" 2>&1; then
+            setup_ok=0
+        fi
+
+        # Render frozen instruction.md with workspace absolute path only.
+        EVAL_PROMPT_FILE="$run_dir/instruction.rendered.md"
+        sed "s|__WORKSPACE__|$RUN_WORKSPACE|g" "$EVAL_TASK_DIR/instruction.md" >"$EVAL_PROMPT_FILE"
+        export EVAL_PROMPT_FILE
+
+        agent_metrics="$run_dir/agent-metrics.json"
+        started_ms=$(date +%s%3N)
+        if [ "$setup_ok" -eq 1 ]; then
+            sh "$adapter" "$agent_metrics" || true
+        fi
+        if [ ! -s "$agent_metrics" ]; then
+            jq -cn --arg agent "$EVAL_AGENT" --arg model "${EVAL_MODEL:-$EVAL_AGENT}" \
+                '{agent:$agent, model:$model, exit_code:1, timed_out:false, turns:0, tool_calls:0, script_fallbacks:0, input_tokens:null, output_tokens:null, cache_read_tokens:null, cost_usd:null}' \
+                >"$agent_metrics"
+        fi
+        ended_ms=$(date +%s%3N)
+        duration_ms=$((ended_ms - started_ms))
+
+        # Run deterministic verifier against the isolated session (untraced).
+        verify_out="$run_dir/verify.json"
+        if [ "$setup_ok" -eq 0 ]; then
+            jq -cn '{reward:0, detail:"setup failed (see setup.log)"}' >"$verify_out"
+        else
+            if env XDG_RUNTIME_DIR="$NESTED_RT" \
+                XDG_STATE_HOME="$run_dir/host-state" \
+                WAYLAND_DISPLAY="$NESTED_WAYLAND_DISPLAY" \
+                MINDE_SCREENSHOT_DIR="$MINDE_SCREENSHOT_DIR" \
+                PATH="$REPO_ROOT/scripts:$PATH" \
+                sh "$EVAL_TASK_DIR/tests/verify.sh" "$verify_out" >"$run_dir/verify.log" 2>&1; then
+                :
+            elif [ ! -s "$verify_out" ]; then
+                jq -cn '{reward:0, detail:"verifier failed without output (see verify.log)"}' >"$verify_out"
+            fi
+        fi
+
+        reward=$(jq -r '.reward // 0' "$verify_out")
+        detail=$(jq -r '.detail // ""' "$verify_out")
+        status=fail
+        if [ "$reward" = 1 ]; then
+            status=pass
+            total_passed=$((total_passed + 1))
+        fi
+
+        trace_json=$(summarize_trace "$TRACE_FILE")
+        mindectl_calls=$(printf '%s' "$trace_json" | jq -r '.mindectl_calls')
+        trace_errors=$(printf '%s' "$trace_json" | jq -r '(.errors + .refused)')
+        coord_clicks=$(printf '%s' "$trace_json" | jq -r '.coord_clicks')
+        duration_s=$(awk -v ms="$duration_ms" 'BEGIN { printf "%.1f", ms / 1000 }')
+
+        printf '%-28s %-8s %-6s %-8s %-6s %-6s %s\n' \
+            "${task_id}#${eval_attempt}" "$status" "$duration_s" \
+            "$mindectl_calls" "$trace_errors" "$coord_clicks" "$detail"
+
+        jq -cn \
+            --arg run_id "$run_stamp" \
+            --arg minde_commit "$MINDE_COMMIT" \
+            --argjson minde_dirty "$MINDE_DIRTY" \
+            --arg task_id "$task_id" \
+            --arg batch "$task_batch" \
+            --arg category "$task_category" \
+            --arg split "$task_split" \
+            --argjson attempt "$eval_attempt" \
+            --arg status "$status" \
+            --argjson reward "$reward" \
+            --argjson duration_ms "$duration_ms" \
+            --arg detail "$detail" \
+            --argjson browser_debug "$MINDE_EVAL_BROWSER_DEBUG" \
+            --arg trace_file "$TRACE_FILE" \
+            --slurpfile am "$agent_metrics" \
+            --argjson tr "$trace_json" \
+            '{
+              schema_version: 1,
+              run_id: $run_id,
+              minde_commit: $minde_commit,
+              minde_dirty: $minde_dirty,
+              task_id: $task_id,
+              batch: $batch,
+              category: $category,
+              split: $split,
+              attempt: $attempt,
+              browser_debug: ($browser_debug == 1),
+              status: $status,
+              reward: $reward,
+              duration_ms: $duration_ms,
+              detail: $detail,
+              trace_file: $trace_file,
+              agent: $am[0].agent,
+              model: $am[0].model,
+              thinking: ($am[0].thinking // null),
+              exit_code: $am[0].exit_code,
+              timed_out: $am[0].timed_out,
+              turns: $am[0].turns,
+              tool_calls: $am[0].tool_calls,
+              script_fallbacks: $am[0].script_fallbacks,
+              input_tokens: $am[0].input_tokens,
+              output_tokens: $am[0].output_tokens,
+              cache_read_tokens: $am[0].cache_read_tokens,
+              cost_usd: $am[0].cost_usd,
+              mindectl_calls: $tr.mindectl_calls,
+              refused: $tr.refused,
+              errors: $tr.errors,
+              coord_clicks: $tr.coord_clicks,
+              eval_calls: $tr.eval_calls,
+              a11y_calls: $tr.a11y_calls,
+              browser_calls: $tr.browser_calls,
+              typed_calls: $tr.typed_calls
+            }' >>"$RESULTS_FILE"
+
+        eval_stop_task_pids
+        nested_stop
+        eval_attempt=$((eval_attempt + 1))
+    done
+done
+
+printf '\nSummary: %d/%d passed (%d skipped). Results: %s\n' \
+    "$total_passed" "$total_runs" "$total_skipped" "$RESULTS_FILE"

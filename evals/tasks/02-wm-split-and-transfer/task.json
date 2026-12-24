@@ -1,0 +1,8 @@
+{
+  "id": "02-wm-split-and-transfer",
+  "batch": "core",
+  "category": "wm-intermediate",
+  "split": "public",
+  "timeout_sec": 180,
+  "requires": ["foot"]
+}
