@@ -487,15 +487,19 @@ Null denotes unavailable information. Locking forces content redaction."
                (not (layout:layout-spec (assq-ref arguments 'layout))))
       (fail 'unknown-layout))
     (when (eq? name 'arrange-pair!)
-      (unless (pair-target-available? group
-                                      (assq-ref arguments 'head)
-                                      (assq-ref arguments 'left)
-                                      (assq-ref arguments 'right))
-        (fail 'target-unavailable)))
+      (let ((reason (pair-target-unavailable-reason
+                     group
+                     (assq-ref arguments 'head)
+                     (assq-ref arguments 'left)
+                     (assq-ref arguments 'right))))
+        (when reason (fail 'target-unavailable `((reason . ,reason))))))
     (when (eq? name 'screenshot)
       (unless (screenshot-path-valid? (assq-ref arguments 'path)) (fail 'invalid-path))
       (when (and window (not (rust-call-if-bound 'wm-window-geometry window)))
-        (fail 'target-unavailable)))))
+        (fail 'target-unavailable
+              `((window . ,window)
+                (reason . window-not-visible)
+                (hint . "Window has no visible geometry; focus it first with focus-window! or omit window to capture the output.")))))))
 
 (define (split-target! name head index direction)
   (select-frame! name head index)
@@ -538,13 +542,16 @@ Null denotes unavailable information. Locking forces content redaction."
              (frame-leaves (current-tree)))))
   (and (not (eqv? left right)) (selected? left) (selected? right)))
 
-(define (pair-target-available? name head left right)
-  (and (eq? (require-group name) (current-group))
-       (= head (current-head-id))
-       (not (fullscreen-window))
-       (not (dynamic-group?))
-       (not (group-float? (current-group)))
-       (pair-eligible? left right #t)))
+(define (pair-target-unavailable-reason name head left right)
+  (cond
+   ((not (eq? (require-group name) (current-group))) 'inactive-group)
+   ((not (= head (current-head-id))) 'wrong-head)
+   ((fullscreen-window) 'fullscreen-active)
+   ((dynamic-group?) 'dynamic-group)
+   ((group-float? (current-group)) 'floating-group)
+   ((eqv? left right) 'duplicate-window)
+   ((not (pair-eligible? left right #t)) 'window-not-eligible)
+   (else #f)))
 
 (define (selected-width-plan name head index width)
   (and (eq? (require-group name) (current-group)) (eqv? head (current-head-id))
@@ -569,8 +576,8 @@ Null denotes unavailable information. Locking forces content redaction."
           (cons 'before before) (cons 'width width))))
 
 (define (pair-target! name head left right larger)
-  (unless (pair-target-available? name head left right)
-    (fail 'target-unavailable))
+  (let ((reason (pair-target-unavailable-reason name head left right)))
+    (when reason (fail 'target-unavailable `((reason . ,reason)))))
   (let* ((g (require-group name))
          (ids (list left right))
          (share (case larger ((left) 2/3) ((right) 1/3) ((equal) 1/2)))
@@ -597,7 +604,10 @@ Null denotes unavailable information. Locking forces content redaction."
   (when window
     (require-window window)
     (unless (rust-call-if-bound 'wm-window-geometry window)
-      (fail 'target-unavailable `((window . ,window)))))
+      (fail 'target-unavailable
+            `((window . ,window)
+              (reason . window-not-visible)
+              (hint . "Window has no visible geometry; focus it first with focus-window! or omit window to capture the output.")))))
   (let* ((call (if (rust-bound? 'wm-screenshot-checked)
                    'wm-screenshot-checked
                    'wm-screenshot))

@@ -179,6 +179,24 @@
                            (assq-ref summary 'actions)))
               (roundtrips? summary))))
 
+(check "typed action summaries include concise usage signatures"
+       (let* ((entry (find (lambda (e) (eq? (assq-ref e 'name) 'typed!))
+                           (search-actions "window")))
+              (legacy (find (lambda (e) (eq? (assq-ref e 'name) 'legacy!))
+                            (assq-ref (capabilities) 'actions))))
+         (and (equal? (assq-ref entry 'usage)
+                      "((window . integer>=1) [(enabled . boolean)] [(direction . left|right)] [(title . string)])")
+              (not (assq 'usage legacy)))))
+
+(check "unknown-parameter errors report expected parameter names and usage"
+       (let ((details (catch 'command-validation-error
+                        (lambda () (validate-command-arguments 'typed! '((id . 1))) #f)
+                        (lambda (key code details) details))))
+         (and (eq? (assq-ref details 'reason) 'unknown-parameter)
+              (eq? (assq-ref details 'parameter) 'id)
+              (equal? (assq-ref details 'expected) '(window enabled direction title))
+              (string? (assq-ref details 'usage)))))
+
 (if (zero? failures)
     (format #t "commands-test: all checks passed~%")
     (exit 1))

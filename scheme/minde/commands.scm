@@ -337,9 +337,51 @@ and alist (unique symbol keys). Compound types are (enum VALUE ...),
   "Whether COMMAND declares typed named parameters, including an empty list."
   (not (eq? #f (command-parameters command))))
 
+(define (parameter-type-label parameter)
+  (let ((type (assq-ref parameter 'type))
+        (enum (assq-ref parameter 'enum))
+        (min (assq-ref parameter 'minimum))
+        (max (assq-ref parameter 'maximum)))
+    (cond
+     (enum (string-join (map (lambda (v) (simple-format #f "~a" v)) enum) "|"))
+     ((and (pair? type) (eq? (car type) 'enum))
+      (string-join (map (lambda (v) (simple-format #f "~a" v)) (cdr type)) "|"))
+     ((and (pair? type) (eq? (car type) 'maybe))
+      (simple-format #f "~a|#f" (cadr type)))
+     ((and (eq? type 'integer) min max)
+      (simple-format #f "integer[~a..~a]" min max))
+     ((and (eq? type 'integer) min)
+      (simple-format #f "integer>=~a" min))
+     (else (simple-format #f "~a" type)))))
+
+(define (command-usage command)
+  (let ((params (and command (command-parameters command))))
+    (cond
+     ((not params) #f)
+     ((null? params) "()")
+     (else
+      (string-append
+       "("
+       (string-join
+        (map (lambda (p)
+               (let ((name (assq-ref p 'name))
+                     (label (parameter-type-label p))
+                     (req (assq-ref p 'required)))
+                 (if req
+                     (simple-format #f "(~a . ~a)" name label)
+                     (simple-format #f "[(~a . ~a)]" name label))))
+             params)
+        " ")
+       ")")))))
+
 (define (argument-error name reason parameter)
-  (throw 'command-validation-error 'invalid-argument
-         `((command . ,name) (reason . ,reason) (parameter . ,parameter))))
+  (let* ((command (and (memq reason '(unknown-parameter missing-parameter))
+                       (command-ref name)))
+         (usage (command-usage command)))
+    (throw 'command-validation-error 'invalid-argument
+           (append `((command . ,name) (reason . ,reason) (parameter . ,parameter))
+                   (if command `((expected . ,(command-arguments command))) '())
+                   (if usage `((usage . ,usage)) '())))))
 
 (define (validate-command-arguments name arguments)
   "Validate a named ARGUMENTS alist and return values in procedure order,
@@ -377,12 +419,14 @@ commands require their declared argument names but cannot validate types."
     (apply (command-procedure (command-ref name)) values)))
 
 (define (action-summary command)
-  `((name . ,(command-name command))
-    (category . ,(command-category command))
-    (summary . ,(command-summary command))
-    (typed? . ,(command-typed? command))
-    (scope . ,(command-scope command))
-    (effects . ,(command-effects command))))
+  (let ((usage (command-usage command)))
+    (append `((name . ,(command-name command))
+              (category . ,(command-category command))
+              (summary . ,(command-summary command))
+              (typed? . ,(command-typed? command))
+              (scope . ,(command-scope command))
+              (effects . ,(command-effects command)))
+            (if usage `((usage . ,usage)) '()))))
 
 (define %widget-tool
   '((name . mindectl-a11y)

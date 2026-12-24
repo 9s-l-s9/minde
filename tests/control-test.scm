@@ -970,14 +970,35 @@
   (let ((dup (act 'arrange-pair!
                   `((group . "I") (head . 0) (left . ,a) (right . ,a) (larger . equal)))))
     (check "arrange-pair! rejects duplicate window IDs" (code dup) 'target-unavailable)
+    (check "duplicate rejection explains reason"
+           (assq-ref (details dup) 'reason) 'duplicate-window)
     (check "duplicate rejection occurs at validation stage without effects"
            (assq-ref (assq-ref dup 'error) 'effects-may-have-occurred) #f))
   (let ((wrong-grp (act 'arrange-pair!
                         `((group . "II") (head . 0) (left . ,a) (right . ,b) (larger . equal)))))
     (check "arrange-pair! rejects inactive group at validation stage"
            (code wrong-grp) 'target-unavailable)
+    (check "inactive group rejection explains reason"
+           (assq-ref (details wrong-grp) 'reason) 'inactive-group)
     (check "inactive group rejection reports no effects"
            (assq-ref (assq-ref wrong-grp 'error) 'effects-may-have-occurred) #f)))
+
+;; Screenshot target-unavailable on a window without visible geometry reports
+;; window-not-visible and actionable guidance.
+(let ((saved (hash-ref %placements 70)))
+  (hash-remove! %placements 70)
+  (let ((reply (act 'screenshot
+                    '((path . "/tmp/minde-control-screenshots/hidden.png")
+                      (window . 70)))))
+    (check "hidden window screenshot fails with target-unavailable"
+           (code reply) 'target-unavailable)
+    (check "hidden window screenshot reports window ID and reason"
+           (list (assq-ref (details reply) 'window)
+                 (assq-ref (details reply) 'reason))
+           '(70 window-not-visible))
+    (check-true "hidden window screenshot provides recovery hint"
+                (string? (assq-ref (details reply) 'hint))))
+  (when saved (hash-set! %placements 70 saved)))
 
 ;; Checked screenshot primitive distinguishes destination-exists collisions from
 ;; generic rejections without falling back to legacy wm-screenshot.
