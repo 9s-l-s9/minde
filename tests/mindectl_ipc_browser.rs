@@ -981,6 +981,88 @@ fn click_script_hints_upload_and_fill_supports_select() {
     assert!(string(&fill_call, "functionDeclaration").contains("HTMLSelectElement"));
 }
 #[test]
+fn find_all_supports_cdp_gecko_and_batch_while_rejecting_non_find_ops() {
+    let payload = json::parse(
+        br#"{"matches":[{"tag":"input","id":"email","name":"email","type":"email","role":null,"label":"Work email","disabled":false,"bounds":{"x":10,"y":20,"width":200,"height":30,"space":"window"}},{"tag":"button","id":"next","name":null,"type":"submit","role":null,"label":"Continue","disabled":false,"bounds":null}],"total":2,"truncated":false}"#,
+    )
+    .unwrap();
+    for gecko in [false, true] {
+        let f = Fixture::setup(gecko);
+        f.state.lock().unwrap().value = obj!("value"=>payload.clone());
+        let reply = f.run("find", &["--selector", "input,button", "--all"]);
+        assert_eq!(field(&reply, "result"), &payload);
+        assert_eq!(
+            f.count(if gecko {
+                "GetWindowRect"
+            } else {
+                "Page.getLayoutMetrics"
+            }),
+            1
+        );
+        let call = f.page_calls().pop().unwrap();
+        let script = string(
+            &call,
+            if gecko {
+                "script"
+            } else {
+                "functionDeclaration"
+            },
+        );
+        assert!(script.contains("const limit = 50;"));
+        assert!(script.contains("truncated: total > limit"));
+        assert!(!script.contains("matches.length !== 1"));
+        assert!(!script.contains(".value"));
+
+        let batch = f.batch(r#"[{"op":"find","selector":"input","all":true}]"#);
+        assert_eq!(
+            field(&batch, "results"),
+            &Json::Array(vec![payload.clone()])
+        );
+    }
+
+    let f = Fixture::setup(false);
+    f.state.lock().unwrap().value = obj!("value"=>obj!("bounds"=>Json::Null));
+    let single = f.batch(r##"[{"op":"find","selector":"#only","all":false}]"##);
+    assert_eq!(
+        field(&single, "results"),
+        &Json::Array(vec![obj!("bounds"=>Json::Null)])
+    );
+    let call = f.page_calls().pop().unwrap();
+    assert!(string(&call, "functionDeclaration").contains("matches.length !== 1"));
+
+    f.state.lock().unwrap().value = obj!("error"=>"ambiguous");
+    let ambiguous = f.run("find", &["--selector", "input"]);
+    fail(&ambiguous, "ambiguous");
+    assert!(string(&ambiguous, "message").contains("--all"));
+
+    partial(
+        &f.batch(r#"[{"op":"find","selector":"input","all":"yes"}]"#),
+        "invalid-arguments",
+        0,
+    );
+    partial(
+        &f.batch(r#"[{"op":"click","selector":"button","all":false}]"#),
+        "invalid-arguments",
+        0,
+    );
+    for op in ["click", "fill", "upload", "text", "eval", "tabs", "batch"] {
+        let (n, out) = f.raw(op, &["--all"], true, "");
+        assert_eq!(n, 2, "expected usage failure for {op} --all");
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("--all applies only to find")
+        );
+    }
+    let (n, out) = f.raw("surfaces", &["--all"], false, "");
+    assert_eq!(n, 2);
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("do not apply to surfaces")
+    );
+}
+#[test]
 fn ordered_surfaces_with_commands() {
     let f = Fixture::setup(false);
     let reply = f.run("surfaces", &[]);

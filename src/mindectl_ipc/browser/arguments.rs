@@ -145,6 +145,9 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
                 return Err(0);
             }
             "--json" if inline.is_none() => {}
+            "--all" if inline.is_none() => {
+                item.set("all", Json::Bool(true)).unwrap();
+            }
             "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" | "--file" => {
                 let v = value(name, inline, &mut args, out, false)?;
                 match name {
@@ -224,12 +227,15 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
         if matches!(&item,Json::Object(fields) if !fields.is_empty()) {
             return Err(usage(
                 out,
-                "--selector, --expression, --value and --file do not apply to surfaces",
+                "--selector, --expression, --value, --file and --all do not apply to surfaces",
                 false,
             ));
         }
     } else if window.is_none() {
         return Err(usage(out, "a window ID is required", false));
+    }
+    if op != "find" && item.get("all").is_some() {
+        return Err(usage(out, "--all applies only to find", false));
     }
     item.set("op", op.into_owned().into()).unwrap();
     let socket = std::path::absolute(socket.unwrap_or_else(paths::ipc_socket))

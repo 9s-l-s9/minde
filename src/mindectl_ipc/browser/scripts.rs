@@ -21,6 +21,52 @@ pub const FIND: &str = r##"
     return {value: {bounds: {x: left + x * zoom, y: top + y * zoom,
                              width: w * zoom, height: h * zoom, space: "window"}}};
 "##;
+pub const FIND_ALL: &str = r##"
+(() => {
+    if (document.visibilityState !== "visible" || window.visualViewport?.scale !== 1)
+        return {error: "viewport-unavailable"};
+    VIEWPORT
+    const list = document.querySelectorAll(SELECTOR);
+    const total = list.length;
+    const limit = 50;
+    const {width, height} = window.visualViewport;
+    const clip = s => {
+        const t = String(s || "").replace(/\s+/g, " ").trim();
+        return t ? t.slice(0, 80) : null;
+    };
+    const attr = (el, k) => {
+        const v = el.getAttribute(k);
+        return v === null || v === "" ? null : String(v).slice(0, 80);
+    };
+    const matches = [];
+    for (let i = 0; i < total && i < limit; i++) {
+        const element = list[i];
+        const r = element.getBoundingClientRect();
+        const x = Math.max(0, r.left), y = Math.max(0, r.top);
+        const w = Math.min(width, r.right) - x, h = Math.min(height, r.bottom) - y;
+        let bounds = null;
+        if (w > 0 && h > 0 && element.contains(document.elementFromPoint(x + w/2, y + h/2))) {
+            bounds = {x: left + x * zoom, y: top + y * zoom,
+                      width: w * zoom, height: h * zoom, space: "window"};
+        }
+        const label = attr(element, "aria-label")
+            || attr(element, "placeholder")
+            || ((element instanceof HTMLButtonElement || element instanceof HTMLAnchorElement)
+                && !element.isContentEditable ? clip(element.innerText) : null);
+        matches.push({
+            tag: String(element.tagName || "").toLowerCase(),
+            id: attr(element, "id"),
+            name: attr(element, "name"),
+            type: attr(element, "type"),
+            role: attr(element, "role"),
+            label,
+            disabled: Boolean(element.matches?.(":disabled")),
+            bounds
+        });
+    }
+    return {value: {matches, total, truncated: total > limit}};
+})()
+"##;
 pub const CDP_VIEWPORT: &str = r##"
     const zoom = ZOOM;
     const border = Math.max(0, (outerWidth - innerWidth * zoom) / 2);

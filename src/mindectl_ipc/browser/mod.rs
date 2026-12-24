@@ -157,11 +157,12 @@ fn validate(item: &Json) -> Result<&str> {
         _ => &[],
     };
     if required.iter().any(|k| item.get(k).is_none())
-        || fields.iter().any(|(k, v)| {
-            !matches!(v, Json::String(_))
-                || !k.as_str().is_some_and(|k| {
-                    k == "op" || required.contains(&k) || op == "text" && k == "selector"
-                })
+        || fields.iter().any(|(k, v)| match (op, k.as_str()) {
+            (_, Some("op")) => !matches!(v, Json::String(_)),
+            ("find", Some("all")) => !matches!(v, Json::Bool(_)),
+            ("text", Some("selector")) => !matches!(v, Json::String(_)),
+            (_, Some(k)) if required.contains(&k) => !matches!(v, Json::String(_)),
+            _ => true,
         })
     {
         return Err(Failure::new(
@@ -170,6 +171,22 @@ fn validate(item: &Json) -> Result<&str> {
         ));
     }
     Ok(op)
+}
+fn viewport_script(c: &mut Client) -> Result<String> {
+    if c.gecko() {
+        Ok(scripts::GECKO_VIEWPORT
+            .replace("FRAME", &c.call("GetWindowRect", obj!(), false)?.output()))
+    } else {
+        let metrics = c.call("Page.getLayoutMetrics", obj!(), true)?;
+        Ok(scripts::CDP_VIEWPORT.replace(
+            "ZOOM",
+            &metrics
+                .field("cssVisualViewport")?
+                .get("zoom")
+                .unwrap_or(&1usize.into())
+                .output(),
+        ))
+    }
 }
 fn operation(c: &mut Client, item: &Json, op: &str) -> Result<Json> {
     match op {
@@ -184,42 +201,44 @@ fn operation(c: &mut Client, item: &Json, op: &str) -> Result<Json> {
         }
         _ => {}
     }
-    let body = match op {
-        "find" => {
-            let viewport = if c.gecko() {
-                scripts::GECKO_VIEWPORT
-                    .replace("FRAME", &c.call("GetWindowRect", obj!(), false)?.output())
-            } else {
-                let metrics = c.call("Page.getLayoutMetrics", obj!(), true)?;
-                scripts::CDP_VIEWPORT.replace(
-                    "ZOOM",
-                    &metrics
-                        .field("cssVisualViewport")?
-                        .get("zoom")
-                        .unwrap_or(&1usize.into())
-                        .output(),
-                )
-            };
-            scripts::FIND.replace("VIEWPORT", &viewport)
-        }
-        "click" => scripts::CLICK.into(),
-        "fill" => scripts::FILL.replace("VALUE", &item.field("value")?.output()),
-        _ => "return {value: element.innerText ?? element.textContent};".into(),
+    let expression = if op == "find" && item.get("all") == Some(&Json::Bool(true)) {
+        let viewport = viewport_script(c)?;
+        let (before, rest) = scripts::FIND_ALL.split_once("SELECTOR").unwrap();
+        format!(
+            "{}{}{}",
+            before.replace("VIEWPORT", &viewport),
+            item.field("selector")?.output(),
+            rest
+        )
+    } else {
+        let body = match op {
+            "find" => scripts::FIND.replace("VIEWPORT", &viewport_script(c)?),
+            "click" => scripts::CLICK.into(),
+            "fill" => scripts::FILL.replace("VALUE", &item.field("value")?.output()),
+            _ => "return {value: element.innerText ?? element.textContent};".into(),
+        };
+        let (before, rest) = scripts::ELEMENT.split_once("SELECTOR").unwrap();
+        format!(
+            "{before}{}{}",
+            item.field("selector")?.output(),
+            rest.replace("BODY", &body)
+        )
     };
-    let (before, rest) = scripts::ELEMENT.split_once("SELECTOR").unwrap();
-    let expression = format!(
-        "{before}{}{}",
-        item.field("selector")?.output(),
-        rest.replace("BODY", &body)
-    );
     let result = c.evaluate_helper(expression)?;
     if let Some(err) = result.get("error") {
+        let code = err.string()?;
         let message = result
             .get("message")
             .and_then(|m| m.string().ok())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("{op} failed for the selected element"));
-        return Err(Failure::new(err.string()?, message));
+            .unwrap_or_else(|| {
+                if op == "find" && code == "ambiguous" {
+                    "find matched multiple elements; narrow the selector or pass --all for read-only discovery".into()
+                } else {
+                    format!("{op} failed for the selected element")
+                }
+            });
+        return Err(Failure::new(code, message));
     }
     result.field("value").cloned()
 }

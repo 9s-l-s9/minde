@@ -1,5 +1,5 @@
 usage: minde-browser [-h] [--window WINDOW] [--json] [--ipc-socket IPC_SOCKET]
-                     [--selector SELECTOR] [--expression EXPRESSION]
+                     [--selector SELECTOR] [--all] [--expression EXPRESSION]
                      [--value VALUE] [--file PATH]
                      {status,tabs,text,eval,find,click,fill,upload,screenshot,batch,surfaces}
                      [WINDOW-ID]
@@ -16,7 +16,10 @@ options:
   --window WINDOW       alternative to the positional window ID
   --json                emit JSON output (the default for all operations)
   --ipc-socket IPC_SOCKET
-  --selector SELECTOR   CSS selector, unique within the selected page
+  --selector SELECTOR   CSS selector, unique within the selected page (or
+                        multi-match when paired with find --all)
+  --all                 for find only: return up to 50 matching elements in
+                        DOM order (metadata and visible bounds, no field values)
   --expression EXPRESSION
                         JavaScript expression for eval (or pass positionally)
   --value VALUE         replacement text or option for fill
