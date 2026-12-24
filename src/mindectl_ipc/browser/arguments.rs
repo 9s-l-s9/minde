@@ -126,7 +126,6 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
     let mut window = None;
     let mut socket = None;
     let mut position = Vec::new();
-    let mut json = false;
     let mut item = obj!();
     let mut args = raw.iter();
     while let Some(arg) = args.next() {
@@ -145,7 +144,7 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
                 out.stdout.extend(HELP.as_bytes());
                 return Err(0);
             }
-            "--json" if inline.is_none() => json = true,
+            "--json" if inline.is_none() => {}
             "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" => {
                 let v = value(name, inline, &mut args, out, false)?;
                 match name {
@@ -189,6 +188,18 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
             false,
         ));
     }
+    if op == "eval"
+        && ((window.is_some() && position.len() == 2) || (window.is_none() && position.len() == 3))
+    {
+        if item.get("expression").is_some() {
+            return Err(usage(out, "provide the eval expression only once", false));
+        }
+        item.set(
+            "expression",
+            Json::from(position.pop().unwrap().as_os_str()),
+        )
+        .unwrap();
+    }
     if position.len() > 2 {
         return Err(usage(
             out,
@@ -219,8 +230,6 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
         }
     } else if window.is_none() {
         return Err(usage(out, "a window ID is required", false));
-    } else if json {
-        return Err(usage(out, "--json applies only to surfaces", false));
     }
     item.set("op", op.into_owned().into()).unwrap();
     let socket = std::path::absolute(socket.unwrap_or_else(paths::ipc_socket))
@@ -239,14 +248,25 @@ pub(super) fn mindectl(args: &[OsString], out: &mut Output, surfaces: bool) -> i
     {
         return super::run_standalone(args, out);
     }
+    if !surfaces && args.first().is_some_and(|v| v == "surfaces") {
+        return mindectl(&args[1..], out, true);
+    }
     let mut argv = Vec::new();
     if surfaces {
         argv.push("surfaces".into())
     } else {
-        let [op, id, ..] = args else {
+        let [first, second, ..] = args else {
             out.stderr
                 .extend(b"usage: mindectl browser OP WINDOW-ID [OPTIONS]\n");
             return 2;
+        };
+        let (op, id) = if !first.is_empty()
+            && first.as_bytes().iter().all(u8::is_ascii_digit)
+            && OPS.contains(&second.to_string_lossy().as_ref())
+        {
+            (second, first)
+        } else {
+            (first, second)
         };
         if id.is_empty() || !id.as_bytes().iter().all(u8::is_ascii_digit) {
             out.stderr

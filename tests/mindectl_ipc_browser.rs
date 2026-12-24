@@ -860,6 +860,35 @@ fn reject_duplicate_target_options() {
     assert!(f.state.lock().unwrap().ipc.is_empty())
 }
 #[test]
+fn browser_cli_accepts_json_and_positional_eval() {
+    let f = Fixture::setup(false);
+    assert_eq!(field(&f.run("text", &["--json"]), "result"), &text().into());
+    assert_eq!(
+        field(&f.run("status", &["--json"]), "result")
+            .field("ready")
+            .unwrap(),
+        &true.into()
+    );
+    assert_eq!(
+        field(&f.run("eval", &["--expression", "1+1", "--json"]), "result"),
+        &text().into()
+    );
+    assert_eq!(field(&f.run("eval", &["1+1"]), "result"), &text().into());
+    assert_eq!(
+        field(&f.run("eval", &["1+1", "--json"]), "result"),
+        &text().into()
+    );
+    let (n, out) = f.raw("eval", &["1+1", "--expression", "2+2"], true, "");
+    assert_eq!(n, 2);
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("eval expression only once")
+    );
+    let (n, _) = f.raw("eval", &["1+1", "2+2"], true, "");
+    assert_eq!(n, 2);
+}
+#[test]
 fn surfaces_rejects_page_options_with_or_without_window() {
     let f = Fixture::new();
     for target in [true, false] {

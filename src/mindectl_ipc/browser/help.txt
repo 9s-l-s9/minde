@@ -14,11 +14,11 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --window WINDOW       alternative to the positional window ID
-  --json                emit surfaces as JSON (the default)
+  --json                emit JSON output (the default for all operations)
   --ipc-socket IPC_SOCKET
   --selector SELECTOR   CSS selector, unique within the selected page
   --expression EXPRESSION
-                        JavaScript expression for eval
+                        JavaScript expression for eval (or pass positionally)
   --value VALUE         replacement text for fill
 
 batch reads a JSON array from stdin, e.g. [{"op":"text"}]. find returns
