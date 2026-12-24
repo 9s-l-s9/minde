@@ -52,7 +52,9 @@ pub const FIND_ALL: &str = r##"
         const label = attr(element, "aria-label")
             || attr(element, "placeholder")
             || ((element instanceof HTMLButtonElement || element instanceof HTMLAnchorElement)
-                && !element.isContentEditable ? clip(element.innerText) : null);
+                && !element.isContentEditable
+                && !element.querySelector("input,textarea,select,[contenteditable]")
+                ? clip(element.innerText) : null);
         matches.push({
             tag: String(element.tagName || "").toLowerCase(),
             id: attr(element, "id"),

@@ -1012,6 +1012,7 @@ fn find_all_supports_cdp_gecko_and_batch_while_rejecting_non_find_ops() {
         assert!(script.contains("truncated: total > limit"));
         assert!(!script.contains("matches.length !== 1"));
         assert!(!script.contains(".value"));
+        assert!(script.contains("input,textarea,select,[contenteditable]"));
 
         let batch = f.batch(r#"[{"op":"find","selector":"input","all":true}]"#);
         assert_eq!(

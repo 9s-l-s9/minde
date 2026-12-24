@@ -2633,11 +2633,48 @@ mod tests {
             );
             assert!(receiver.try_recv().is_err());
         }
-        let shot_dir = crate::screenshot::directory().unwrap();
-        std::fs::create_dir_all(&shot_dir).unwrap();
-        let existing = shot_dir.join(format!("minde-test-collision-{}.png", std::process::id()));
-        std::fs::write(&existing, b"existing").unwrap();
+        struct ShotDirGuard {
+            dir: std::path::PathBuf,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for ShotDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+                match &self.prev {
+                    Some(v) => unsafe { std::env::set_var("MINDE_SCREENSHOT_DIR", v) },
+                    None => unsafe { std::env::remove_var("MINDE_SCREENSHOT_DIR") },
+                }
+            }
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let shot_root =
+            std::env::temp_dir().join(format!("minde-guile-shot-{}-{unique}", std::process::id()));
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&shot_root)
+            .unwrap();
+        let shot_dir = shot_root.join("shots");
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&shot_dir)
+            .unwrap();
+        let _shot_guard = ShotDirGuard {
+            dir: shot_root.clone(),
+            prev: std::env::var_os("MINDE_SCREENSHOT_DIR"),
+        };
+        unsafe { std::env::set_var("MINDE_SCREENSHOT_DIR", &shot_dir) };
+        let existing = shot_dir.join("existing.png");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&existing)
+            .unwrap();
         let existing_str = existing.to_string_lossy().replace('"', "\\\"");
+        let outside_str = shot_root
+            .join("outside.png")
+            .to_string_lossy()
+            .replace('"', "\\\"");
         assert_eq!(
             eval_string(&format!("(wm-screenshot \"{existing_str}\")")),
             Some(ffi::SCM_BOOL_F)
@@ -2649,10 +2686,9 @@ mod tests {
             Some(ffi::SCM_BOOL_T)
         );
         assert_eq!(
-            eval_string("(wm-screenshot-checked \"/tmp/minde-outside-shot.png\")"),
+            eval_string(&format!("(wm-screenshot-checked \"{outside_str}\")")),
             Some(ffi::SCM_BOOL_F)
         );
-        let _ = std::fs::remove_file(&existing);
         assert!(receiver.try_recv().is_err());
     }
 }
