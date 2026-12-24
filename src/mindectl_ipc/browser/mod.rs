@@ -388,21 +388,23 @@ fn run(item: &Json, wid: &str, socket: &Path, input: &mut dyn Read) -> Result<(J
             if !verify && op == "status" {
                 return Ok(probe(&endpoint, &target.app));
             }
-            let endpoint = endpoint.as_ref().map_err(|e| {
+            let decorate_debug_unavailable = |e: &Failure| {
                 let mut err = e.clone();
                 if err.code == "debug-unavailable" {
                     err = err
                         .with_reason("no-debug-endpoint")
                         .with_next(format!("mindectl surfaces {wid}"));
                     err.message.push_str(&format!(
-                        "; inspect available control surfaces with mindectl surfaces {wid}"
+                        "; inspect available surfaces with mindectl surfaces {wid} or drive visually with mindectl call screenshot '((window . {wid}) (grid . #t))' --wait and mindectl help send-input!"
                     ));
                 }
                 err
-            })?;
+            };
+            let endpoint = endpoint.as_ref().map_err(decorate_debug_unavailable)?;
             let c = match client.as_mut() {
                 Some(c) => c,
-                None => client.insert(Client::open(endpoint)?),
+                None => client
+                    .insert(Client::open(endpoint).map_err(|e| decorate_debug_unavailable(&e))?),
             };
             if verify {
                 let tabs = c.tabs()?;
