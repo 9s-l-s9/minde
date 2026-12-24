@@ -1,0 +1,8 @@
+{
+  "id": "07-wm-multi-group-triage",
+  "batch": "core",
+  "category": "wm-multi-group",
+  "split": "public",
+  "timeout_sec": 180,
+  "requires": ["foot"]
+}

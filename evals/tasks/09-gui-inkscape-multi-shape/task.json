@@ -1,0 +1,8 @@
+{
+  "id": "09-gui-inkscape-multi-shape",
+  "batch": "gui",
+  "category": "gui-app",
+  "split": "public",
+  "timeout_sec": 210,
+  "requires": ["inkscape", "identify"]
+}

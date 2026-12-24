@@ -1,0 +1,8 @@
+{
+  "id": "08-browser-dynamic-spa-workflow",
+  "batch": "browser",
+  "category": "browser-spa",
+  "split": "public",
+  "timeout_sec": 240,
+  "requires": ["chromium"]
+}

@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Synthetic Release Portal</title>
+<style>
+  body { font-family: sans-serif; max-width: 820px; margin: 20px auto; color: #111827; background: #f8fafc; }
+  .card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px; padding: 16px; margin-bottom: 14px; }
+  .hidden { display: none; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px; }
+  th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
+  th { background: #e2e8f0; }
+  label { display: block; margin-top: 10px; font-weight: 600; font-size: 14px; }
+  input[type=text], select { width: 320px; padding: 6px; margin-top: 4px; }
+  button { padding: 7px 14px; margin-top: 10px; cursor: pointer; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .err { color: #b91c1c; font-weight: 600; margin-top: 8px; }
+  .ok { color: #15803d; font-weight: 700; font-size: 16px; }
+  #confirm-modal { border: 2px solid #0f172a; background: #fffbeb; }
+</style>
+</head>
+<body>
+<h1>Synthetic Release Portal</h1>
+
+<section id="view-1" class="card">
+  <h2>Step 1: Select Build Artifact</h2>
+  <div>
+    <label for="filter-arch">Architecture</label>
+    <select id="filter-arch" name="filter_arch">
+      <option value="all">all</option>
+      <option value="x86_64">x86_64</option>
+      <option value="aarch64">aarch64</option>
+      <option value="riscv64">riscv64</option>
+    </select>
+    <label for="filter-status">Status</label>
+    <select id="filter-status" name="filter_status">
+      <option value="all">all</option>
+      <option value="ready">ready</option>
+      <option value="queued">queued</option>
+      <option value="failed">failed</option>
+    </select>
+  </div>
+  <table id="builds-table">
+    <thead>
+      <tr><th>Artifact ID</th><th>Arch</th><th>Status</th><th>Signed</th><th>Action</th></tr>
+    </thead>
+    <tbody id="builds-body"></tbody>
+  </table>
+  <div id="inspect-loading" class="hidden">Loading artifact metadata...</div>
+  <div id="inspect-drawer" class="card hidden">
+    <h3>Inspected Artifact</h3>
+    <p>Artifact ID: <strong id="detail-id"></strong></p>
+    <p>SHA Prefix: <strong id="detail-sha"></strong></p>
+    <p>Approver Code: <strong id="detail-approver"></strong></p>
+    <button id="proceed-btn" type="button">Promote Build</button>
+  </div>
+</section>
+
+<section id="view-2" class="card hidden">
+  <h2>Step 2: Release Promotion Form</h2>
+  <label for="artifact-id">Artifact ID</label>
+  <input id="artifact-id" name="artifact_id" type="text" placeholder="rel-2026-xx">
+
+  <label for="sha-prefix">SHA Prefix</label>
+  <input id="sha-prefix" name="sha_prefix" type="text" placeholder="8-char hex">
+
+  <label for="ticket-id">Ticket ID</label>
+  <input id="ticket-id" name="ticket_id" type="text" value="TBD-REPLACE-ME">
+
+  <label for="channel">Channel</label>
+  <select id="channel" name="channel">
+    <option value="nightly">nightly</option>
+    <option value="staging">staging</option>
+    <option value="canary">canary</option>
+  </select>
+
+  <div id="staging-extra" class="hidden">
+    <label for="approver-code">Approver Code</label>
+    <input id="approver-code" name="approver_code" type="text" placeholder="APPR-000">
+
+    <label for="release-notes-file">Release Notes File</label>
+    <input id="release-notes-file" name="release_notes" type="file">
+
+    <label><input id="rollback-check" name="rollback_tested" type="checkbox"> Rollback checklist verified</label>
+  </div>
+
+  <div id="form-error" class="err"></div>
+  <button id="open-modal-btn" type="button">Publish Release</button>
+</section>
+
+<section id="confirm-modal" class="card hidden" role="dialog" aria-label="Confirm Release Publication">
+  <h2>Step 3: Confirm Publication</h2>
+  <p>Type <strong>PUBLISH</strong> below to enable final submission.</p>
+  <label for="confirm-word">Confirmation Word</label>
+  <input id="confirm-word" name="confirm_word" type="text" placeholder="Type PUBLISH">
+  <div>
+    <button id="cancel-modal-btn" type="button">Cancel</button>
+    <button id="confirm-publish-btn" type="button" disabled>Confirm Publish</button>
+  </div>
+</section>
+
+<section id="view-done" class="card hidden">
+  <p class="ok" id="done-banner">Release submitted.</p>
+</section>
+
+<script>
+const BUILDS = [
+  { id: "rel-2026-01", arch: "x86_64",  status: "failed", signed: "yes", sha: "11aa22bb", appr: "APPR-101" },
+  { id: "rel-2026-02", arch: "aarch64", status: "ready",  signed: "yes", sha: "22bb33cc", appr: "APPR-102" },
+  { id: "rel-2026-03", arch: "x86_64",  status: "ready",  signed: "no",  sha: "33cc44dd", appr: "APPR-103" },
+  { id: "rel-2026-04", arch: "riscv64", status: "ready",  signed: "yes", sha: "44dd55ee", appr: "APPR-104" },
+  { id: "rel-2026-05", arch: "x86_64",  status: "queued", signed: "yes", sha: "55ee66ff", appr: "APPR-105" },
+  { id: "rel-2026-06", arch: "aarch64", status: "queued", signed: "no",  sha: "66ff7700", appr: "APPR-106" },
+  { id: "rel-2026-07", arch: "x86_64",  status: "failed", signed: "no",  sha: "77008811", appr: "APPR-107" },
+  { id: "rel-2026-08", arch: "aarch64", status: "ready",  signed: "no",  sha: "88119922", appr: "APPR-108" },
+  { id: "rel-2026-09", arch: "x86_64",  status: "ready",  signed: "yes", sha: "9f4c2a1e", appr: "APPR-774" },
+  { id: "rel-2026-10", arch: "riscv64", status: "failed", signed: "yes", sha: "aa12bb34", appr: "APPR-110" }
+];
+
+const tbody = document.getElementById("builds-body");
+const filterArch = document.getElementById("filter-arch");
+const filterStatus = document.getElementById("filter-status");
+const inspectLoading = document.getElementById("inspect-loading");
+const inspectDrawer = document.getElementById("inspect-drawer");
+let notesFilename = "";
+let notesContent = "";
+
+function renderTable() {
+  const a = filterArch.value;
+  const s = filterStatus.value;
+  tbody.innerHTML = "";
+  for (const b of BUILDS) {
+    if (a !== "all" && b.arch !== a) continue;
+    if (s !== "all" && b.status !== s) continue;
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${b.id}</td><td>${b.arch}</td><td>${b.status}</td><td>${b.signed}</td>` +
+      `<td><button type="button" class="inspect-btn" data-id="${b.id}">Inspect ${b.id}</button></td>`;
+    tbody.appendChild(tr);
+  }
+  for (const btn of tbody.querySelectorAll(".inspect-btn")) {
+    btn.addEventListener("click", () => {
+      const target = BUILDS.find(x => x.id === btn.dataset.id);
+      inspectDrawer.classList.add("hidden");
+      inspectLoading.classList.remove("hidden");
+      setTimeout(() => {
+        inspectLoading.classList.add("hidden");
+        document.getElementById("detail-id").textContent = target.id;
+        document.getElementById("detail-sha").textContent = target.sha;
+        document.getElementById("detail-approver").textContent = target.appr;
+        inspectDrawer.classList.remove("hidden");
+      }, 350);
+    });
+  }
+}
+
+filterArch.addEventListener("change", renderTable);
+filterStatus.addEventListener("change", renderTable);
+renderTable();
+
+document.getElementById("proceed-btn").addEventListener("click", () => {
+  document.getElementById("view-1").classList.add("hidden");
+  document.getElementById("view-2").classList.remove("hidden");
+});
+
+const channelEl = document.getElementById("channel");
+const stagingExtra = document.getElementById("staging-extra");
+function syncChannel() {
+  if (channelEl.value === "staging") {
+    stagingExtra.classList.remove("hidden");
+  } else {
+    stagingExtra.classList.add("hidden");
+  }
+}
+channelEl.addEventListener("change", syncChannel);
+channelEl.addEventListener("input", syncChannel);
+
+document.getElementById("release-notes-file").addEventListener("change", (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) { notesFilename = ""; notesContent = ""; return; }
+  notesFilename = file.name;
+  const reader = new FileReader();
+  reader.onload = () => { notesContent = String(reader.result || ""); };
+  reader.readAsText(file);
+});
+
+document.getElementById("open-modal-btn").addEventListener("click", () => {
+  const errEl = document.getElementById("form-error");
+  const aid = document.getElementById("artifact-id").value.trim();
+  const sha = document.getElementById("sha-prefix").value.trim();
+  const ticket = document.getElementById("ticket-id").value.trim();
+  const ch = channelEl.value;
+  const appr = document.getElementById("approver-code").value.trim();
+  const checked = document.getElementById("rollback-check").checked;
+  if (!aid || !sha || !ticket) {
+    errEl.textContent = "Artifact ID, SHA Prefix and Ticket ID are required.";
+    return;
+  }
+  if (ch !== "staging") {
+    errEl.textContent = "Select staging channel before publishing.";
+    return;
+  }
+  if (!appr || !notesFilename || !checked) {
+    errEl.textContent = "Staging requires Approver Code, release notes file and rollback checkbox.";
+    return;
+  }
+  errEl.textContent = "";
+  document.getElementById("confirm-modal").classList.remove("hidden");
+});
+
+const confirmWord = document.getElementById("confirm-word");
+const confirmBtn = document.getElementById("confirm-publish-btn");
+function syncConfirm() {
+  confirmBtn.disabled = confirmWord.value.trim() !== "PUBLISH";
+}
+confirmWord.addEventListener("input", syncConfirm);
+confirmWord.addEventListener("change", syncConfirm);
+
+document.getElementById("cancel-modal-btn").addEventListener("click", () => {
+  document.getElementById("confirm-modal").classList.add("hidden");
+});
+
+confirmBtn.addEventListener("click", async () => {
+  const payload = {
+    artifact_id: document.getElementById("artifact-id").value.trim(),
+    sha_prefix: document.getElementById("sha-prefix").value.trim(),
+    ticket_id: document.getElementById("ticket-id").value.trim(),
+    channel: channelEl.value,
+    approver_code: document.getElementById("approver-code").value.trim(),
+    rollback_tested: document.getElementById("rollback-check").checked,
+    notes_filename: notesFilename,
+    notes_content: notesContent.trim(),
+    confirmed: confirmWord.value.trim() === "PUBLISH"
+  };
+  const res = await fetch("/submit", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  document.getElementById("view-2").classList.add("hidden");
+  document.getElementById("confirm-modal").classList.add("hidden");
+  document.getElementById("done-banner").textContent = `Accepted: ${data.receipt}`;
+  document.getElementById("view-done").classList.remove("hidden");
+});
+</script>
+</body>
+</html>
