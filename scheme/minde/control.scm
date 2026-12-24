@@ -47,6 +47,7 @@
 (define %capabilities #f)
 (define %receipt-limit 256)
 (define %issued 0)
+(define %screenshot-seq 0)
 (define %receipt-floor 0)
 (define %receipts (make-hash-table))
 (define %performing? #f)
@@ -494,7 +495,13 @@ Null denotes unavailable information. Locking forces content redaction."
                      (assq-ref arguments 'right))))
         (when reason (fail 'target-unavailable `((reason . ,reason))))))
     (when (eq? name 'screenshot)
-      (unless (screenshot-path-valid? (assq-ref arguments 'path)) (fail 'invalid-path))
+      (let ((path (assq-ref arguments 'path))
+            (grid (assq-ref arguments 'grid)))
+        (if path
+            (unless (screenshot-path-valid? path) (fail 'invalid-path))
+            (unless (string? (rust-call-if-bound 'wm-screenshot-directory))
+              (fail 'invalid-path)))
+        (when grid (parse-grid-step grid)))
       (when (and window (not (rust-call-if-bound 'wm-window-geometry window)))
         (fail 'target-unavailable
               `((window . ,window)
@@ -599,27 +606,54 @@ Null denotes unavailable information. Locking forces content redaction."
     (fail 'request-rejected `((window . ,id))))
   `((window . ,id) (completion . window-disappeared)))
 
-(define (screenshot-target! path window)
-  (unless (screenshot-path-valid? path) (fail 'invalid-path `((path . ,path))))
-  (when window
-    (require-window window)
-    (unless (rust-call-if-bound 'wm-window-geometry window)
-      (fail 'target-unavailable
-            `((window . ,window)
-              (reason . window-not-visible)
-              (hint . "Window has no visible geometry; focus it first with focus-window! or omit window to capture the output.")))))
-  (let* ((call (if (rust-bound? 'wm-screenshot-checked)
-                   'wm-screenshot-checked
-                   'wm-screenshot))
-         (result (if window (rust-call-if-bound call path window)
-                     (rust-call-if-bound call path))))
-    (cond
-     ((eq? result 'destination-exists)
-      (fail 'destination-exists `((path . ,path))))
-     ((not (integer? result))
-      (fail 'request-rejected))
-     (else
-      `((token . ,result) (operation . screenshot) (path . ,path))))))
+(define (next-screenshot-path)
+  (let ((dir (rust-call-if-bound 'wm-screenshot-directory)))
+    (unless (and (string? dir) (not (string-null? dir)))
+      (fail 'invalid-path))
+    (set! %screenshot-seq (+ %screenshot-seq 1))
+    (string-append dir "/shot-" %session "-" (number->string %screenshot-seq) ".png")))
+
+(define (parse-grid-step grid)
+  (cond
+   ((not grid) #f)
+   ((eq? grid #t) 100)
+   ((and (exact-integer? grid) (<= 25 grid 400)) grid)
+   (else (fail 'invalid-argument
+               '((command . screenshot) (reason . type-or-constraint) (parameter . grid))))))
+
+(define (screenshot-target! path window grid)
+  (let* ((step (parse-grid-step grid))
+         (resolved (if path
+                       (begin
+                         (unless (screenshot-path-valid? path)
+                           (fail 'invalid-path `((path . ,path))))
+                         path)
+                       (next-screenshot-path))))
+    (when window
+      (require-window window)
+      (unless (rust-call-if-bound 'wm-window-geometry window)
+        (fail 'target-unavailable
+              `((window . ,window)
+                (reason . window-not-visible)
+                (hint . "Window has no visible geometry; focus it first with focus-window! or omit window to capture the output.")))))
+    (let* ((checked? (rust-bound? 'wm-screenshot-checked))
+           (result (cond
+                    (checked?
+                     (if step
+                         (rust-call-if-bound 'wm-screenshot-checked resolved window step)
+                         (if window
+                             (rust-call-if-bound 'wm-screenshot-checked resolved window)
+                             (rust-call-if-bound 'wm-screenshot-checked resolved))))
+                    (window (rust-call-if-bound 'wm-screenshot resolved window))
+                    (else (rust-call-if-bound 'wm-screenshot resolved)))))
+      (cond
+       ((eq? result 'destination-exists)
+        (fail 'destination-exists `((path . ,resolved))))
+       ((not (integer? result))
+        (fail 'request-rejected))
+       (else
+        (append `((token . ,result) (operation . screenshot) (path . ,resolved))
+                (if step `((grid . ,step)) '())))))))
 
 (define (register-control-commands!)
   "Registers the typed desktop control surface in the ordinary command registry.
@@ -687,11 +721,11 @@ Loading this module has no compositor side effects; call after legacy setup."
             'window-disappeared "Request a client close; completion means its window disappeared."
             '(perform-action! 'close-window! '((window . 42))))
   (register 'screenshot screenshot-target!
-            (list '((name . path) (type . string) (min-length . 1))
-                  '((name . window) (type . (maybe integer)) (default . #f)))
-            'desktop '(file) 'automation "Queue a new PNG below wm-screenshot-directory. Reject symlinks and existing files (destination-exists); publish atomically. Observe completion with action-status or mindectl wait."
-            '(perform-action! 'screenshot
-                              `((path . ,(string-append (wm-screenshot-directory) "/minde.png"))))))
+            (list '((name . path) (type . (maybe string)) (default . #f))
+                  '((name . window) (type . (maybe integer)) (default . #f))
+                  '((name . grid) (type . any) (default . #f)))
+            'desktop '(file) 'automation "Queue a new PNG below wm-screenshot-directory (omit path to auto-name; set grid to #t or 25..400 for a logical coordinate ruler). Reject symlinks and existing files (destination-exists); publish atomically. Observe completion with action-status or mindectl wait."
+            '(perform-action! 'screenshot '((window . 0) (grid . #t)))))
 
 (define* (result id status value error #:optional (session %session))
   `((schema-version . 1) (session . ,session) (request-id . ,(or id 'null))

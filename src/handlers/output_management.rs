@@ -1442,6 +1442,8 @@ mod tests {
                 CaptureFrame::File {
                     destination: crate::screenshot::Destination::prepare(&path).unwrap(),
                     token: 1,
+                    grid_step: None,
+                    scale: 1.0,
                 },
                 false,
                 (0, 0).into(),

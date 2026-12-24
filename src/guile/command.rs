@@ -118,6 +118,7 @@ pub enum WmCommand {
         destination: crate::screenshot::Destination,
         window_id: Option<u64>,
         token: u64,
+        grid_step: Option<u32>,
     },
     Drop {
         x: i32,

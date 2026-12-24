@@ -1206,7 +1206,8 @@ impl MindeState {
                 destination,
                 window_id,
                 token,
-            } => self.queue_screenshot(destination, window_id, token),
+                grid_step,
+            } => self.queue_screenshot(destination, window_id, token, grid_step),
             WmCommand::ReapplyInputConfig => self.reapply_input_config(),
             WmCommand::SetKeyboardLayout { spec } => self.set_keyboard_layout(spec),
             WmCommand::ConfigureOutput { name, spec } => {
@@ -1645,6 +1646,7 @@ impl MindeState {
         destination: crate::screenshot::Destination,
         window_id: Option<u64>,
         token: u64,
+        grid_step: Option<u32>,
     ) {
         use crate::automation_dnd::{AutomationOperation, AutomationStatus, record_and_publish};
         let fail = |token| {
@@ -1699,7 +1701,12 @@ impl MindeState {
         }
         self.enqueue_capture(crate::handlers::screencopy::PendingCapture::new(
             output,
-            crate::handlers::screencopy::CaptureFrame::File { destination, token },
+            crate::handlers::screencopy::CaptureFrame::File {
+                destination,
+                token,
+                grid_step,
+                scale,
+            },
             false,
             origin,
             size,

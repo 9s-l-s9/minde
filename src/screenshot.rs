@@ -228,6 +228,113 @@ impl Destination {
     }
 }
 
+/// Draws a non-destructive logical-pixel coordinate grid and numeric axis
+/// labels onto a BGRA8 screenshot copy. Runs on the PNG worker thread so live
+/// compositor rendering is unaffected.
+pub(crate) fn overlay_grid(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    scale: f64,
+    step_logical: u32,
+) {
+    const DIGITS: [[u8; 7]; 10] = [
+        [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e], // 0
+        [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e], // 1
+        [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f], // 2
+        [0x1f, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0e], // 3
+        [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02], // 4
+        [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e], // 5
+        [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e], // 6
+        [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // 7
+        [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e], // 8
+        [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c], // 9
+    ];
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || !(scale > 0.0 && scale.is_finite()) || step_logical < 25 {
+        return;
+    }
+    let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if pixels.len() < expected {
+        return;
+    }
+    let blend = |buf: &mut [u8], x: usize, y: usize, b: u8, g: u8, r: u8, alpha: u32| {
+        if x >= w || y >= h {
+            return;
+        }
+        let i = (y * w + x) * 4;
+        let inv = 255 - alpha;
+        buf[i] = ((u32::from(buf[i]) * inv + u32::from(b) * alpha) / 255) as u8;
+        buf[i + 1] = ((u32::from(buf[i + 1]) * inv + u32::from(g) * alpha) / 255) as u8;
+        buf[i + 2] = ((u32::from(buf[i + 2]) * inv + u32::from(r) * alpha) / 255) as u8;
+        buf[i + 3] = 255;
+    };
+    let draw_label = |buf: &mut [u8], x0: usize, y0: usize, value: u32| {
+        let text = value.to_string();
+        let pill_w = text.len() * 6 + 3;
+        let pill_h = 11usize;
+        for dy in 0..pill_h {
+            for dx in 0..pill_w {
+                blend(buf, x0 + dx, y0 + dy, 24, 24, 24, 195);
+            }
+        }
+        for (idx, ch) in text.bytes().enumerate() {
+            if !ch.is_ascii_digit() {
+                continue;
+            }
+            let glyph = DIGITS[(ch - b'0') as usize];
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..5usize {
+                    if bits & (1 << (4 - col)) != 0 {
+                        blend(
+                            buf,
+                            x0 + 2 + idx * 6 + col,
+                            y0 + 2 + row,
+                            255,
+                            255,
+                            255,
+                            255,
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    let max_lx = (width as f64 / scale).ceil() as u32;
+    let max_ly = (height as f64 / scale).ceil() as u32;
+    let mut lx = step_logical;
+    while lx < max_lx {
+        let px = ((lx as f64) * scale).round() as usize;
+        if px < w {
+            for y in 0..h {
+                blend(pixels, px, y, 0, 0, 0, 95);
+                if px + 1 < w {
+                    blend(pixels, px + 1, y, 255, 255, 255, 85);
+                }
+            }
+            draw_label(pixels, px.saturating_add(2), 2, lx);
+        }
+        lx = lx.saturating_add(step_logical);
+    }
+    let mut ly = step_logical;
+    while ly < max_ly {
+        let py = ((ly as f64) * scale).round() as usize;
+        if py < h {
+            for x in 0..w {
+                blend(pixels, x, py, 0, 0, 0, 95);
+                if py + 1 < h {
+                    blend(pixels, x, py + 1, 255, 255, 255, 85);
+                }
+            }
+            draw_label(pixels, 2, py.saturating_add(2), ly);
+        }
+        ly = ly.saturating_add(step_logical);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +490,22 @@ mod tests {
             }
         );
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn overlay_grid_draws_lines_and_handles_edge_dimensions() {
+        let mut pixels = vec![240u8; 200 * 120 * 4];
+        overlay_grid(&mut pixels, 200, 120, 1.0, 50);
+        // Line at x=50, y=20 is blended darker than 240.
+        let i = (20 * 200 + 50) * 4;
+        assert!(pixels[i] < 200);
+        // Line at y=50, x=20 is blended darker than 240.
+        let j = (50 * 200 + 20) * 4;
+        assert!(pixels[j] < 200);
+        // Edge cases never panic.
+        let mut tiny = vec![0u8; 4];
+        overlay_grid(&mut tiny, 1, 1, 1.0, 50);
+        overlay_grid(&mut tiny, 0, 0, 1.0, 50);
+        overlay_grid(&mut tiny, 1, 1, 1.0, 10);
     }
 }

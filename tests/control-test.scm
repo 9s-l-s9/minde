@@ -1032,7 +1032,22 @@
     (check "checked screenshot maps #f to request-rejected"
            (code reply) 'request-rejected)
     (check "checked rejection does not retry legacy wm-screenshot"
-           (length %captures) legacy-before)))
+           (length %captures) legacy-before))
+  (set! %checked-shot-mode 'ok)
+  (let* ((a (act 'screenshot '((grid . #t))))
+         (b (act 'screenshot '((grid . 50))))
+         (pa (assq-ref (assq-ref a 'value) 'path))
+         (pb (assq-ref (assq-ref b 'value) 'path)))
+    (check "screenshot with omitted path auto-generates unique path"
+           (and (eq? (status a) 'pending)
+                (string? pa) (string? pb) (not (string=? pa pb)))
+           #t)
+    (check "screenshot grid #t defaults to 100 logical px"
+           (assq-ref (assq-ref a 'value) 'grid) 100)
+    (check "screenshot explicit grid step is recorded"
+           (assq-ref (assq-ref b 'value) 'grid) 50))
+  (check "screenshot rejects out-of-range grid step"
+         (code (act 'screenshot '((grid . 10)))) 'invalid-argument))
 
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))

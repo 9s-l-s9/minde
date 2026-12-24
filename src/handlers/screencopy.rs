@@ -83,6 +83,8 @@ pub enum CaptureFrame {
     File {
         destination: crate::screenshot::Destination,
         token: crate::automation_dnd::AutomationToken,
+        grid_step: Option<u32>,
+        scale: f64,
     },
 }
 
@@ -941,14 +943,28 @@ pub(crate) fn satisfy_output_captures<R>(
                     };
                     frame.complete(outcome, time.into());
                 }
-                CaptureFrame::File { destination, token } => {
+                CaptureFrame::File {
+                    destination,
+                    token,
+                    grid_step,
+                    scale,
+                } => {
                     use crate::automation_dnd::{
                         AutomationOperation, AutomationStatus, record_and_publish,
                     };
                     match scene.snapshot_bgra(renderer) {
-                        Ok(pixels) => {
+                        Ok(mut pixels) => {
                             let size = capture.size;
                             let spawned = std::thread::Builder::new().name("minde-png".into()).spawn(move || {
+                                if let Some(step) = grid_step {
+                                    crate::screenshot::overlay_grid(
+                                        std::sync::Arc::make_mut(&mut pixels).as_mut_slice(),
+                                        size.w as u32,
+                                        size.h as u32,
+                                        scale,
+                                        step,
+                                    );
+                                }
                                 let slot = capture.file_slot.expect("queued file capture has an encoder");
                                 let mut encoder = slot.lock().unwrap_or_else(|e| e.into_inner());
                                 let status = match destination.write_bgra(
@@ -1126,6 +1142,8 @@ mod tests {
                 CaptureFrame::File {
                     destination: destination.clone(),
                     token: 1,
+                    grid_step: None,
+                    scale: 1.0,
                 },
                 draw_cursor,
                 (0, 0).into(),
@@ -1174,6 +1192,8 @@ mod tests {
                 CaptureFrame::File {
                     destination: destination.clone(),
                     token: 2,
+                    grid_step: None,
+                    scale: 1.0,
                 },
                 true,
                 (0, 0).into(),

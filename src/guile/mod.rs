@@ -1107,11 +1107,26 @@ enum ScreenshotReject {
     Rejected,
 }
 
-unsafe fn queue_screenshot(path: Scm, window_id: Scm) -> Result<i64, ScreenshotReject> {
-    let window_id = if window_id == ffi::SCM_UNDEFINED {
+unsafe fn queue_screenshot(
+    path: Scm,
+    window_id: Scm,
+    grid_step: Scm,
+) -> Result<i64, ScreenshotReject> {
+    let window_id = if window_id == ffi::SCM_UNDEFINED || window_id == ffi::SCM_BOOL_F {
         None
     } else {
         Some(to_id(window_id).ok_or(ScreenshotReject::Rejected)?)
+    };
+    let grid_step = if grid_step == ffi::SCM_UNDEFINED || grid_step == ffi::SCM_BOOL_F {
+        None
+    } else if grid_step == ffi::SCM_BOOL_T {
+        Some(100)
+    } else {
+        let step = to_i64(grid_step).ok_or(ScreenshotReject::Rejected)?;
+        if !(25..=400).contains(&step) {
+            return Err(ScreenshotReject::Rejected);
+        }
+        Some(step as u32)
     };
     let path = to_string_lossy(path).ok_or(ScreenshotReject::Rejected)?;
     if !path.starts_with('/') || path.contains('\0') {
@@ -1136,6 +1151,7 @@ unsafe fn queue_screenshot(path: Scm, window_id: Scm) -> Result<i64, ScreenshotR
         destination,
         window_id,
         token,
+        grid_step,
     }) {
         Ok(token as i64)
     } else {
@@ -1151,18 +1167,23 @@ unsafe fn queue_screenshot(path: Scm, window_id: Scm) -> Result<i64, ScreenshotR
 /// PATH must name a new file below wm-screenshot-directory. Symlinks are
 /// rejected, and publication never overwrites an existing directory entry.
 unsafe extern "C" fn wm_screenshot(path: Scm, window_id: Scm) -> Scm {
-    match unsafe { queue_screenshot(path, window_id) } {
+    if window_id == ffi::SCM_BOOL_F {
+        return from_bool(false);
+    }
+    match unsafe { queue_screenshot(path, window_id, ffi::SCM_UNDEFINED) } {
         Ok(token) => from_i64(token),
         Err(_) => from_bool(false),
     }
 }
 
-/// `(wm-screenshot-checked path [window-id])` -- like `wm-screenshot`, but
+/// `(wm-screenshot-checked path [window-id [grid-step]])` -- like
+/// `wm-screenshot`, but accepts `#f` for `window-id` (pointer output),
+/// optional `grid-step` (`#f`, `#t` for 100 logical px, or integer 25..=400),
 /// returns the symbol `destination-exists` when a file, directory or symlink
 /// already occupies PATH below `wm-screenshot-directory`, and `#f` for other
 /// rejections.
-unsafe extern "C" fn wm_screenshot_checked(path: Scm, window_id: Scm) -> Scm {
-    match unsafe { queue_screenshot(path, window_id) } {
+unsafe extern "C" fn wm_screenshot_checked(path: Scm, window_id: Scm, grid_step: Scm) -> Scm {
+    match unsafe { queue_screenshot(path, window_id, grid_step) } {
         Ok(token) => from_i64(token),
         Err(ScreenshotReject::DestinationExists) => from_symbol("destination-exists"),
         Err(ScreenshotReject::Rejected) => from_bool(false),
@@ -2033,8 +2054,8 @@ fn register_primitives() {
         register_gsubr(
             "wm-screenshot-checked",
             1,
-            1,
-            gsubr!(wm_screenshot_checked, 2),
+            2,
+            gsubr!(wm_screenshot_checked, 3),
         );
         register_gsubr(
             "wm-screenshot-directory",
