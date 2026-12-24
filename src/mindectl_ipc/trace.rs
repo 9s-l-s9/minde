@@ -127,10 +127,14 @@ fn complaint(out: &Output) -> String {
 }
 
 /// Scheme source keeps its structure; elsewhere only options, numbers and
-/// names of operations stay readable.
+/// names of operations stay readable.  `call send-input!` omits its argument
+/// datum completely so typed or replaced text can never enter the trace.
 fn redacted_arguments(words: &[String]) -> String {
     let command = words.first().map_or("", String::as_str);
-    let scheme = matches!(command, "eval" | "call" | "guide" | "request" | "wait");
+    let sensitive_call =
+        command == "call" && words.get(1).map(String::as_str) == Some("send-input!");
+    let scheme =
+        !sensitive_call && matches!(command, "eval" | "call" | "guide" | "request" | "wait");
     let named = matches!(
         command,
         "call" | "guide" | "a11y" | "browser" | "help" | "search" | "query" | "doctor"
@@ -157,10 +161,40 @@ fn redacted_arguments(words: &[String]) -> String {
 }
 
 /// TEXT with the contents of every string literal replaced by an ellipsis.
+/// Respects Scheme `;...\n` line comments and `#|...|#` block comments so an
+/// unmatched quote inside a comment cannot invert string scanning.
 fn without_strings(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
-    let mut chars = text.chars();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        if c == ';' {
+            kept.push(';');
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    kept.push('\n');
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '#' && chars.peek() == Some(&'|') {
+            chars.next();
+            kept.push_str("#|…|#");
+            let mut depth = 1usize;
+            while let Some(next) = chars.next() {
+                if next == '#' && chars.peek() == Some(&'|') {
+                    chars.next();
+                    depth += 1;
+                } else if next == '|' && chars.peek() == Some(&'#') {
+                    chars.next();
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         kept.push(c);
         if c == '"' && !kept.ends_with("#\\\"") {
             kept.push('…');
@@ -277,6 +311,22 @@ mod tests {
             "set-text 7 --role … --value=… …"
         );
         assert_eq!(arguments(&["check-config", "/home/me/x.scm"]), "…");
+        assert_eq!(
+            arguments(&["eval", "; comment with \"\n(wm-type \"secret\")"]),
+            ";\n(wm-type \"…\")"
+        );
+        assert_eq!(
+            arguments(&["eval", "#| block \" |#(wm-type \"secret\")"]),
+            "#|…|#(wm-type \"…\")"
+        );
+        let send_input_trace = arguments(&[
+            "call",
+            "send-input!",
+            "; \"\n((window . 0) (steps . ((type \"secret-1\") (replace \"secret-2\"))))",
+            "--wait",
+        ]);
+        assert_eq!(send_input_trace, "send-input! … --wait");
+        assert!(!send_input_trace.contains("secret"));
     }
 
     #[test]

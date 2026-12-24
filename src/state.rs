@@ -99,6 +99,13 @@ enum SyntheticAction {
         x: f64,
         y: f64,
     },
+    // Window-relative pointer motion resolved against live geometry at
+    // dispatch time, refusing to land outside or over an occluding client.
+    MoveInWindow {
+        window_id: u64,
+        rx: f64,
+        ry: f64,
+    },
     MoveRel {
         dx: f64,
         dy: f64,
@@ -151,6 +158,9 @@ struct QueuedSyntheticAction {
     delay_after_ms: u64,
     // Outer None means unpinned; Some(None) pins the absence of focus too.
     keyboard_focus: Option<Option<WlSurface>>,
+    // When set (`send-input!`), pointer/scroll/keyboard steps verify live
+    // target ownership and seat cleanliness before dispatch.
+    target_window: Option<u64>,
 }
 
 /// MIME types the compositor offers for the text it owns (clipboard,
@@ -2061,6 +2071,7 @@ impl MindeState {
                         action,
                         delay_after_ms,
                         keyboard_focus: keyboard_focus.clone(),
+                        target_window: None,
                     }),
             );
         if self.synthetic_timer.is_none() {
@@ -2068,7 +2079,46 @@ impl MindeState {
         }
     }
 
+    fn cancel_synthetic_sequence(
+        &mut self,
+        sequence: u64,
+        status: crate::automation_dnd::AutomationStatus,
+    ) {
+        for item in &self.synthetic_actions {
+            if item.sequence == sequence
+                && let SyntheticAction::FinishSequence { token, .. } = item.action
+            {
+                crate::automation_dnd::record_and_publish(
+                    token,
+                    crate::automation_dnd::AutomationOperation::InputSequence,
+                    status,
+                );
+            }
+        }
+        self.synthetic_actions
+            .retain(|item| item.sequence != sequence);
+        self.release_synthetic_keys(Some(sequence));
+        self.release_pointer_buttons(|source| *source == PointerButtonSource::Synthetic(sequence));
+    }
+
+    fn keyboard_interfered_for_sequence(&self, sequence: u64) -> bool {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return true;
+        };
+        if keyboard.is_grabbed() {
+            return true;
+        }
+        keyboard.pressed_keys().iter().any(|kc| {
+            !self
+                .synthetic_keys
+                .iter()
+                .any(|(seq, code)| *seq == sequence && *code == kc.raw())
+        })
+    }
+
     fn advance_synthetic_input(&mut self) {
+        use crate::automation_dnd::{AutomationOperation, AutomationStatus, record_and_publish};
+
         const MAX_ZERO_DELAY_STEPS_PER_TURN: usize = 64;
         let mut steps = 0usize;
         loop {
@@ -2085,35 +2135,23 @@ impl MindeState {
 
             if let Some(expected) = queued.keyboard_focus.as_ref() {
                 let current = self.keyboard_focus();
-                if current.as_ref() != expected.as_ref() {
-                    let cancelled_seq = queued.sequence;
+                let focus_lost = current.as_ref() != expected.as_ref();
+                let interfered = queued.target_window.is_some()
+                    && self.keyboard_interfered_for_sequence(queued.sequence);
+                if focus_lost || interfered {
                     if let SyntheticAction::FinishSequence { token, .. } = queued.action {
-                        crate::automation_dnd::record_and_publish(
+                        record_and_publish(
                             token,
-                            crate::automation_dnd::AutomationOperation::InputSequence,
-                            crate::automation_dnd::AutomationStatus::Cancelled,
+                            AutomationOperation::InputSequence,
+                            AutomationStatus::Cancelled,
                         );
                     }
-                    for item in &self.synthetic_actions {
-                        if item.sequence == cancelled_seq
-                            && let SyntheticAction::FinishSequence { token, .. } = item.action
-                        {
-                            crate::automation_dnd::record_and_publish(
-                                token,
-                                crate::automation_dnd::AutomationOperation::InputSequence,
-                                crate::automation_dnd::AutomationStatus::Cancelled,
-                            );
-                        }
-                    }
-                    self.synthetic_actions
-                        .retain(|item| item.sequence != cancelled_seq);
-                    self.release_synthetic_keys(Some(cancelled_seq));
-                    self.release_pointer_buttons(|source| {
-                        *source == PointerButtonSource::Synthetic(cancelled_seq)
-                    });
+                    self.cancel_synthetic_sequence(queued.sequence, AutomationStatus::Cancelled);
                     tracing::debug!(
-                        sequence = cancelled_seq,
-                        "synthetic typing cancelled after focus change"
+                        sequence = queued.sequence,
+                        focus_lost,
+                        interfered,
+                        "synthetic typing cancelled after focus or seat interference"
                     );
                     continue;
                 }
@@ -2131,16 +2169,31 @@ impl MindeState {
                 } => {
                     self.synthetic_key(queued.sequence, code, pressed, Some(mods));
                 }
-                SyntheticAction::Button { code, pressed } => self.pointer_button_event(
-                    PointerButtonSource::Synthetic(queued.sequence),
-                    code,
-                    if pressed {
-                        smithay::backend::input::ButtonState::Pressed
-                    } else {
-                        smithay::backend::input::ButtonState::Released
-                    },
-                    time,
-                ),
+                SyntheticAction::Button { code, pressed } => {
+                    if pressed
+                        && let Some(wid) = queued.target_window
+                        && (self.window_geometry(wid).is_none()
+                            || self.window_at(self.pointer_location) != Some(wid)
+                            || self.pointer_buttons.any_pressed()
+                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
+                    {
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Cancelled,
+                        );
+                        continue;
+                    }
+                    self.pointer_button_event(
+                        PointerButtonSource::Synthetic(queued.sequence),
+                        code,
+                        if pressed {
+                            smithay::backend::input::ButtonState::Pressed
+                        } else {
+                            smithay::backend::input::ButtonState::Released
+                        },
+                        time,
+                    );
+                }
                 SyntheticAction::ManualButton { code, pressed } => self.pointer_button_event(
                     MANUAL_BUTTON_SOURCE,
                     code,
@@ -2152,11 +2205,48 @@ impl MindeState {
                     time,
                 ),
                 SyntheticAction::Move { x, y } => self.warp_pointer((x, y).into()),
+                SyntheticAction::MoveInWindow { window_id, rx, ry } => {
+                    let Some([wx, wy, ww, wh]) = self.window_geometry(window_id) else {
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Cancelled,
+                        );
+                        continue;
+                    };
+                    if rx < 0.0 || ry < 0.0 || rx >= f64::from(ww) || ry >= f64::from(wh) {
+                        self.cancel_synthetic_sequence(queued.sequence, AutomationStatus::Failed);
+                        continue;
+                    }
+                    let pos = Point::from((f64::from(wx) + rx, f64::from(wy) + ry));
+                    let own_button_held = self.pointer_buttons.any_pressed();
+                    if !own_button_held
+                        && (self.window_at(pos) != Some(window_id)
+                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
+                    {
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Cancelled,
+                        );
+                        continue;
+                    }
+                    self.warp_pointer(pos);
+                }
                 SyntheticAction::MoveRel { dx, dy } => {
                     let pos = self.pointer_location + Point::from((dx, dy));
                     self.warp_pointer(pos);
                 }
                 SyntheticAction::Scroll { dx, dy } => {
+                    if let Some(wid) = queued.target_window
+                        && (self.window_geometry(wid).is_none()
+                            || self.window_at(self.pointer_location) != Some(wid)
+                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
+                    {
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Cancelled,
+                        );
+                        continue;
+                    }
                     use smithay::backend::input::{Axis, AxisSource};
                     // dx/dy are wheel notches (1.0 = one physical wheel click).
                     // Browsers (Firefox/Zen) ignore purely continuous axis values
@@ -2178,8 +2268,24 @@ impl MindeState {
                     }
                     self.pointer_axis_frame(frame);
                 }
-                SyntheticAction::Unicode { ch } => self.synthetic_unicode(ch),
+                SyntheticAction::Unicode { ch } => {
+                    if !self.synthetic_unicode(ch) && queued.target_window.is_some() {
+                        self.cancel_synthetic_sequence(queued.sequence, AutomationStatus::Failed);
+                        continue;
+                    }
+                }
                 SyntheticAction::Hover => {
+                    if let Some(wid) = queued.target_window
+                        && (self.window_geometry(wid).is_none()
+                            || self.window_at(self.pointer_location) != Some(wid)
+                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
+                    {
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Cancelled,
+                        );
+                        continue;
+                    }
                     let pos = self.pointer_location;
                     self.warp_pointer(pos);
                 }
@@ -2190,20 +2296,21 @@ impl MindeState {
                     screenshot,
                 } => match screenshot {
                     Some(shot) => {
-                        let target = self.window_geometry(window_id).map(|_| window_id);
+                        // Fail closed if the target window disappeared or hid;
+                        // never silently widen capture scope to an entire output.
                         self.queue_screenshot(
                             shot.destination,
-                            target,
+                            Some(window_id),
                             token,
                             shot.grid_step,
-                            crate::automation_dnd::AutomationOperation::InputSequence,
+                            AutomationOperation::InputSequence,
                         );
                     }
                     None => {
-                        crate::automation_dnd::record_and_publish(
+                        record_and_publish(
                             token,
-                            crate::automation_dnd::AutomationOperation::InputSequence,
-                            crate::automation_dnd::AutomationStatus::Done,
+                            AutomationOperation::InputSequence,
+                            AutomationStatus::Done,
                         );
                     }
                 },
@@ -2337,13 +2444,13 @@ impl MindeState {
         }
     }
 
-    fn synthetic_unicode(&mut self, ch: char) {
+    fn synthetic_unicode(&mut self, ch: char) -> bool {
         use smithay::{backend::input::KeyState, reexports::wayland_server::Resource};
         let Some(keyboard) = self.seat.get_keyboard() else {
-            return;
+            return false;
         };
         let Some(client) = self.keyboard_focus().and_then(|surface| surface.client()) else {
-            return;
+            return false;
         };
         let keyboards: Vec<_> = keyboard.client_keyboards(&client).collect();
         let pressed = keyboard.pressed_keys();
@@ -2374,8 +2481,9 @@ impl MindeState {
         });
         self.unicode_keymaps = cache;
         if self.unicode_stroke.is_none() {
-            tracing::warn!(?ch, "cannot prepare Unicode keymap");
-            return;
+            // Never log the typed character.
+            tracing::warn!("cannot prepare Unicode keymap");
+            return false;
         }
         // Pass through Smithay's normal forwarding/grab path first: it
         // restores the seat keymap if a virtual keyboard was last active.
@@ -2395,6 +2503,7 @@ impl MindeState {
         if deferred {
             self.pending_unicode = stroke;
         }
+        true
     }
 
     pub(crate) fn restore_unicode_keymap(&mut self) {
@@ -2563,7 +2672,7 @@ impl MindeState {
                 AutomationStatus::Failed,
             );
         };
-        let Some([wx, wy, _ww, _wh]) = self.window_geometry(window_id) else {
+        let Some([_wx, _wy, ww, wh]) = self.window_geometry(window_id) else {
             fail();
             return;
         };
@@ -2573,18 +2682,24 @@ impl MindeState {
 
         let mut planned: Vec<(SyntheticAction, u64, bool)> = Vec::new();
         let mut needs_keyboard = false;
-        let rel = |x: i32, y: i32| {
-            (
-                f64::from(wx.saturating_add(x)),
-                f64::from(wy.saturating_add(y)),
-            )
-        };
+        let in_bounds = |x: i32, y: i32| x >= 0 && y >= 0 && x < ww && y < wh;
 
         for step in steps {
             match step {
                 InputStep::Move { x, y } => {
-                    let (gx, gy) = rel(x, y);
-                    planned.push((SyntheticAction::Move { x: gx, y: gy }, 30, false));
+                    if !in_bounds(x, y) {
+                        fail();
+                        return;
+                    }
+                    planned.push((
+                        SyntheticAction::MoveInWindow {
+                            window_id,
+                            rx: f64::from(x),
+                            ry: f64::from(y),
+                        },
+                        30,
+                        false,
+                    ));
                 }
                 InputStep::Click {
                     x,
@@ -2593,8 +2708,19 @@ impl MindeState {
                     count,
                 } => {
                     if let (Some(rx), Some(ry)) = (x, y) {
-                        let (gx, gy) = rel(rx, ry);
-                        planned.push((SyntheticAction::Move { x: gx, y: gy }, 80, false));
+                        if !in_bounds(rx, ry) {
+                            fail();
+                            return;
+                        }
+                        planned.push((
+                            SyntheticAction::MoveInWindow {
+                                window_id,
+                                rx: f64::from(rx),
+                                ry: f64::from(ry),
+                            },
+                            80,
+                            false,
+                        ));
                     } else {
                         planned.push((SyntheticAction::Hover, 80, false));
                     }
@@ -2625,14 +2751,19 @@ impl MindeState {
                     y2,
                     steps,
                 } => {
+                    if !in_bounds(x1, y1) || !in_bounds(x2, y2) {
+                        fail();
+                        return;
+                    }
                     const STEP_MS: u64 = 15;
-                    let from = rel(x1, y1);
-                    let to = rel(x2, y2);
+                    let from = (f64::from(x1), f64::from(y1));
+                    let to = (f64::from(x2), f64::from(y2));
                     let code = synthetic_button_code(1);
                     planned.push((
-                        SyntheticAction::Move {
-                            x: from.0,
-                            y: from.1,
+                        SyntheticAction::MoveInWindow {
+                            window_id,
+                            rx: from.0,
+                            ry: from.1,
                         },
                         80,
                         false,
@@ -2648,9 +2779,10 @@ impl MindeState {
                     for idx in 1..=steps {
                         let t = f64::from(idx) / f64::from(steps);
                         planned.push((
-                            SyntheticAction::Move {
-                                x: from.0 + (to.0 - from.0) * t,
-                                y: from.1 + (to.1 - from.1) * t,
+                            SyntheticAction::MoveInWindow {
+                                window_id,
+                                rx: from.0 + (to.0 - from.0) * t,
+                                ry: from.1 + (to.1 - from.1) * t,
                             },
                             if idx == steps { 60 } else { STEP_MS },
                             false,
@@ -2739,8 +2871,19 @@ impl MindeState {
                 }
                 InputStep::Scroll { x, y, dx, dy } => {
                     if let (Some(rx), Some(ry)) = (x, y) {
-                        let (gx, gy) = rel(rx, ry);
-                        planned.push((SyntheticAction::Move { x: gx, y: gy }, 40, false));
+                        if !in_bounds(rx, ry) {
+                            fail();
+                            return;
+                        }
+                        planned.push((
+                            SyntheticAction::MoveInWindow {
+                                window_id,
+                                rx: f64::from(rx),
+                                ry: f64::from(ry),
+                            },
+                            40,
+                            false,
+                        ));
                     }
                     planned.push((SyntheticAction::Scroll { dx, dy }, 40, false));
                 }
@@ -2777,6 +2920,7 @@ impl MindeState {
                     action,
                     delay_after_ms,
                     keyboard_focus: if pin { pinned_focus.clone() } else { None },
+                    target_window: Some(window_id),
                 }
             }));
         if self.synthetic_timer.is_none() {

@@ -507,5 +507,24 @@ mod tests {
         overlay_grid(&mut tiny, 1, 1, 1.0, 50);
         overlay_grid(&mut tiny, 0, 0, 1.0, 50);
         overlay_grid(&mut tiny, 1, 1, 1.0, 10);
+
+        // Fractional and HiDPI scales (1.25x, 2.0x) place lines at scaled
+        // physical offsets without panicking or overflowing buffer bounds.
+        for (scale, expected_x) in [(1.25_f64, 63_usize), (2.0_f64, 100_usize)] {
+            let w = (200.0 * scale).round() as usize;
+            let h = (120.0 * scale).round() as usize;
+            let mut scaled = vec![240u8; w * h * 4];
+            overlay_grid(&mut scaled, w as u32, h as u32, scale, 50);
+            let idx = (20 * w + expected_x) * 4;
+            assert!(
+                scaled[idx] < 200,
+                "expected vertical grid line at physical x={expected_x} for scale={scale}"
+            );
+            let off_idx = (20 * w + expected_x + 10) * 4;
+            assert_eq!(
+                scaled[off_idx], 240,
+                "background pixel away from grid line should stay untouched at scale={scale}"
+            );
+        }
     }
 }

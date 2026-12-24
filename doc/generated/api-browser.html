@@ -2465,19 +2465,19 @@ hook's own state build only ever runs after the first output exists.&quot;
   &quot;Returns the path of the atomically published structured status file.&quot;
   (or (nonempty-environment &quot;MINDE_STATUS_PATH&quot;)
       (let ((runtime (nonempty-environment &quot;XDG_RUNTIME_DIR&quot;)))
-        (default-status-file-path runtime (and (not runtime) (fallback-directory))))))</code></pre></template></article><article id="b231" class="abr-binding" data-label="(minde status) status-schema-version"><h3><code>status-schema-version</code><span class="kind">value</span></h3><p class="sig"><code>status-schema-version</code></p><p class="desc">The integer schema version emitted by the structured status API.</p><p class="extra"><b>Demonstration:</b> non-visual</p><button class="abr-show-source" data-id="b231">View source</button></article></section><section><h2>(minde control)</h2><article id="b232" class="abr-binding" data-label="(minde control) action-status, scheme/minde/control.scm lines 937-941"><h3><code>action-status</code><span class="kind">procedure</span></h3><p class="sig"><code>(action-status id #:key (session %session))</code></p><p class="desc">Returns a stored action result, refreshing asynchronous completion.
-An expired receipt or missing automation token reports outcome-unknown.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L937">View on GitHub: scheme/minde/control.scm:937</a></p><button class="abr-show-source" data-id="b232">View source</button><template><pre><code>(define* (action-status id #:key (session %session))
+        (default-status-file-path runtime (and (not runtime) (fallback-directory))))))</code></pre></template></article><article id="b231" class="abr-binding" data-label="(minde status) status-schema-version"><h3><code>status-schema-version</code><span class="kind">value</span></h3><p class="sig"><code>status-schema-version</code></p><p class="desc">The integer schema version emitted by the structured status API.</p><p class="extra"><b>Demonstration:</b> non-visual</p><button class="abr-show-source" data-id="b231">View source</button></article></section><section><h2>(minde control)</h2><article id="b232" class="abr-binding" data-label="(minde control) action-status, scheme/minde/control.scm lines 969-973"><h3><code>action-status</code><span class="kind">procedure</span></h3><p class="sig"><code>(action-status id #:key (session %session))</code></p><p class="desc">Returns a stored action result, refreshing asynchronous completion.
+An expired receipt or missing automation token reports outcome-unknown.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L969">View on GitHub: scheme/minde/control.scm:969</a></p><button class="abr-show-source" data-id="b232">View source</button><template><pre><code>(define* (action-status id #:key (session %session))
   &quot;Returns a stored action result, refreshing asynchronous completion.
 An expired receipt or missing automation token reports outcome-unknown.&quot;
   (refresh-revision!)
-  (observed-action-status id session))</code></pre></template></article><article id="b233" class="abr-binding" data-label="(minde control) desktop-snapshot, scheme/minde/control.scm lines 357-361"><h3><code>desktop-snapshot</code><span class="kind">procedure</span></h3><p class="sig"><code>(desktop-snapshot #:key (redact? #f))</code></p><p class="desc">Returns schema-v1 desktop facts across all groups, a session epoch,
+  (observed-action-status id session))</code></pre></template></article><article id="b233" class="abr-binding" data-label="(minde control) desktop-snapshot, scheme/minde/control.scm lines 361-365"><h3><code>desktop-snapshot</code><span class="kind">procedure</span></h3><p class="sig"><code>(desktop-snapshot #:key (redact? #f))</code></p><p class="desc">Returns schema-v1 desktop facts across all groups, a session epoch,
 revision, and event cursor. Objects are alists; collections are vectors.
-Null denotes unavailable information. Locking forces content redaction.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L357">View on GitHub: scheme/minde/control.scm:357</a></p><button class="abr-show-source" data-id="b233">View source</button><template><pre><code>(define* (desktop-snapshot #:key (redact? #f))
+Null denotes unavailable information. Locking forces content redaction.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L361">View on GitHub: scheme/minde/control.scm:361</a></p><button class="abr-show-source" data-id="b233">View source</button><template><pre><code>(define* (desktop-snapshot #:key (redact? #f))
   &quot;Returns schema-v1 desktop facts across all groups, a session epoch,
 revision, and event cursor. Objects are alists; collections are vectors.
 Null denotes unavailable information. Locking forces content redaction.&quot;
-  (copy-datum (cached-desktop-snapshot redact?)))</code></pre></template></article><article id="b234" class="abr-binding" data-label="(minde control) events-since, scheme/minde/control.scm lines 1192-1204"><h3><code>events-since</code><span class="kind">procedure</span></h3><p class="sig"><code>(events-since sequence #:key (session %session) (redact? #f))</code></p><p class="desc">Returns sequenced journal events or an explicit resynchronization gap.
-Query-time lock redaction also applies to events recorded before locking.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L1192">View on GitHub: scheme/minde/control.scm:1192</a></p><button class="abr-show-source" data-id="b234">View source</button><template><pre><code>(define* (events-since sequence #:key (session %session) (redact? #f))
+  (copy-datum (cached-desktop-snapshot redact?)))</code></pre></template></article><article id="b234" class="abr-binding" data-label="(minde control) events-since, scheme/minde/control.scm lines 1262-1274"><h3><code>events-since</code><span class="kind">procedure</span></h3><p class="sig"><code>(events-since sequence #:key (session %session) (redact? #f))</code></p><p class="desc">Returns sequenced journal events or an explicit resynchronization gap.
+Query-time lock redaction also applies to events recorded before locking.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L1262">View on GitHub: scheme/minde/control.scm:1262</a></p><button class="abr-show-source" data-id="b234">View source</button><template><pre><code>(define* (events-since sequence #:key (session %session) (redact? #f))
   &quot;Returns sequenced journal events or an explicit resynchronization gap.
 Query-time lock redaction also applies to events recorded before locking.&quot;
   (unless (and (exact-integer? sequence) (&gt;= sequence 0))
@@ -2489,25 +2489,25 @@ Query-time lock redaction also applies to events recorded before locking.&quot;
     `((schema-version . 1) (session . ,(string-copy %session))
       (sequence . ,(if reply (assq-ref reply 'sequence) 0))
       (gap . ,gap?)
-      (events . ,(event-page events redact?)))))</code></pre></template></article><article id="b235" class="abr-binding" data-label="(minde control) new-action-request, scheme/minde/control.scm lines 888-895"><h3><code>new-action-request</code><span class="kind">procedure</span></h3><p class="sig"><code>(new-action-request)</code></p><p class="desc">Allocates a server-issued receipt ID and returns session/revision preconditions.
+      (events . ,(event-page events redact?)))))</code></pre></template></article><article id="b235" class="abr-binding" data-label="(minde control) new-action-request, scheme/minde/control.scm lines 920-927"><h3><code>new-action-request</code><span class="kind">procedure</span></h3><p class="sig"><code>(new-action-request)</code></p><p class="desc">Allocates a server-issued receipt ID and returns session/revision preconditions.
 The last 256 allocations are retained. Older IDs remain recognizably expired;
-they cannot execute again. Allocate before transmitting a retryable action.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L888">View on GitHub: scheme/minde/control.scm:888</a></p><button class="abr-show-source" data-id="b235">View source</button><template><pre><code>(define (new-action-request)
+they cannot execute again. Allocate before transmitting a retryable action.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L920">View on GitHub: scheme/minde/control.scm:920</a></p><button class="abr-show-source" data-id="b235">View source</button><template><pre><code>(define (new-action-request)
   &quot;Allocates a server-issued receipt ID and returns session/revision preconditions.
 The last 256 allocations are retained. Older IDs remain recognizably expired;
 they cannot execute again. Allocate before transmitting a retryable action.&quot;
   (refresh-revision!)
   (cached-desktop-body)
   `((session . ,(string-copy %session)) (revision . ,%revision)
-    (request-id . ,(allocate-receipt!))))</code></pre></template></article><article id="b236" class="abr-binding" data-label="(minde control) note-desktop-change!, scheme/minde/control.scm lines 55-58"><h3><code>note-desktop-change!</code><span class="kind">procedure</span></h3><p class="sig"><code>(note-desktop-change! . ignored)</code></p><p class="desc">Invalidates observed revisions after a policy synchronization or event.
-This counter also detects a supported change followed by its inverse.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L55">View on GitHub: scheme/minde/control.scm:55</a></p><button class="abr-show-source" data-id="b236">View source</button><template><pre><code>(define (note-desktop-change! . ignored)
+    (request-id . ,(allocate-receipt!))))</code></pre></template></article><article id="b236" class="abr-binding" data-label="(minde control) note-desktop-change!, scheme/minde/control.scm lines 59-62"><h3><code>note-desktop-change!</code><span class="kind">procedure</span></h3><p class="sig"><code>(note-desktop-change! . ignored)</code></p><p class="desc">Invalidates observed revisions after a policy synchronization or event.
+This counter also detects a supported change followed by its inverse.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L59">View on GitHub: scheme/minde/control.scm:59</a></p><button class="abr-show-source" data-id="b236">View source</button><template><pre><code>(define (note-desktop-change! . ignored)
   &quot;Invalidates observed revisions after a policy synchronization or event.
 This counter also detects a supported change followed by its inverse.&quot;
-  (note-policy-change!))</code></pre></template></article><article id="b237" class="abr-binding" data-label="(minde control) perform-action!, scheme/minde/control.scm lines 975-1088"><h3><code>perform-action!</code><span class="kind">procedure</span></h3><p class="sig"><code>(perform-action! name arguments #:key (session %session) (if-revision #f) (request-id #f))</code></p><p class="desc">Validates and executes a typed action, returning a versioned receipt.
+  (note-policy-change!))</code></pre></template></article><article id="b237" class="abr-binding" data-label="(minde control) perform-action!, scheme/minde/control.scm lines 1038-1158"><h3><code>perform-action!</code><span class="kind">procedure</span></h3><p class="sig"><code>(perform-action! name arguments #:key (session %session) (if-revision #f) (request-id #f))</code></p><p class="desc">Validates and executes a typed action, returning a versioned receipt.
 Use new-action-request before sending if transport retries are needed. Raw
 eval remains separate. Rejected requests consume their receipt too. A request
 that cannot fit a bounded fingerprint stays observably rejected; subsequent
 submissions with its ID conflict, so inspect action-status for that rejection.
-This procedure never waits or silently retries.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L975">View on GitHub: scheme/minde/control.scm:975</a></p><button class="abr-show-source" data-id="b237">View source</button><template><pre><code>(define* (perform-action! name arguments #:key (session %session)
+This procedure never waits or silently retries.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L1038">View on GitHub: scheme/minde/control.scm:1038</a></p><button class="abr-show-source" data-id="b237">View source</button><template><pre><code>(define* (perform-action! name arguments #:key (session %session)
                           (if-revision #f) (request-id #f))
   &quot;Validates and executes a typed action, returning a versioned receipt.
 Use new-action-request before sending if transport retries are needed. Raw
@@ -2546,16 +2546,23 @@ This procedure never waits or silently retries.&quot;
                   (lambda () (validate-command-arguments name arguments))
                   (lambda (key . args)
                     (set! validation-error (cons key args)) #f)))
-               (fingerprint
+               (raw-fingerprint
                 (rust-call 'ipc-print-datum
                            (rust-call 'ipc-normalize-datum
                                       (list name
                                             (if validation-error
-                                                (list 'rejected-arguments
-                                                      (fingerprint-arguments name #f arguments))
-                                                (list 'validated-arguments
-                                                      (fingerprint-arguments name #t positional)))
-                                            if-revision)))))
+                                                (list 'rejected-arguments arguments)
+                                                (list 'validated-arguments positional))
+                                            if-revision))))
+               ;; Keyed full-request SHA-256 for send-input! so neither valid
+               ;; nor malformed typed payloads remain in receipt memory while
+               ;; preserving exact conflict detection.
+               (fingerprint
+                (if (eq? name 'send-input!)
+                    (string-append &quot;sha256:&quot;
+                                   (sha256-hex (string-append %session (string #\nul)
+                                                              raw-fingerprint)))
+                    raw-fingerprint)))
           (cond
            ((not reserved?)
             (unless (equal? fingerprint (vector-ref entry 0)) (fail 'request-id-conflict))
@@ -2620,8 +2627,8 @@ This procedure never waits or silently retries.&quot;
           (when (and entry reserved?)
             (vector-set! entry 1 response)
             (vector-set! entry 2 #f))
-          (if (and entry reserved?) (copy-datum response) response))))))</code></pre></template></article><article id="b238" class="abr-binding" data-label="(minde control) register-control-commands!, scheme/minde/control.scm lines 741-825"><h3><code>register-control-commands!</code><span class="kind">procedure</span></h3><p class="sig"><code>(register-control-commands!)</code></p><p class="desc">Registers the typed desktop control surface in the ordinary command registry.
-Loading this module has no compositor side effects; call after legacy setup.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L741">View on GitHub: scheme/minde/control.scm:741</a></p><button class="abr-show-source" data-id="b238">View source</button><template><pre><code>(define (register-control-commands!)
+          (if (and entry reserved?) (copy-datum response) response))))))</code></pre></template></article><article id="b238" class="abr-binding" data-label="(minde control) register-control-commands!, scheme/minde/control.scm lines 773-857"><h3><code>register-control-commands!</code><span class="kind">procedure</span></h3><p class="sig"><code>(register-control-commands!)</code></p><p class="desc">Registers the typed desktop control surface in the ordinary command registry.
+Loading this module has no compositor side effects; call after legacy setup.</p><p class="extra"><b>Demonstration:</b> non-visual</p><p class="extra"><a href="https://github.com/9s-l-s9/minde/blob/main/scheme/minde/control.scm#L773">View on GitHub: scheme/minde/control.scm:773</a></p><button class="abr-show-source" data-id="b238">View source</button><template><pre><code>(define (register-control-commands!)
   &quot;Registers the typed desktop control surface in the ordinary command registry.
 Loading this module has no compositor side effects; call after legacy setup.&quot;
   (define (register name procedure parameters scope effects completion summary example)

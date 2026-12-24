@@ -153,7 +153,7 @@
     (wm-send-key "(wm-send-key mods keysym-name)"
      "Synthesize a paced key press/release with modifier mask MODS; Enter aliases Return.")
     (wm-send-input-sequence "(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step]])"
-     "Validate and queue a window-bound input sequence with window-relative pointer coordinates, optional settle delay and optional trailing screenshot (with optional grid overlay). Returns an automation token, (invalid-step . index), destination-exists, or #f.")
+     "Validate and queue a window-bound input sequence with window-relative pointer coordinates, optional settle delay and optional trailing screenshot (with optional grid overlay). Passing #f for WINDOW-ID runs pure preflight validation without allocating a token. Returns an automation token (or #t on preflight), (invalid-step . index), destination-exists, or #f.")
     (wm-paste "(wm-paste)"
      "Send Ctrl+V to the focused surface using the synthetic key queue.")
     (wm-button-press "(wm-button-press button)"

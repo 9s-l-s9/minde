@@ -7,7 +7,11 @@
   #:use-module (ice-9 match)
   #:use-module (ice-9 format)
   #:use-module ((rnrs base) #:select (vector-map))
-  #:use-module ((rnrs bytevectors) #:select (bytevector? bytevector-copy))
+  #:use-module ((rnrs bytevectors)
+                #:select (bytevector? bytevector-copy make-bytevector
+                          bytevector-length bytevector-u8-ref bytevector-u8-set!
+                          bytevector-copy! bytevector-u32-ref endianness
+                          string->utf8))
   #:use-module (minde commands)
   #:use-module (minde compositor model)
   #:use-module (minde compositor revision)
@@ -508,10 +512,27 @@ Null denotes unavailable information. Locking forces content redaction."
                 (reason . window-not-visible)
                 (hint . "Window has no visible geometry; focus it first with focus-window! or omit window to capture the output.")))))
     (when (eq? name 'send-input!)
-      (let ((steps (assq-ref arguments 'steps))
-            (focus? (assq-ref arguments 'focus))
-            (screenshot (assq-ref arguments 'screenshot))
-            (grid (assq-ref arguments 'grid)))
+      (when (rust-call-if-bound 'wm-session-locked?)
+        (fail 'locked))
+      (let* ((steps (assq-ref arguments 'steps))
+             (focus? (assq-ref arguments 'focus))
+             (settle-ms (assq-ref arguments 'settle-ms))
+             (screenshot (assq-ref arguments 'screenshot))
+             (grid (assq-ref arguments 'grid))
+             (step-grid (and grid (parse-grid-step grid 'send-input!)))
+             (explicit-shot
+              (cond
+               ((not screenshot) #f)
+               ((eq? screenshot #t)
+                (unless (string? (rust-call-if-bound 'wm-screenshot-directory))
+                  (fail 'invalid-path))
+                #f)
+               ((string? screenshot)
+                (unless (screenshot-path-valid? screenshot) (fail 'invalid-path))
+                screenshot)
+               (else
+                (fail 'invalid-argument
+                      '((command . send-input!) (reason . type-or-constraint) (parameter . screenshot)))))))
         (let loop ((rest steps) (idx 0))
           (unless (null? rest)
             (let ((step (car rest)))
@@ -521,17 +542,26 @@ Null denotes unavailable information. Locking forces content redaction."
                                    key type replace paste scroll sleep)))
                 (fail 'invalid-step `((step . ,idx)))))
             (loop (cdr rest) (+ idx 1))))
-        (cond
-         ((not screenshot) #t)
-         ((eq? screenshot #t)
-          (unless (string? (rust-call-if-bound 'wm-screenshot-directory))
-            (fail 'invalid-path)))
-         ((string? screenshot)
-          (unless (screenshot-path-valid? screenshot) (fail 'invalid-path)))
-         (else
-          (fail 'invalid-argument
-                '((command . send-input!) (reason . type-or-constraint) (parameter . screenshot)))))
-        (when grid (parse-grid-step grid 'send-input!))
+        ;; Preflight steps, chords and any explicit screenshot path in Rust
+        ;; before focusing or entering the execution stage.
+        (when (rust-bound? 'wm-send-input-sequence)
+          (let ((pre (cond
+                      ((and explicit-shot step-grid)
+                       (rust-call 'wm-send-input-sequence
+                                  #f steps settle-ms explicit-shot step-grid))
+                      (explicit-shot
+                       (rust-call 'wm-send-input-sequence
+                                  #f steps settle-ms explicit-shot))
+                      (else
+                       (rust-call 'wm-send-input-sequence #f steps settle-ms)))))
+            (cond
+             ((and (pair? pre) (eq? (car pre) 'invalid-step))
+              (fail 'invalid-step `((step . ,(cdr pre)))))
+             ((eq? pre 'destination-exists)
+              (fail 'destination-exists `((path . ,explicit-shot))))
+             ((not pre)
+              (fail 'invalid-argument
+                    '((command . send-input!) (reason . type-or-constraint) (parameter . steps)))))))
         (unless focus?
           (unless (eqv? window (focused-window-id))
             (fail 'not-focused
@@ -657,6 +687,8 @@ Null denotes unavailable information. Locking forces content redaction."
                `((command . ,command) (reason . type-or-constraint) (parameter . grid))))))
 
 (define (send-input-target! window steps focus? settle-ms screenshot grid)
+  (when (rust-call-if-bound 'wm-session-locked?)
+    (fail 'locked))
   (let* ((step-grid (parse-grid-step grid 'send-input!))
          (resolved-shot
           (cond
@@ -940,37 +972,68 @@ An expired receipt or missing automation token reports outcome-unknown."
   (refresh-revision!)
   (observed-action-status id session))
 
-(define (redact-strings-bounded datum depth)
-  (cond
-   ((<= depth 0) 'redacted-depth)
-   ((string? datum)
-    (list 'redacted-string (string-length datum) (hash datum 4294967296)))
-   ((pair? datum)
-    (cons (redact-strings-bounded (car datum) (- depth 1))
-          (redact-strings-bounded (cdr datum) (- depth 1))))
-   ((vector? datum)
-    (vector-map (lambda (item) (redact-strings-bounded item (- depth 1))) datum))
-   (else datum)))
+(define %sha256-k
+  #(#x428a2f98 #x71374491 #xb5c0fbcf #xe9b5dba5 #x3956c25b #x59f111f1 #x923f82a4 #xab1c5ed5
+    #xd807aa98 #x12835b01 #x243185be #x550c7dc3 #x72be5d74 #x80deb1fe #x9bdc06a7 #xc19bf174
+    #xe49b69c1 #xefbe4786 #x0fc19dc6 #x240ca1cc #x2de92c6f #x4a7484aa #x5cb0a9dc #x76f988da
+    #x983e5152 #xa831c66d #xb00327c8 #xbf597fc7 #xc6e00bf3 #xd5a79147 #x06ca6351 #x14292967
+    #x27b70a85 #x2e1b2138 #x4d2c6dfc #x53380d13 #x650a7354 #x766a0abb #x81c2c92e #x92722c85
+    #xa2bfe8a1 #xa81a664b #xc24b8b70 #xc76c51a3 #xd192e819 #xd6990624 #xf40e3585 #x106aa070
+    #x19a4c116 #x1e376c08 #x2748774c #x34b0bcb5 #x391c0cb3 #x4ed8aa4a #x5b9cca4f #x682e6ff3
+    #x748f82ee #x78a5636f #x84c87814 #x8cc70208 #x90befffa #xa4506ceb #xbef9a3f7 #xc67178f2))
 
-(define (redact-input-step step)
-  (if (and (pair? step) (memq (car step) '(type replace))
-           (pair? (cdr step)) (string? (cadr step)))
-      (let ((text (cadr step)))
-        (cons* (car step)
-               (list 'redacted-string (string-length text) (hash text 4294967296))
-               (cddr step)))
-      step))
-
-(define (fingerprint-arguments name validated? value)
-  (if (not (eq? name 'send-input!))
-      value
-      (if validated?
-          (if (and (list? value) (>= (length value) 2) (list? (cadr value)))
-              (cons* (car value)
-                     (map redact-input-step (cadr value))
-                     (cddr value))
-              value)
-          (redact-strings-bounded value 16))))
+(define (sha256-hex text)
+  ;; Standard FIPS 180-4 SHA-256 over UTF-8 bytes so sensitive action receipts
+  ;; fingerprint the entire canonical wire request without retaining plaintext.
+  (define-syntax-rule (u32 x) (logand x #xffffffff))
+  (define-syntax-rule (rotr32 x n)
+    (logior (ash x (- n)) (u32 (ash x (- 32 n)))))
+  (let* ((bytes (string->utf8 text))
+         (len (bytevector-length bytes))
+         (bit-len (* len 8))
+         (padded-len (* 64 (quotient (+ len 9 63) 64)))
+         (buf (make-bytevector padded-len 0))
+         (w (make-vector 64 0)))
+    (bytevector-copy! bytes 0 buf 0 len)
+    (bytevector-u8-set! buf len #x80)
+    (do ((i 0 (+ i 1))) ((= i 8))
+      (bytevector-u8-set! buf (- padded-len 1 i)
+                          (logand (ash bit-len (* -8 i)) #xff)))
+    (let loop-blocks ((off 0)
+                      (h0 #x6a09e667) (h1 #xbb67ae85)
+                      (h2 #x3c6ef372) (h3 #xa54ff53a)
+                      (h4 #x510e527f) (h5 #x9b05688c)
+                      (h6 #x1f83d9ab) (h7 #x5be0cd19))
+      (if (= off padded-len)
+          (format #f "~8,'0x~8,'0x~8,'0x~8,'0x~8,'0x~8,'0x~8,'0x~8,'0x"
+                  h0 h1 h2 h3 h4 h5 h6 h7)
+          (begin
+            (do ((i 0 (+ i 1))) ((= i 16))
+              (vector-set! w i (bytevector-u32-ref buf (+ off (* i 4)) (endianness big))))
+            (do ((i 16 (+ i 1))) ((= i 64))
+              (let* ((w15 (vector-ref w (- i 15)))
+                     (w2 (vector-ref w (- i 2)))
+                     (s0 (logxor (rotr32 w15 7) (rotr32 w15 18) (ash w15 -3)))
+                     (s1 (logxor (rotr32 w2 17) (rotr32 w2 19) (ash w2 -10))))
+                (vector-set! w i (u32 (+ (vector-ref w (- i 16)) s0
+                                         (vector-ref w (- i 7)) s1)))))
+            (let loop-rounds ((i 0) (a h0) (b h1) (c h2) (d h3)
+                                    (e h4) (f h5) (g h6) (h h7))
+              (if (= i 64)
+                  (loop-blocks (+ off 64)
+                               (u32 (+ h0 a)) (u32 (+ h1 b))
+                               (u32 (+ h2 c)) (u32 (+ h3 d))
+                               (u32 (+ h4 e)) (u32 (+ h5 f))
+                               (u32 (+ h6 g)) (u32 (+ h7 h)))
+                  (let* ((s1 (logxor (rotr32 e 6) (rotr32 e 11) (rotr32 e 25)))
+                         (ch (logxor (logand e f) (logand (u32 (lognot e)) g)))
+                         (t1 (u32 (+ h s1 ch (vector-ref %sha256-k i) (vector-ref w i))))
+                         (s0 (logxor (rotr32 a 2) (rotr32 a 13) (rotr32 a 22)))
+                         (maj (logxor (logand a b) (logand a c) (logand b c)))
+                         (t2 (u32 (+ s0 maj))))
+                    (loop-rounds (+ i 1)
+                                 (u32 (+ t1 t2)) a b c
+                                 (u32 (+ d t1)) e f g)))))))))
 
 (define* (perform-action! name arguments #:key (session %session)
                           (if-revision #f) (request-id #f))
@@ -1011,16 +1074,23 @@ This procedure never waits or silently retries."
                   (lambda () (validate-command-arguments name arguments))
                   (lambda (key . args)
                     (set! validation-error (cons key args)) #f)))
-               (fingerprint
+               (raw-fingerprint
                 (rust-call 'ipc-print-datum
                            (rust-call 'ipc-normalize-datum
                                       (list name
                                             (if validation-error
-                                                (list 'rejected-arguments
-                                                      (fingerprint-arguments name #f arguments))
-                                                (list 'validated-arguments
-                                                      (fingerprint-arguments name #t positional)))
-                                            if-revision)))))
+                                                (list 'rejected-arguments arguments)
+                                                (list 'validated-arguments positional))
+                                            if-revision))))
+               ;; Keyed full-request SHA-256 for send-input! so neither valid
+               ;; nor malformed typed payloads remain in receipt memory while
+               ;; preserving exact conflict detection.
+               (fingerprint
+                (if (eq? name 'send-input!)
+                    (string-append "sha256:"
+                                   (sha256-hex (string-append %session (string #\nul)
+                                                              raw-fingerprint)))
+                    raw-fingerprint)))
           (cond
            ((not reserved?)
             (unless (equal? fingerprint (vector-ref entry 0)) (fail 'request-id-conflict))

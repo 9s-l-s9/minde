@@ -1049,27 +1049,69 @@
   (check "screenshot rejects out-of-range grid step"
          (code (act 'screenshot '((grid . 10)))) 'invalid-argument))
 
-;; Typed send-input! enforces focus unless (focus . #t), validates steps and
-;; grid/screenshot options, maps destination-exists/invalid-step cleanly, and
-;; redacts typed text from stored receipt fingerprints.
+;; Typed send-input! enforces focus unless (focus . #t), rejects while locked,
+;; preflights steps/destination before focusing (stage=validation), and hashes
+;; receipts with SHA-256 so neither valid nor malformed typed text is retained.
+(check "control sha256-hex matches FIPS 180-4 vector"
+       ((@@ (minde control) sha256-hex) "abc")
+       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 (define %seq-mode 'ok)
 (define %seq-calls '())
 (define (wm-send-input-sequence window steps settle-ms . rest)
-  (set! %seq-calls (cons (list window steps settle-ms rest) %seq-calls))
+  (when window
+    (set! %seq-calls (cons (list window steps settle-ms rest) %seq-calls)))
   (case %seq-mode
     ((invalid-step) '(invalid-step . 1))
     ((exists) 'destination-exists)
     ((reject) #f)
     (else
-     (set! %next-token (+ %next-token 1))
-     (hash-set! %automation %next-token '(input-sequence pending))
-     %next-token)))
+     (if (not window)
+         #t
+         (begin
+           (set! %next-token (+ %next-token 1))
+           (hash-set! %automation %next-token '(input-sequence pending))
+           %next-token)))))
 (let ()
   (focus-window-by-id! 70)
   (let ((unfocused (act 'send-input! '((window . 71) (steps . ((click 10 20)))))))
     (check "send-input! requires target focus by default" (code unfocused) 'not-focused)
     (check "not-focused fails during validation without effects"
            (assq-ref (assq-ref unfocused 'error) 'effects-may-have-occurred) #f))
+  ;; Preflight rejects invalid chord / collision BEFORE switching focus.
+  (set! %seq-mode 'invalid-step)
+  (let ((bad-preflight (act 'send-input!
+                            '((window . 71)
+                              (focus . #t)
+                              (steps . ((click 10 20) (key "ctrl+bogus")))))))
+    (check "send-input! preflight rejects invalid step at validation stage"
+           (list (code bad-preflight)
+                 (assq-ref (details bad-preflight) 'step)
+                 (assq-ref (assq-ref bad-preflight 'error) 'effects-may-have-occurred))
+           '(invalid-step 1 #f))
+    (check "send-input! preflight failure does not switch focus"
+           (focused-window-id) 70))
+  (set! %seq-mode 'exists)
+  (let ((exists-pre (act 'send-input!
+                         '((window . 71)
+                           (focus . #t)
+                           (steps . ((click 10 20)))
+                           (screenshot . "/tmp/minde-control-screenshots/taken.png")))))
+    (check "send-input! preflight surfaces destination-exists without effects"
+           (list (code exists-pre)
+                 (assq-ref (assq-ref exists-pre 'error) 'effects-may-have-occurred))
+           '(destination-exists #f))
+    (check "send-input! destination-exists does not switch focus"
+           (focused-window-id) 70))
+  (set! %seq-mode 'ok)
+  ;; Locked session rejects during validation without switching focus.
+  (set! %locked? #t)
+  (let ((locked (act 'send-input! '((window . 71) (focus . #t) (steps . ((click 10 20)))))))
+    (check "send-input! rejects locked session at validation stage"
+           (list (code locked)
+                 (assq-ref (assq-ref locked 'error) 'effects-may-have-occurred))
+           '(locked #f))
+    (check "locked send-input! does not switch focus" (focused-window-id) 70))
+  (set! %locked? #f)
   (let ((auto-focus (act 'send-input!
                          '((window . 71)
                            (focus . #t)
@@ -1089,31 +1131,30 @@
     (let* ((rid (assq-ref auto-focus 'request-id))
            (num ((@@ (minde control) receipt-number) rid))
            (fp (vector-ref (hash-ref (@@ (minde control) %receipts) num) 0)))
-      (check "send-input! receipt fingerprint redacts typed/replaced text"
-             (and (string? fp) (not (string-contains fp "top-secret-42")))
+      (check "send-input! receipt fingerprint uses sha256 and redacts typed text"
+             (and (string? fp) (string-prefix? "sha256:" fp)
+                  (not (string-contains fp "top-secret-42")))
              #t)))
+  ;; Malformed nested payload still gets SHA-256 hashed and conflicts on distinct retry.
+  (let* ((req (new-action-request))
+         (bad1 (act 'send-input! '((window . 71) (steps . ((type ("nested-secret"))))) req))
+         (rid (assq-ref req 'request-id))
+         (num ((@@ (minde control) receipt-number) rid))
+         (fp (vector-ref (hash-ref (@@ (minde control) %receipts) num) 0))
+         (conflict (act 'send-input! '((window . 71) (steps . ((type ("other-secret"))))) req)))
+    (check "malformed nested send-input! fingerprint never retains secret"
+           (and (string? fp) (string-prefix? "sha256:" fp)
+                (not (string-contains fp "nested-secret")))
+           #t)
+    (check "distinct send-input! arguments on reused request-id conflict"
+           (code conflict) 'request-id-conflict))
   (let ((bad-step (act 'send-input!
                        '((window . 71)
                          (steps . ((click 10 20) (bogus 1)))))))
     (check "send-input! rejects unknown step during validation"
            (code bad-step) 'invalid-step)
     (check "send-input! invalid-step reports offending 0-based index"
-           (assq-ref (details bad-step) 'step) 1))
-  (set! %seq-mode 'invalid-step)
-  (let ((bad-chord (act 'send-input!
-                        '((window . 71)
-                          (steps . ((click 10 20) (key "ctrl+bogus")))))))
-    (check "send-input! propagates Rust invalid-step index"
-           (list (code bad-chord) (assq-ref (details bad-chord) 'step))
-           '(invalid-step 1)))
-  (set! %seq-mode 'exists)
-  (let ((exists (act 'send-input!
-                     '((window . 71)
-                       (steps . ((click 10 20)))
-                       (screenshot . "/tmp/minde-control-screenshots/taken.png")))))
-    (check "send-input! surfaces destination-exists for colliding trailing screenshot"
-           (code exists) 'destination-exists))
-  (set! %seq-mode 'ok))
+           (assq-ref (details bad-step) 'step) 1)))
 
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))

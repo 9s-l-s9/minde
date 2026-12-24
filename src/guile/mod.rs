@@ -1260,6 +1260,12 @@ fn parse_chord(spec: &str) -> Option<(u32, String)> {
     };
     let resolved = if let Some(name) = alias {
         name.to_owned()
+    } else if mods & (4 | 8 | 64) != 0 && rest.len() == 1 && rest.as_bytes()[0].is_ascii_uppercase()
+    {
+        // In Ctrl/Alt/Super chords, treat "Ctrl+A" as lowercase "a" so XKB
+        // does not implicitly add Shift (and "Ctrl+Shift+Z" already carries
+        // the Shift bit explicitly).
+        rest.to_ascii_lowercase()
     } else if xkb::keysym_from_name(rest, xkb::KEYSYM_NO_FLAGS).raw() != xkb::keysyms::KEY_NoSymbol
     {
         rest.to_owned()
@@ -1478,9 +1484,11 @@ fn parse_input_step(
 
 /// `(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step]])`
 /// -- validates and queues a window-bound input sequence with optional trailing
-/// screenshot. Returns an automation token, `(invalid-step . index)` when step
-/// INDEX fails validation, `'destination-exists` on screenshot collision, or
-/// `#f` for other rejections.
+/// screenshot. Passing `#f` for `window-id` runs pure preflight validation
+/// (returning `#t`, `(invalid-step . index)`, `'destination-exists`, or `#f`)
+/// without allocating a token or queueing any command. Otherwise returns an
+/// automation token, `(invalid-step . index)` when step INDEX fails validation,
+/// `'destination-exists` on screenshot collision, or `#f` for other rejections.
 unsafe extern "C" fn wm_send_input_sequence(
     window_id: Scm,
     steps_scm: Scm,
@@ -1488,8 +1496,14 @@ unsafe extern "C" fn wm_send_input_sequence(
     screenshot_path: Scm,
     grid_step: Scm,
 ) -> Scm {
-    let Some(window_id) = to_id(window_id) else {
-        return from_bool(false);
+    let preflight_only = window_id == ffi::SCM_BOOL_F;
+    let window_id = if preflight_only {
+        0
+    } else {
+        let Some(id) = to_id(window_id) else {
+            return from_bool(false);
+        };
+        id
     };
     let Some(settle_ms) = to_i64(settle_ms) else {
         return from_bool(false);
@@ -1560,6 +1574,10 @@ unsafe extern "C" fn wm_send_input_sequence(
             }
         }
     };
+
+    if preflight_only {
+        return from_bool(true);
+    }
 
     let token = crate::automation_dnd::automation_results()
         .allocate(crate::automation_dnd::AutomationOperation::InputSequence);
@@ -3084,13 +3102,36 @@ mod tests {
 
         // wm-send-input-sequence validation, chord parsing and redaction.
         assert_eq!(parse_chord("ctrl+a"), Some((4, "a".into())));
-        assert_eq!(parse_chord("Ctrl+Shift+Z"), Some((5, "Z".into())));
+        assert_eq!(parse_chord("Ctrl+A"), Some((4, "a".into())));
+        assert_eq!(parse_chord("Ctrl+Shift+Z"), Some((5, "z".into())));
+        assert_eq!(parse_chord("A"), Some((0, "A".into())));
         assert_eq!(parse_chord("Enter"), Some((0, "Return".into())));
         assert_eq!(parse_chord("esc"), Some((0, "Escape".into())));
         assert_eq!(parse_chord("ctrl++"), Some((4, "plus".into())));
         assert_eq!(parse_chord("f2"), Some((0, "F2".into())));
         assert_eq!(parse_chord("ctrl+bogus_key_xyz"), None);
         assert_eq!(parse_chord(""), None);
+
+        // Preflight (#f window-id) validates without allocating tokens or queueing.
+        let before_preflight = results.recent();
+        assert_eq!(
+            eval_string("(wm-send-input-sequence #f '((click 10 20) (key \"Ctrl+A\")) 200)"),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert_eq!(
+            eval_string(
+                "(equal? (wm-send-input-sequence #f '((click 10 20) (key \"ctrl+bogus_xyz\")) 200) '(invalid-step . 1))"
+            ),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert_eq!(
+            eval_string(&format!(
+                "(eq? (wm-send-input-sequence #f '((click 10 20)) 200 \"{existing_str}\" #t) 'destination-exists)"
+            )),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert_eq!(results.recent(), before_preflight);
+        assert!(receiver.try_recv().is_err());
 
         assert_eq!(
             eval_string("(wm-send-input-sequence 0 '() 200)"),
