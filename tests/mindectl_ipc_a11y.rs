@@ -175,6 +175,9 @@ impl State {
             "GetConnectionUnixProcessID" | "GetProcessId" => V::U32(23),
             "GetItems" if self.case == "cache-disconnect" => return None,
             "GetItems" => self.cache(),
+            "GetChildren" if dest == "org.a11y.atspi.Registry" && self.case == "empty-registry" => {
+                array("(so)", [])
+            }
             "GetChildren" if dest == "org.a11y.atspi.Registry" => array("(so)", [object(ROOT)]),
             "GetChildren" => array("(so)", self.children(path).iter().map(|n| object(n))),
             "GetChildAtIndex" => {
@@ -1318,4 +1321,38 @@ fn discover_session_bus_at_default_runtime_path() {
         .unwrap();
     assert!(status(out, 0).contains(r"\u00dcbersicht"));
     assert_eq!(f.count("/org/a11y/bus", "GetAddress"), 1);
+}
+
+#[test]
+fn window_lookup_distinguishes_empty_registry_pid_and_title_mismatch() {
+    let empty = Fixture::new("empty-registry");
+    let body = status(
+        empty.call(&["tree", "--pid", "23", "--title", TITLE], ""),
+        1,
+    );
+    assert!(body.contains(r#""error": "not-found""#), "{body}");
+    assert!(body.contains(r#""reason": "registry-empty""#), "{body}");
+
+    let f = Fixture::new("");
+    let bad_pid = status(f.call(&["tree", "--pid", "24", "--title", TITLE], ""), 1);
+    assert!(bad_pid.contains(r#""error": "not-found""#), "{bad_pid}");
+    assert!(
+        bad_pid.contains(r#""reason": "app-not-found""#),
+        "{bad_pid}"
+    );
+    assert!(
+        !bad_pid.contains("23") && !bad_pid.contains("Übersicht"),
+        "{bad_pid}"
+    );
+
+    let bad_title = status(
+        f.call(&["tree", "--pid", "23", "--title", "Different Window"], ""),
+        1,
+    );
+    assert!(bad_title.contains(r#""error": "not-found""#), "{bad_title}");
+    assert!(
+        bad_title.contains(r#""reason": "frame-not-found""#),
+        "{bad_title}"
+    );
+    assert!(!bad_title.contains(TITLE), "{bad_title}");
 }

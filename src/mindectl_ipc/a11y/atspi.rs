@@ -204,9 +204,12 @@ pub fn window(b: &mut Bus, pid: u32, title: &str) -> Res<Node> {
         path: ROOT.into(),
     };
     let mut found = None;
+    let mut saw_apps = false;
+    let mut matched_pid = false;
     let label = "accessible window (check PID, title and toolkit accessibility)";
     let mut apps = desktop.children(b, 4096)?;
     while let Some((_, app)) = apps.next(b)? {
+        saw_apps = true;
         // The bus daemon authenticates this PID. A toolkit-wide cache can
         // include multiple windows; resolve titles live on every operation.
         let n = b.one(
@@ -223,7 +226,7 @@ pub fn window(b: &mut Bus, pid: u32, title: &str) -> Res<Node> {
             n => n,
         };
         match n {
-            Ok(V::U32(n)) if n == pid => {}
+            Ok(V::U32(n)) if n == pid => matched_pid = true,
             Ok(V::U32(_)) => continue,
             Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::NotFound) => continue,
             Err(e) => return Err(e.into()),
@@ -236,5 +239,22 @@ pub fn window(b: &mut Bus, pid: u32, title: &str) -> Res<Node> {
             }
         }
     }
-    found.ok_or_else(|| Failure::missing(label))
+    found.ok_or_else(|| {
+        if !saw_apps {
+            Failure::missing_with_reason(
+                "registry-empty",
+                "AT-SPI registry has no registered applications (toolkit accessibility may be disabled)",
+            )
+        } else if !matched_pid {
+            Failure::missing_with_reason(
+                "app-not-found",
+                "No AT-SPI application matches window PID (toolkit may not expose AT-SPI or runs in another process)",
+            )
+        } else {
+            Failure::missing_with_reason(
+                "frame-not-found",
+                "AT-SPI application matched window PID, but no top-level accessible frame matched window title",
+            )
+        }
+    })
 }

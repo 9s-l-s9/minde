@@ -27,6 +27,7 @@ type Res<T> = Result<T, Failure>;
 #[derive(Debug)]
 struct Failure {
     code: &'static str,
+    reason: Option<&'static str>,
     message: String,
     status: i32,
 }
@@ -34,6 +35,7 @@ impl Failure {
     fn new(code: &'static str, msg: impl Into<String>) -> Self {
         Self {
             code,
+            reason: None,
             message: msg.into(),
             status: 1,
         }
@@ -53,6 +55,12 @@ impl Failure {
     fn missing(label: &str) -> Self {
         Self::new("not-found", format!("No matching {label}"))
     }
+    fn missing_with_reason(reason: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::new("not-found", msg)
+        }
+    }
     fn ambiguous(label: &str) -> Self {
         Self::new("ambiguous", format!("More than one matching {label}"))
     }
@@ -63,6 +71,13 @@ impl Failure {
         if self.code == "response-too-large" {
             format!(
                 r#""ok": false, "error": {{"code": "response-too-large", "message": {}}}"#,
+                quote(&self.message)
+            )
+        } else if let Some(reason) = self.reason {
+            format!(
+                r#""ok": false, "error": {}, "reason": {}, "message": {}"#,
+                quote(self.code),
+                quote(reason),
                 quote(&self.message)
             )
         } else {
