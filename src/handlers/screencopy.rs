@@ -78,11 +78,13 @@ pub enum CaptureFrame {
     Ext(Frame),
     /// `wlr-screencopy-unstable-v1` frame (hand-written protocol).
     Wlr(crate::handlers::wlr_screencopy::WlrPending),
-    /// `wm-screenshot`: render to an offscreen buffer and write a PNG.
-    /// Completion is reported through the automation-result registry.
+    /// `wm-screenshot` / trailing `send-input!` capture: render to an
+    /// offscreen buffer and write a PNG. Completion is reported through the
+    /// automation-result registry under `operation`.
     File {
         destination: crate::screenshot::Destination,
         token: crate::automation_dnd::AutomationToken,
+        operation: crate::automation_dnd::AutomationOperation,
         grid_step: Option<u32>,
         scale: f64,
     },
@@ -93,9 +95,11 @@ impl CaptureFrame {
         match self {
             Self::Ext(frame) => frame.fail(reason),
             Self::Wlr(frame) => frame.fail(),
-            Self::File { token, .. } => crate::automation_dnd::record_and_publish(
+            Self::File {
+                token, operation, ..
+            } => crate::automation_dnd::record_and_publish(
                 token,
-                crate::automation_dnd::AutomationOperation::Screenshot,
+                operation,
                 crate::automation_dnd::AutomationStatus::Failed,
             ),
         }
@@ -946,12 +950,11 @@ pub(crate) fn satisfy_output_captures<R>(
                 CaptureFrame::File {
                     destination,
                     token,
+                    operation,
                     grid_step,
                     scale,
                 } => {
-                    use crate::automation_dnd::{
-                        AutomationOperation, AutomationStatus, record_and_publish,
-                    };
+                    use crate::automation_dnd::{AutomationStatus, record_and_publish};
                     match scene.snapshot_bgra(renderer) {
                         Ok(mut pixels) => {
                             let size = capture.size;
@@ -981,24 +984,16 @@ pub(crate) fn satisfy_output_captures<R>(
                                 };
                                 drop(encoder);
                                 drop(slot);
-                                record_and_publish(token, AutomationOperation::Screenshot, status);
+                                record_and_publish(token, operation, status);
                             });
                             if let Err(error) = spawned {
                                 tracing::warn!(%error, "wm-screenshot encoder unavailable");
-                                record_and_publish(
-                                    token,
-                                    AutomationOperation::Screenshot,
-                                    AutomationStatus::Failed,
-                                );
+                                record_and_publish(token, operation, AutomationStatus::Failed);
                             }
                         }
                         Err(err) => {
                             tracing::warn!(%err, "wm-screenshot readback failed");
-                            record_and_publish(
-                                token,
-                                AutomationOperation::Screenshot,
-                                AutomationStatus::Failed,
-                            );
+                            record_and_publish(token, operation, AutomationStatus::Failed);
                         }
                     }
                 }
@@ -1142,6 +1137,7 @@ mod tests {
                 CaptureFrame::File {
                     destination: destination.clone(),
                     token: 1,
+                    operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     grid_step: None,
                     scale: 1.0,
                 },
@@ -1192,6 +1188,7 @@ mod tests {
                 CaptureFrame::File {
                     destination: destination.clone(),
                     token: 2,
+                    operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     grid_step: None,
                     scale: 1.0,
                 },

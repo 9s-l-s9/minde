@@ -120,6 +120,15 @@ pub enum WmCommand {
         token: u64,
         grid_step: Option<u32>,
     },
+    /// Window-bound, paced input sequence with optional settle delay and
+    /// trailing screenshot; completion via the automation-result registry.
+    InputSequence {
+        window_id: u64,
+        steps: Vec<InputStep>,
+        settle_ms: u64,
+        screenshot: Option<SequenceScreenshot>,
+        token: u64,
+    },
     Drop {
         x: i32,
         y: i32,
@@ -158,6 +167,57 @@ pub enum WmCommand {
     SetKeyboardLayout {
         spec: KeyboardLayoutSpec,
     },
+}
+
+/// One window-relative input step inside [`WmCommand::InputSequence`].
+#[derive(Debug)]
+pub enum InputStep {
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Click {
+        x: Option<i32>,
+        y: Option<i32>,
+        button: u32,
+        count: u32,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        steps: u32,
+    },
+    Key {
+        mods: u32,
+        keysym: String,
+    },
+    Type {
+        text: String,
+        delay_ms: u64,
+    },
+    Replace {
+        text: String,
+        delay_ms: u64,
+    },
+    Paste,
+    Scroll {
+        x: Option<i32>,
+        y: Option<i32>,
+        dx: f64,
+        dy: f64,
+    },
+    Sleep {
+        ms: u64,
+    },
+}
+
+/// Optional trailing screenshot queued once an [`WmCommand::InputSequence`] settles.
+#[derive(Debug)]
+pub struct SequenceScreenshot {
+    pub destination: crate::screenshot::Destination,
+    pub grid_step: Option<u32>,
 }
 
 /// Which XKB layout group `wm-set-keyboard-layout!` should activate.
@@ -206,6 +266,7 @@ impl WmCommand {
             Self::PasteKey => "PasteKey",
             Self::Scroll { .. } => "Scroll",
             Self::Screenshot { .. } => "Screenshot",
+            Self::InputSequence { .. } => "InputSequence",
             Self::Drop { .. } => "Drop",
             Self::WarpPointerRel { .. } => "WarpPointerRel",
             Self::SetKeyRepeat { .. } => "SetKeyRepeat",

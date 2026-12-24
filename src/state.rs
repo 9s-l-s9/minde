@@ -74,22 +74,56 @@ impl KeyboardLayoutSnapshot {
 
 #[derive(Debug)]
 enum SyntheticAction {
-    Key { code: u32, pressed: bool },
-    ChordKey { code: u32, pressed: bool, mods: u32 },
-    Button { code: u32, pressed: bool },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    ChordKey {
+        code: u32,
+        pressed: bool,
+        mods: u32,
+    },
+    Button {
+        code: u32,
+        pressed: bool,
+    },
     // Button owned by the fixed manual source, so a later wm-button-release
     // (a separate command with its own sequence) balances wm-button-press.
-    ManualButton { code: u32, pressed: bool },
+    ManualButton {
+        code: u32,
+        pressed: bool,
+    },
     // Absolute and relative pointer motion; queued so drags and batched warps
     // stay ordered against queued synthetic clicks and keys.
-    Move { x: f64, y: f64 },
-    MoveRel { dx: f64, dy: f64 },
-    Scroll { dx: f64, dy: f64 },
-    Unicode { ch: char },
+    Move {
+        x: f64,
+        y: f64,
+    },
+    MoveRel {
+        dx: f64,
+        dy: f64,
+    },
+    Scroll {
+        dx: f64,
+        dy: f64,
+    },
+    Unicode {
+        ch: char,
+    },
     // Re-sends a motion frame at the current pointer position. Queued ahead
     // of clicks so hover-sensitive clients (custom React controls) see
     // hover->settle->press instead of a press out of nowhere.
     Hover,
+    // No-op pacing/settle boundary inside a structured input sequence.
+    Wait,
+    // Terminal barrier for `WmCommand::InputSequence`: runs once every prior
+    // step and settle delay elapsed, either completing the automation token
+    // immediately or handing it to a trailing screenshot capture.
+    FinishSequence {
+        token: u64,
+        window_id: u64,
+        screenshot: Option<crate::guile::SequenceScreenshot>,
+    },
 }
 
 /// Placement hints reported by `wm-window-hints`.
@@ -1207,7 +1241,20 @@ impl MindeState {
                 window_id,
                 token,
                 grid_step,
-            } => self.queue_screenshot(destination, window_id, token, grid_step),
+            } => self.queue_screenshot(
+                destination,
+                window_id,
+                token,
+                grid_step,
+                crate::automation_dnd::AutomationOperation::Screenshot,
+            ),
+            WmCommand::InputSequence {
+                window_id,
+                steps,
+                settle_ms,
+                screenshot,
+                token,
+            } => self.run_input_sequence(window_id, steps, settle_ms, screenshot, token),
             WmCommand::ReapplyInputConfig => self.reapply_input_config(),
             WmCommand::SetKeyboardLayout { spec } => self.set_keyboard_layout(spec),
             WmCommand::ConfigureOutput { name, spec } => {
@@ -1647,14 +1694,11 @@ impl MindeState {
         window_id: Option<u64>,
         token: u64,
         grid_step: Option<u32>,
+        operation: crate::automation_dnd::AutomationOperation,
     ) {
-        use crate::automation_dnd::{AutomationOperation, AutomationStatus, record_and_publish};
+        use crate::automation_dnd::{AutomationStatus, record_and_publish};
         let fail = |token| {
-            record_and_publish(
-                token,
-                AutomationOperation::Screenshot,
-                AutomationStatus::Failed,
-            );
+            record_and_publish(token, operation, AutomationStatus::Failed);
         };
         let window_rect = match window_id {
             Some(id) => {
@@ -1704,6 +1748,7 @@ impl MindeState {
             crate::handlers::screencopy::CaptureFrame::File {
                 destination,
                 token,
+                operation,
                 grid_step,
                 scale,
             },
@@ -2041,14 +2086,33 @@ impl MindeState {
             if let Some(expected) = queued.keyboard_focus.as_ref() {
                 let current = self.keyboard_focus();
                 if current.as_ref() != expected.as_ref() {
+                    let cancelled_seq = queued.sequence;
+                    if let SyntheticAction::FinishSequence { token, .. } = queued.action {
+                        crate::automation_dnd::record_and_publish(
+                            token,
+                            crate::automation_dnd::AutomationOperation::InputSequence,
+                            crate::automation_dnd::AutomationStatus::Cancelled,
+                        );
+                    }
+                    for item in &self.synthetic_actions {
+                        if item.sequence == cancelled_seq
+                            && let SyntheticAction::FinishSequence { token, .. } = item.action
+                        {
+                            crate::automation_dnd::record_and_publish(
+                                token,
+                                crate::automation_dnd::AutomationOperation::InputSequence,
+                                crate::automation_dnd::AutomationStatus::Cancelled,
+                            );
+                        }
+                    }
                     self.synthetic_actions
-                        .retain(|item| item.sequence != queued.sequence);
-                    self.release_synthetic_keys(Some(queued.sequence));
+                        .retain(|item| item.sequence != cancelled_seq);
+                    self.release_synthetic_keys(Some(cancelled_seq));
                     self.release_pointer_buttons(|source| {
-                        *source == PointerButtonSource::Synthetic(queued.sequence)
+                        *source == PointerButtonSource::Synthetic(cancelled_seq)
                     });
                     tracing::debug!(
-                        sequence = queued.sequence,
+                        sequence = cancelled_seq,
                         "synthetic typing cancelled after focus change"
                     );
                     continue;
@@ -2119,6 +2183,30 @@ impl MindeState {
                     let pos = self.pointer_location;
                     self.warp_pointer(pos);
                 }
+                SyntheticAction::Wait => {}
+                SyntheticAction::FinishSequence {
+                    token,
+                    window_id,
+                    screenshot,
+                } => match screenshot {
+                    Some(shot) => {
+                        let target = self.window_geometry(window_id).map(|_| window_id);
+                        self.queue_screenshot(
+                            shot.destination,
+                            target,
+                            token,
+                            shot.grid_step,
+                            crate::automation_dnd::AutomationOperation::InputSequence,
+                        );
+                    }
+                    None => {
+                        crate::automation_dnd::record_and_publish(
+                            token,
+                            crate::automation_dnd::AutomationOperation::InputSequence,
+                            crate::automation_dnd::AutomationStatus::Done,
+                        );
+                    }
+                },
             }
 
             let mut delay = if self.pending_unicode.is_some() {
@@ -2318,7 +2406,15 @@ impl MindeState {
     /// Cancel queued automation and balance only the presses it owns.
     pub(crate) fn cancel_synthetic_input(&mut self) {
         self.restore_unicode_keymap();
-        self.synthetic_actions.clear();
+        for item in self.synthetic_actions.drain(..) {
+            if let SyntheticAction::FinishSequence { token, .. } = item.action {
+                crate::automation_dnd::record_and_publish(
+                    token,
+                    crate::automation_dnd::AutomationOperation::InputSequence,
+                    crate::automation_dnd::AutomationStatus::Cancelled,
+                );
+            }
+        }
         if let Some(timer) = self.synthetic_timer.take() {
             self.handle.remove(timer);
         }
@@ -2345,6 +2441,12 @@ impl MindeState {
     /// modifiers (Scheme bitmask: shift=1 ctrl=4 alt=8 super=64), into the
     /// focused window (send-raw-key / meta / remapped keys).
     fn send_key(&mut self, mods: u32, keysym_name: &str) {
+        if let Some(actions) = self.key_actions(mods, keysym_name) {
+            self.enqueue_synthetic(actions, true);
+        }
+    }
+
+    fn key_actions(&mut self, mods: u32, keysym_name: &str) -> Option<Vec<(SyntheticAction, u64)>> {
         use smithay::input::keyboard::xkb;
 
         let normalized_name = if keysym_name == "Enter" {
@@ -2355,11 +2457,9 @@ impl MindeState {
         let target = xkb::keysym_from_name(normalized_name, xkb::KEYSYM_NO_FLAGS);
         if target.raw() == xkb::keysyms::KEY_NoSymbol {
             tracing::warn!(keysym_name, "wm-send-key: unknown keysym name");
-            return;
+            return None;
         }
-        let Some(keymap) = self.synthetic_keymap(Lookup::Shortcuts) else {
-            return;
-        };
+        let keymap = self.synthetic_keymap(Lookup::Shortcuts)?;
         let found = keymap.shortcut(target);
         let shift = keymap.modifier(xkb::keysyms::KEY_Shift_L);
         let ctrl = keymap.modifier(xkb::keysyms::KEY_Control_L);
@@ -2368,7 +2468,7 @@ impl MindeState {
 
         let Some((kc, shifted)) = found else {
             tracing::warn!(keysym_name, "wm-send-key: keysym not in the active layout");
-            return;
+            return None;
         };
         let mut mod_keys = [xkb::Keycode::new(0); 4];
         let mut mod_count = 0;
@@ -2376,7 +2476,7 @@ impl MindeState {
             if mods & bit != 0 {
                 let Some(kc) = key else {
                     tracing::warn!(mods, "wm-send-key: modifier key not found in layout");
-                    return;
+                    return None;
                 };
                 mod_keys[mod_count] = kc;
                 mod_count += 1;
@@ -2387,7 +2487,7 @@ impl MindeState {
         if shifted && mods & 1 == 0 {
             let Some(s) = shift else {
                 tracing::warn!(keysym_name, "wm-send-key: no Shift key found");
-                return;
+                return None;
             };
             mod_keys[mod_count] = s;
             mod_count += 1;
@@ -2429,7 +2529,259 @@ impl MindeState {
                 8,
             ));
         }
-        self.enqueue_synthetic(actions, true);
+        Some(actions)
+    }
+
+    /// Executes a typed, window-bound input sequence: translates
+    /// window-relative coordinates against the window's live geometry,
+    /// pre-builds every key/pointer action before queueing, pins keyboard
+    /// focus on keyboard steps only (so a click opening a dialog still
+    /// settles and captures), and signals completion on `token`.
+    fn run_input_sequence(
+        &mut self,
+        window_id: u64,
+        steps: Vec<crate::guile::InputStep>,
+        settle_ms: u64,
+        screenshot: Option<crate::guile::SequenceScreenshot>,
+        token: u64,
+    ) {
+        use crate::automation_dnd::{AutomationOperation, AutomationStatus, record_and_publish};
+        use crate::guile::InputStep;
+
+        if self.locked {
+            record_and_publish(
+                token,
+                AutomationOperation::InputSequence,
+                AutomationStatus::Cancelled,
+            );
+            return;
+        }
+        let fail = || {
+            record_and_publish(
+                token,
+                AutomationOperation::InputSequence,
+                AutomationStatus::Failed,
+            );
+        };
+        let Some([wx, wy, _ww, _wh]) = self.window_geometry(window_id) else {
+            fail();
+            return;
+        };
+        let expected_focus = self
+            .window_by_id(window_id)
+            .and_then(|window| window.wl_surface().map(|surface| surface.into_owned()));
+
+        let mut planned: Vec<(SyntheticAction, u64, bool)> = Vec::new();
+        let mut needs_keyboard = false;
+        let rel = |x: i32, y: i32| {
+            (
+                f64::from(wx.saturating_add(x)),
+                f64::from(wy.saturating_add(y)),
+            )
+        };
+
+        for step in steps {
+            match step {
+                InputStep::Move { x, y } => {
+                    let (gx, gy) = rel(x, y);
+                    planned.push((SyntheticAction::Move { x: gx, y: gy }, 30, false));
+                }
+                InputStep::Click {
+                    x,
+                    y,
+                    button,
+                    count,
+                } => {
+                    if let (Some(rx), Some(ry)) = (x, y) {
+                        let (gx, gy) = rel(rx, ry);
+                        planned.push((SyntheticAction::Move { x: gx, y: gy }, 80, false));
+                    } else {
+                        planned.push((SyntheticAction::Hover, 80, false));
+                    }
+                    let code = synthetic_button_code(button);
+                    for click in 0..count {
+                        planned.push((
+                            SyntheticAction::Button {
+                                code,
+                                pressed: true,
+                            },
+                            35,
+                            false,
+                        ));
+                        planned.push((
+                            SyntheticAction::Button {
+                                code,
+                                pressed: false,
+                            },
+                            if click + 1 < count { 70 } else { 40 },
+                            false,
+                        ));
+                    }
+                }
+                InputStep::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    steps,
+                } => {
+                    const STEP_MS: u64 = 15;
+                    let from = rel(x1, y1);
+                    let to = rel(x2, y2);
+                    let code = synthetic_button_code(1);
+                    planned.push((
+                        SyntheticAction::Move {
+                            x: from.0,
+                            y: from.1,
+                        },
+                        80,
+                        false,
+                    ));
+                    planned.push((
+                        SyntheticAction::Button {
+                            code,
+                            pressed: true,
+                        },
+                        50,
+                        false,
+                    ));
+                    for idx in 1..=steps {
+                        let t = f64::from(idx) / f64::from(steps);
+                        planned.push((
+                            SyntheticAction::Move {
+                                x: from.0 + (to.0 - from.0) * t,
+                                y: from.1 + (to.1 - from.1) * t,
+                            },
+                            if idx == steps { 60 } else { STEP_MS },
+                            false,
+                        ));
+                    }
+                    planned.push((
+                        SyntheticAction::Button {
+                            code,
+                            pressed: false,
+                        },
+                        40,
+                        false,
+                    ));
+                }
+                InputStep::Key { mods, keysym } => {
+                    needs_keyboard = true;
+                    let Some(actions) = self.key_actions(mods, &keysym) else {
+                        fail();
+                        return;
+                    };
+                    for (action, delay) in actions {
+                        planned.push((action, delay, true));
+                    }
+                    if let Some(last) = planned.last_mut() {
+                        last.1 = last.1.max(30);
+                    }
+                }
+                InputStep::Type { text, delay_ms } => {
+                    needs_keyboard = true;
+                    if !text.is_empty() {
+                        let Some(actions) = self.string_actions(&text, delay_ms) else {
+                            fail();
+                            return;
+                        };
+                        for (action, delay) in actions {
+                            planned.push((action, delay, true));
+                        }
+                        if let Some(last) = planned.last_mut() {
+                            last.1 = last.1.max(30);
+                        }
+                    }
+                }
+                InputStep::Replace { text, delay_ms } => {
+                    needs_keyboard = true;
+                    let Some(select_all) = self.key_actions(4, "a") else {
+                        fail();
+                        return;
+                    };
+                    let Some(backspace) = self.key_actions(0, "BackSpace") else {
+                        fail();
+                        return;
+                    };
+                    for (action, delay) in select_all {
+                        planned.push((action, delay, true));
+                    }
+                    planned.push((SyntheticAction::Wait, 40, true));
+                    for (action, delay) in backspace {
+                        planned.push((action, delay, true));
+                    }
+                    planned.push((SyntheticAction::Wait, 40, true));
+                    if !text.is_empty() {
+                        let Some(typed) = self.string_actions(&text, delay_ms) else {
+                            fail();
+                            return;
+                        };
+                        for (action, delay) in typed {
+                            planned.push((action, delay, true));
+                        }
+                        if let Some(last) = planned.last_mut() {
+                            last.1 = last.1.max(30);
+                        }
+                    }
+                }
+                InputStep::Paste => {
+                    needs_keyboard = true;
+                    let Some(actions) = self.key_actions(4, "v") else {
+                        fail();
+                        return;
+                    };
+                    for (action, delay) in actions {
+                        planned.push((action, delay, true));
+                    }
+                    if let Some(last) = planned.last_mut() {
+                        last.1 = last.1.max(40);
+                    }
+                }
+                InputStep::Scroll { x, y, dx, dy } => {
+                    if let (Some(rx), Some(ry)) = (x, y) {
+                        let (gx, gy) = rel(rx, ry);
+                        planned.push((SyntheticAction::Move { x: gx, y: gy }, 40, false));
+                    }
+                    planned.push((SyntheticAction::Scroll { dx, dy }, 40, false));
+                }
+                InputStep::Sleep { ms } => {
+                    planned.push((SyntheticAction::Wait, ms, false));
+                }
+            }
+        }
+
+        if needs_keyboard && expected_focus.is_none() {
+            fail();
+            return;
+        }
+        if settle_ms > 0 {
+            planned.push((SyntheticAction::Wait, settle_ms, false));
+        }
+        planned.push((
+            SyntheticAction::FinishSequence {
+                token,
+                window_id,
+                screenshot,
+            },
+            0,
+            false,
+        ));
+
+        self.next_synthetic_sequence = self.next_synthetic_sequence.wrapping_add(1);
+        let sequence = self.next_synthetic_sequence;
+        let pinned_focus = Some(expected_focus);
+        self.synthetic_actions
+            .extend(planned.into_iter().map(|(action, delay_after_ms, pin)| {
+                QueuedSyntheticAction {
+                    sequence,
+                    action,
+                    delay_after_ms,
+                    keyboard_focus: if pin { pinned_focus.clone() } else { None },
+                }
+            }));
+        if self.synthetic_timer.is_none() {
+            self.advance_synthetic_input();
+        }
     }
 
     /// Types TEXT into the focused window (StumpWM window-send-string) by

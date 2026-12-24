@@ -1049,5 +1049,71 @@
   (check "screenshot rejects out-of-range grid step"
          (code (act 'screenshot '((grid . 10)))) 'invalid-argument))
 
+;; Typed send-input! enforces focus unless (focus . #t), validates steps and
+;; grid/screenshot options, maps destination-exists/invalid-step cleanly, and
+;; redacts typed text from stored receipt fingerprints.
+(define %seq-mode 'ok)
+(define %seq-calls '())
+(define (wm-send-input-sequence window steps settle-ms . rest)
+  (set! %seq-calls (cons (list window steps settle-ms rest) %seq-calls))
+  (case %seq-mode
+    ((invalid-step) '(invalid-step . 1))
+    ((exists) 'destination-exists)
+    ((reject) #f)
+    (else
+     (set! %next-token (+ %next-token 1))
+     (hash-set! %automation %next-token '(input-sequence pending))
+     %next-token)))
+(let ()
+  (focus-window-by-id! 70)
+  (let ((unfocused (act 'send-input! '((window . 71) (steps . ((click 10 20)))))))
+    (check "send-input! requires target focus by default" (code unfocused) 'not-focused)
+    (check "not-focused fails during validation without effects"
+           (assq-ref (assq-ref unfocused 'error) 'effects-may-have-occurred) #f))
+  (let ((auto-focus (act 'send-input!
+                         '((window . 71)
+                           (focus . #t)
+                           (steps . ((click 120 80) (replace "top-secret-42") (key "Return")))
+                           (screenshot . #t)
+                           (grid . #t)))))
+    (check "send-input! with (focus . #t) focuses window and queues pending receipt"
+           (status auto-focus) 'pending)
+    (check "send-input! focused target window 71" (focused-window-id) 71)
+    (check "send-input! reports input-sequence operation and step count"
+           (list (assq-ref (assq-ref auto-focus 'value) 'operation)
+                 (assq-ref (assq-ref auto-focus 'value) 'step-count)
+                 (assq-ref (assq-ref auto-focus 'value) 'grid))
+           '(input-sequence 3 100))
+    (check-true "send-input! with (screenshot . #t) auto-generates path"
+                (string? (assq-ref (assq-ref auto-focus 'value) 'screenshot)))
+    (let* ((rid (assq-ref auto-focus 'request-id))
+           (num ((@@ (minde control) receipt-number) rid))
+           (fp (vector-ref (hash-ref (@@ (minde control) %receipts) num) 0)))
+      (check "send-input! receipt fingerprint redacts typed/replaced text"
+             (and (string? fp) (not (string-contains fp "top-secret-42")))
+             #t)))
+  (let ((bad-step (act 'send-input!
+                       '((window . 71)
+                         (steps . ((click 10 20) (bogus 1)))))))
+    (check "send-input! rejects unknown step during validation"
+           (code bad-step) 'invalid-step)
+    (check "send-input! invalid-step reports offending 0-based index"
+           (assq-ref (details bad-step) 'step) 1))
+  (set! %seq-mode 'invalid-step)
+  (let ((bad-chord (act 'send-input!
+                        '((window . 71)
+                          (steps . ((click 10 20) (key "ctrl+bogus")))))))
+    (check "send-input! propagates Rust invalid-step index"
+           (list (code bad-chord) (assq-ref (details bad-chord) 'step))
+           '(invalid-step 1)))
+  (set! %seq-mode 'exists)
+  (let ((exists (act 'send-input!
+                     '((window . 71)
+                       (steps . ((click 10 20)))
+                       (screenshot . "/tmp/minde-control-screenshots/taken.png")))))
+    (check "send-input! surfaces destination-exists for colliding trailing screenshot"
+           (code exists) 'destination-exists))
+  (set! %seq-mode 'ok))
+
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))

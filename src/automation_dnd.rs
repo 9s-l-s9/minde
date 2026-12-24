@@ -28,6 +28,7 @@ pub enum AutomationOperation {
     DropFiles,
     DropText,
     Screenshot,
+    InputSequence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,7 @@ pub fn operation_name(operation: AutomationOperation) -> &'static str {
         AutomationOperation::DropFiles => "drop-files",
         AutomationOperation::DropText => "drop-text",
         AutomationOperation::Screenshot => "screenshot",
+        AutomationOperation::InputSequence => "input-sequence",
     }
 }
 

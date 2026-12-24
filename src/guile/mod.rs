@@ -18,7 +18,7 @@ mod paths;
 mod startup;
 
 pub use appearance::AppearanceChange;
-pub use command::{KeyboardLayoutSpec, WmCommand};
+pub use command::{InputStep, KeyboardLayoutSpec, SequenceScreenshot, WmCommand};
 pub use output_config::OutputHeadInfo;
 use output_config::{SpecValue, parse_output_change_spec, transform_name};
 pub use paths::scheme_dir;
@@ -1208,6 +1208,374 @@ unsafe extern "C" fn wm_scroll(dx: Scm, dy: Scm) -> Scm {
     }))
 }
 
+/// Parses a human chord string like `"ctrl+a"`, `"ctrl+shift+z"`, `"Return"`,
+/// `"Enter"`, or `"Escape"` into `(modifier_mask, xkb_keysym_name)` and checks
+/// that the keysym exists in XKB.
+fn parse_chord(spec: &str) -> Option<(u32, String)> {
+    use smithay::input::keyboard::xkb;
+
+    if spec.is_empty() || spec.contains('\0') {
+        return None;
+    }
+    if spec == "+" {
+        return Some((0, "plus".to_owned()));
+    }
+    let mut mods: u32 = 0;
+    let mut rest = spec;
+    while let Some(idx) = rest.find('+') {
+        if idx == 0 || idx + 1 >= rest.len() {
+            break;
+        }
+        let bit = match rest[..idx].to_ascii_lowercase().as_str() {
+            "shift" => 1,
+            "ctrl" | "control" => 4,
+            "alt" | "mod1" => 8,
+            "super" | "meta" | "mod4" | "logo" => 64,
+            _ => break,
+        };
+        mods |= bit;
+        rest = &rest[idx + 1..];
+    }
+    let alias = match rest {
+        "Enter" | "enter" | "return" => Some("Return"),
+        "esc" | "Esc" | "escape" => Some("Escape"),
+        "tab" => Some("Tab"),
+        "backspace" | "Backspace" | "bs" => Some("BackSpace"),
+        "del" | "delete" => Some("Delete"),
+        "space" | "Space" | " " => Some("space"),
+        "up" => Some("Up"),
+        "down" => Some("Down"),
+        "left" => Some("Left"),
+        "right" => Some("Right"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "pageup" | "PageUp" | "page_up" => Some("Page_Up"),
+        "pagedown" | "PageDown" | "page_down" => Some("Page_Down"),
+        "+" => Some("plus"),
+        "-" => Some("minus"),
+        "/" => Some("slash"),
+        "." => Some("period"),
+        "," => Some("comma"),
+        _ => None,
+    };
+    let resolved = if let Some(name) = alias {
+        name.to_owned()
+    } else if xkb::keysym_from_name(rest, xkb::KEYSYM_NO_FLAGS).raw() != xkb::keysyms::KEY_NoSymbol
+    {
+        rest.to_owned()
+    } else if let Some(num) = rest.strip_prefix('f')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        let upper = format!("F{num}");
+        if xkb::keysym_from_name(&upper, xkb::KEYSYM_NO_FLAGS).raw() != xkb::keysyms::KEY_NoSymbol {
+            upper
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    if xkb::keysym_from_name(&resolved, xkb::KEYSYM_NO_FLAGS).raw() == xkb::keysyms::KEY_NoSymbol {
+        return None;
+    }
+    Some((mods, resolved))
+}
+
+fn bounded_coord(value: Scm) -> Option<i32> {
+    let coord = to_i32(value)?;
+    (-10_000..=10_000).contains(&coord).then_some(coord)
+}
+
+fn bounded_scroll(value: Scm) -> Option<f64> {
+    if let Some(n) = to_i64(value) {
+        return (-100..=100).contains(&n).then_some(n as f64);
+    }
+    if to_bool(unsafe { ffi::scm_real_p(value) }) {
+        let f = unsafe { ffi::scm_to_double(value) };
+        if f.is_finite() && (-100.0..=100.0).contains(&f) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn parse_input_step(
+    mut list: Scm,
+    total_sleep_ms: &mut u64,
+    total_chars: &mut usize,
+) -> Option<InputStep> {
+    let mut items = Vec::new();
+    while to_bool(unsafe { ffi::scm_pair_p(list) }) {
+        if items.len() >= 8 {
+            return None;
+        }
+        items.push(unsafe { ffi::scm_car(list) });
+        list = unsafe { ffi::scm_cdr(list) };
+    }
+    if !to_bool(unsafe { ffi::scm_null_p(list) }) || items.is_empty() {
+        return None;
+    }
+    if !to_bool(unsafe { ffi::scm_symbol_p(items[0]) }) {
+        return None;
+    }
+    let kind = to_string_lossy(unsafe { ffi::scm_symbol_to_string(items[0]) })?;
+    let args = &items[1..];
+    match kind.as_str() {
+        "move" => {
+            let [x, y] = args else {
+                return None;
+            };
+            Some(InputStep::Move {
+                x: bounded_coord(*x)?,
+                y: bounded_coord(*y)?,
+            })
+        }
+        "click" => match args {
+            [] => Some(InputStep::Click {
+                x: None,
+                y: None,
+                button: 1,
+                count: 1,
+            }),
+            [x, y] => Some(InputStep::Click {
+                x: Some(bounded_coord(*x)?),
+                y: Some(bounded_coord(*y)?),
+                button: 1,
+                count: 1,
+            }),
+            [x, y, button] => Some(InputStep::Click {
+                x: Some(bounded_coord(*x)?),
+                y: Some(bounded_coord(*y)?),
+                button: button_number(*button)?,
+                count: 1,
+            }),
+            [x, y, button, count] => {
+                let count = to_i64(*count)?;
+                if !(1..=32).contains(&count) {
+                    return None;
+                }
+                Some(InputStep::Click {
+                    x: Some(bounded_coord(*x)?),
+                    y: Some(bounded_coord(*y)?),
+                    button: button_number(*button)?,
+                    count: count as u32,
+                })
+            }
+            _ => None,
+        },
+        "double-click" => {
+            let [x, y] = args else {
+                return None;
+            };
+            Some(InputStep::Click {
+                x: Some(bounded_coord(*x)?),
+                y: Some(bounded_coord(*y)?),
+                button: 1,
+                count: 2,
+            })
+        }
+        "right-click" => {
+            let [x, y] = args else {
+                return None;
+            };
+            Some(InputStep::Click {
+                x: Some(bounded_coord(*x)?),
+                y: Some(bounded_coord(*y)?),
+                button: 3,
+                count: 1,
+            })
+        }
+        "drag" => match args {
+            [x1, y1, x2, y2] => Some(InputStep::Drag {
+                x1: bounded_coord(*x1)?,
+                y1: bounded_coord(*y1)?,
+                x2: bounded_coord(*x2)?,
+                y2: bounded_coord(*y2)?,
+                steps: 10,
+            }),
+            [x1, y1, x2, y2, steps] => {
+                let steps = to_i64(*steps)?;
+                if !(1..=200).contains(&steps) {
+                    return None;
+                }
+                Some(InputStep::Drag {
+                    x1: bounded_coord(*x1)?,
+                    y1: bounded_coord(*y1)?,
+                    x2: bounded_coord(*x2)?,
+                    y2: bounded_coord(*y2)?,
+                    steps: steps as u32,
+                })
+            }
+            _ => None,
+        },
+        "key" => {
+            let [chord] = args else {
+                return None;
+            };
+            let chord = to_string_lossy(*chord)?;
+            let (mods, keysym) = parse_chord(&chord)?;
+            Some(InputStep::Key { mods, keysym })
+        }
+        "type" | "replace" => {
+            let (text, delay_ms) = match args {
+                [text] => (to_string_lossy(*text)?, 10u64),
+                [text, delay] => {
+                    let delay = to_i64(*delay)?;
+                    if !(0..=250).contains(&delay) {
+                        return None;
+                    }
+                    (to_string_lossy(*text)?, delay as u64)
+                }
+                _ => return None,
+            };
+            if text.contains('\0') {
+                return None;
+            }
+            *total_chars = total_chars.checked_add(text.chars().count())?;
+            if *total_chars > 4096 {
+                return None;
+            }
+            if kind == "type" {
+                Some(InputStep::Type { text, delay_ms })
+            } else {
+                Some(InputStep::Replace { text, delay_ms })
+            }
+        }
+        "paste" => args.is_empty().then_some(InputStep::Paste),
+        "scroll" => match args {
+            [dx, dy] => Some(InputStep::Scroll {
+                x: None,
+                y: None,
+                dx: bounded_scroll(*dx)?,
+                dy: bounded_scroll(*dy)?,
+            }),
+            [x, y, dx, dy] => Some(InputStep::Scroll {
+                x: Some(bounded_coord(*x)?),
+                y: Some(bounded_coord(*y)?),
+                dx: bounded_scroll(*dx)?,
+                dy: bounded_scroll(*dy)?,
+            }),
+            _ => None,
+        },
+        "sleep" => {
+            let [ms] = args else {
+                return None;
+            };
+            let ms = to_i64(*ms)?;
+            if !(0..=2000).contains(&ms) {
+                return None;
+            }
+            *total_sleep_ms = total_sleep_ms.checked_add(ms as u64)?;
+            if *total_sleep_ms > 10_000 {
+                return None;
+            }
+            Some(InputStep::Sleep { ms: ms as u64 })
+        }
+        _ => None,
+    }
+}
+
+/// `(wm-send-input-sequence window-id steps settle-ms [screenshot-path [grid-step]])`
+/// -- validates and queues a window-bound input sequence with optional trailing
+/// screenshot. Returns an automation token, `(invalid-step . index)` when step
+/// INDEX fails validation, `'destination-exists` on screenshot collision, or
+/// `#f` for other rejections.
+unsafe extern "C" fn wm_send_input_sequence(
+    window_id: Scm,
+    steps_scm: Scm,
+    settle_ms: Scm,
+    screenshot_path: Scm,
+    grid_step: Scm,
+) -> Scm {
+    let Some(window_id) = to_id(window_id) else {
+        return from_bool(false);
+    };
+    let Some(settle_ms) = to_i64(settle_ms) else {
+        return from_bool(false);
+    };
+    if !(0..=2000).contains(&settle_ms) {
+        return from_bool(false);
+    }
+    let grid_step = if grid_step == ffi::SCM_UNDEFINED || grid_step == ffi::SCM_BOOL_F {
+        None
+    } else if grid_step == ffi::SCM_BOOL_T {
+        Some(100)
+    } else {
+        let Some(step) = to_i64(grid_step) else {
+            return from_bool(false);
+        };
+        if !(25..=400).contains(&step) {
+            return from_bool(false);
+        }
+        Some(step as u32)
+    };
+
+    let mut steps = Vec::new();
+    let mut cur = steps_scm;
+    let mut total_sleep_ms = 0u64;
+    let mut total_chars = 0usize;
+    let mut index = 0usize;
+    while to_bool(unsafe { ffi::scm_pair_p(cur) }) {
+        if index >= 64 {
+            return from_bool(false);
+        }
+        let item = unsafe { ffi::scm_car(cur) };
+        match parse_input_step(item, &mut total_sleep_ms, &mut total_chars) {
+            Some(parsed) => steps.push(parsed),
+            None => {
+                return unsafe {
+                    ffi::scm_cons(from_symbol("invalid-step"), from_i64(index as i64))
+                };
+            }
+        }
+        cur = unsafe { ffi::scm_cdr(cur) };
+        index += 1;
+    }
+    if !to_bool(unsafe { ffi::scm_null_p(cur) }) || steps.is_empty() {
+        return from_bool(false);
+    }
+
+    let screenshot = if screenshot_path == ffi::SCM_UNDEFINED || screenshot_path == ffi::SCM_BOOL_F
+    {
+        None
+    } else {
+        let Some(path) = to_string_lossy(screenshot_path) else {
+            return from_bool(false);
+        };
+        if !path.starts_with('/') || path.contains('\0') {
+            return from_bool(false);
+        }
+        match crate::screenshot::Destination::prepare_checked(std::path::Path::new(&path)) {
+            Ok(destination) => Some(SequenceScreenshot {
+                destination,
+                grid_step,
+            }),
+            Err(crate::screenshot::PrepareError::DestinationExists) => {
+                return from_symbol("destination-exists");
+            }
+            Err(crate::screenshot::PrepareError::Other(error)) => {
+                tracing::warn!(%error, %path, "wm-send-input-sequence screenshot rejected");
+                return from_bool(false);
+            }
+        }
+    };
+
+    let token = crate::automation_dnd::automation_results()
+        .allocate(crate::automation_dnd::AutomationOperation::InputSequence);
+    if send_command(WmCommand::InputSequence {
+        window_id,
+        steps,
+        settle_ms: settle_ms as u64,
+        screenshot,
+        token,
+    }) {
+        from_i64(token as i64)
+    } else {
+        from_bool(false)
+    }
+}
+
 /// `(wm-send-key mods keysym-name)` -- synthesizes one key press/release
 /// (wrapped in the requested modifiers) into the focused window.
 unsafe extern "C" fn wm_send_key(mods: Scm, keysym: Scm) -> Scm {
@@ -2044,6 +2412,12 @@ fn register_primitives() {
         register_gsubr("wm-drag", 4, 1, gsubr!(wm_drag, 5));
         register_gsubr("wm-send-key", 2, 0, gsubr!(wm_send_key, 2));
         register_gsubr(
+            "wm-send-input-sequence",
+            3,
+            2,
+            gsubr!(wm_send_input_sequence, 5),
+        );
+        register_gsubr(
             "wm-warp-pointer-relative",
             2,
             0,
@@ -2707,5 +3081,56 @@ mod tests {
             Some(ffi::SCM_BOOL_F)
         );
         assert!(receiver.try_recv().is_err());
+
+        // wm-send-input-sequence validation, chord parsing and redaction.
+        assert_eq!(parse_chord("ctrl+a"), Some((4, "a".into())));
+        assert_eq!(parse_chord("Ctrl+Shift+Z"), Some((5, "Z".into())));
+        assert_eq!(parse_chord("Enter"), Some((0, "Return".into())));
+        assert_eq!(parse_chord("esc"), Some((0, "Escape".into())));
+        assert_eq!(parse_chord("ctrl++"), Some((4, "plus".into())));
+        assert_eq!(parse_chord("f2"), Some((0, "F2".into())));
+        assert_eq!(parse_chord("ctrl+bogus_key_xyz"), None);
+        assert_eq!(parse_chord(""), None);
+
+        assert_eq!(
+            eval_string("(wm-send-input-sequence 0 '() 200)"),
+            Some(ffi::SCM_BOOL_F)
+        );
+        assert_eq!(
+            eval_string(
+                "(equal? (wm-send-input-sequence 0 '((click 10 20) (key \"ctrl+bogus_xyz\")) 200) '(invalid-step . 1))"
+            ),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert_eq!(
+            eval_string(&format!(
+                "(eq? (wm-send-input-sequence 0 '((click 10 20)) 200 \"{existing_str}\" #t) 'destination-exists)"
+            )),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert!(receiver.try_recv().is_err());
+
+        let seq_shot = shot_dir.join("after-seq.png");
+        let seq_shot_str = seq_shot.to_string_lossy().replace('"', "\\\"");
+        assert_eq!(
+            eval_string(&format!(
+                "(exact-integer? (wm-send-input-sequence 7 '((click 120 80) (replace \"secret-pass\") (key \"Return\")) 150 \"{seq_shot_str}\" 50))"
+            )),
+            Some(ffi::SCM_BOOL_T)
+        );
+        let cmd = receiver.try_recv().unwrap();
+        assert_eq!(cmd.name(), "InputSequence");
+        assert!(matches!(
+            cmd,
+            WmCommand::InputSequence {
+                window_id: 7,
+                settle_ms: 150,
+                screenshot: Some(SequenceScreenshot {
+                    grid_step: Some(50),
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 }

@@ -1442,6 +1442,7 @@ mod tests {
                 CaptureFrame::File {
                     destination: crate::screenshot::Destination::prepare(&path).unwrap(),
                     token: 1,
+                    operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     grid_step: None,
                     scale: 1.0,
                 },
