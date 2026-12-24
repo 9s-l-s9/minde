@@ -179,6 +179,12 @@
     (test-equal "tiling selected float and browser" '(5 2) (map car (stacks)))
     (test-assert "float tiled only on Enter" (not (window-floating? 5)))
     (test-equal "all IDs present exactly once" '(0 1 2 5) (sort (append-map list-copy (stacks)) <))))
+;; Visual pair proposals keep visible-only eligibility even though typed
+;; arrange-pair! now accepts stacked tiled windows on the current head.
+(test-assert "visual pair eligibility still excludes hidden stacked windows"
+  (not ((@@ (minde control) pair-eligible?) 5 0)))
+(test-assert "explicit stacked pair eligibility accepts hidden tiled windows on current head"
+  ((@@ (minde control) pair-eligible?) 5 0 #t))
 (let ((q (guidance! "point-start" '())))
   (sample q 2)
   (handle-window-unmap! 2)

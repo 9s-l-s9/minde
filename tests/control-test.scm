@@ -941,5 +941,43 @@
   (check "updated capability wire reply matches ordinary IPC"
          (read-cached #t #t) (minde-ipc-eval "(capabilities)")))
 
+;; arrange-pair! accepts stacked tiled windows on the current manual head
+;; (including whitespace-trimmed group names) while rejecting duplicate,
+;; foreign-group or inactive-group targets during validation.
+(register-control-commands!)
+(switch-to-group! " I ")
+(when (fullscreen-window)
+  (set-group-fullscreen! (current-group) (fullscreen-window) #f))
+(focus-head! 0)
+(apply-layout-spec! 'leaf)
+(handle-window-map! 70 "Left stacked" "term")
+(handle-window-map! 71 "Right stacked" "term")
+(let* ((a 70) (b 71)
+       (reply (act 'arrange-pair!
+                   `((group . "I") (head . 0) (left . ,a) (right . ,b) (larger . left)))))
+  (check "arrange-pair! tiles two stacked windows in one frame"
+         (status reply) 'applied)
+  (check "arrange-pair! installs 2/3-1/3 split with exact left/right order"
+         (map frame-current-window (frame-leaves (current-tree)))
+         (list a b))
+  (let ((rev (act 'arrange-pair!
+                  `((group . " I ") (head . 0) (left . ,b) (right . ,a) (larger . right)))))
+    (check "arrange-pair! swaps order with larger=right"
+           (status rev) 'applied)
+    (check "arrange-pair! keeps requested swapped selections"
+           (map frame-current-window (frame-leaves (current-tree)))
+           (list b a)))
+  (let ((dup (act 'arrange-pair!
+                  `((group . "I") (head . 0) (left . ,a) (right . ,a) (larger . equal)))))
+    (check "arrange-pair! rejects duplicate window IDs" (code dup) 'target-unavailable)
+    (check "duplicate rejection occurs at validation stage without effects"
+           (assq-ref (assq-ref dup 'error) 'effects-may-have-occurred) #f))
+  (let ((wrong-grp (act 'arrange-pair!
+                        `((group . "II") (head . 0) (left . ,a) (right . ,b) (larger . equal)))))
+    (check "arrange-pair! rejects inactive group at validation stage"
+           (code wrong-grp) 'target-unavailable)
+    (check "inactive group rejection reports no effects"
+           (assq-ref (assq-ref wrong-grp 'error) 'effects-may-have-occurred) #f)))
+
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))
