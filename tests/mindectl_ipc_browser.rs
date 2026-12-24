@@ -1086,7 +1086,9 @@ fn ordered_surfaces_with_commands() {
         field(&rows[3], "command")
             .compact()
             .contains("wm-screenshot")
-    )
+    );
+    let tip = string(&rows[3], "tip");
+    assert!(tip.contains("send-input!") && tip.contains("(grid . #t)"));
 }
 
 #[test]

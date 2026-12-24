@@ -234,6 +234,22 @@ pub fn rows(wid: &str, socket: &Path, probe: &Json) -> Result<Json> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    rows.push(row("visual",ready,eval(format!("(and (not (wm-session-locked?)) (wm-screenshot (string-append (wm-screenshot-directory) \"/window-{wid}-{token}.png\") {wid}))"))));
+    let mut visual = row(
+        "visual",
+        ready,
+        eval(format!(
+            "(and (not (wm-session-locked?)) (wm-screenshot (string-append (wm-screenshot-directory) \"/window-{wid}-{token}.png\") {wid}))"
+        )),
+    );
+    if let Json::Object(ref mut fields) = visual {
+        fields.push((
+            "tip".into(),
+            format!(
+                "For gridded capture and batched window-relative input without manual sleeps, use: mindectl call screenshot '((window . {wid}) (grid . #t))' --wait and mindectl call send-input! '((window . {wid}) (steps . ((click X Y) (replace \"...\") (key \"Return\"))) (screenshot . #t) (grid . #t))' --wait"
+            )
+            .into(),
+        ));
+    }
+    rows.push(visual);
     Ok(Json::Array(rows))
 }
