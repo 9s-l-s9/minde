@@ -50,8 +50,12 @@ pub fn identity(socket: &Path, wid: &str, focus: bool) -> Result<Identity> {
     if value == "(ok unfocused)" {
         return Err(Failure::new(
             "unverified-target",
-            "The requested compositor window must have focus",
-        ));
+            format!("The requested compositor window ({wid}) must have focus"),
+        )
+        .with_reason("compositor-not-focused")
+        .with_next(format!(
+            "mindectl call focus-window! '((window . {wid}))' --wait"
+        )));
     }
     if value == "(ok #f)" || value.starts_with("(error ") {
         return Err(Failure::new("unknown-window", UNKNOWN));

@@ -679,17 +679,19 @@ fn unique_title_cannot_select_a_background_page() {
         s.active = false;
         s.targets.push(page("page-2", "Other window"))
     }
-    fail(
-        &f.run("click", &["--selector", "button"]),
-        "unverified-target",
-    );
+    let reply = f.run("click", &["--selector", "button"]);
+    fail(&reply, "unverified-target");
+    assert_eq!(string(&reply, "reason"), "page-not-focused");
     assert!(f.page_calls().is_empty())
 }
 #[test]
 fn page_from_another_compositor_window_is_refused() {
     let f = Fixture::setup(false);
     f.state.lock().unwrap().focused = 12;
-    fail(&f.run("eval", &["--expression", "1"]), "unverified-target");
+    let reply = f.run("eval", &["--expression", "1"]);
+    fail(&reply, "unverified-target");
+    assert_eq!(string(&reply, "reason"), "compositor-not-focused");
+    assert!(string(&reply, "next").contains("focus-window!"));
     assert!(f.state.lock().unwrap().calls.is_empty())
 }
 #[test]
@@ -773,7 +775,10 @@ fn foreign_listener_rejected() {
 fn profile_file_without_opt_in() {
     let mut f = Fixture::new();
     f.browser(false, true, false, false);
-    fail(&f.run("text", &[]), "debug-unavailable");
+    let reply = f.run("text", &[]);
+    fail(&reply, "debug-unavailable");
+    assert_eq!(string(&reply, "reason"), "no-debug-endpoint");
+    assert_eq!(string(&reply, "next"), "mindectl surfaces 7");
     assert!(f.state.lock().unwrap().calls.is_empty())
 }
 #[test]

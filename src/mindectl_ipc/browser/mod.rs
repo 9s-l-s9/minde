@@ -37,6 +37,8 @@ type Result<T> = std::result::Result<T, Failure>;
 pub struct Failure {
     pub code: String,
     pub message: String,
+    reason: Option<&'static str>,
+    next: Option<String>,
     status: i32,
 }
 impl Failure {
@@ -44,8 +46,18 @@ impl Failure {
         Self {
             code: code.into(),
             message: msg.into(),
+            reason: None,
+            next: None,
             status: 1,
         }
+    }
+    pub(super) fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+    pub(super) fn with_next(mut self, next: impl Into<String>) -> Self {
+        self.next = Some(next.into());
+        self
     }
     fn browser(msg: impl Into<String>) -> Self {
         Self::new("browser-error", msg)
@@ -64,7 +76,15 @@ impl Failure {
         }
     }
     fn json(&self) -> Json {
-        obj!("ok"=>false,"error"=>self.code.clone(),"message"=>self.message.clone())
+        let mut reply =
+            obj!("ok"=>false,"error"=>self.code.clone(),"message"=>self.message.clone());
+        if let Some(reason) = self.reason {
+            let _ = reply.set("reason", reason.into());
+        }
+        if let Some(next) = &self.next {
+            let _ = reply.set("next", next.clone().into());
+        }
+        reply
     }
 }
 impl From<io::Error> for Failure {
@@ -368,7 +388,18 @@ fn run(item: &Json, wid: &str, socket: &Path, input: &mut dyn Read) -> Result<(J
             if !verify && op == "status" {
                 return Ok(probe(&endpoint, &target.app));
             }
-            let endpoint = endpoint.as_ref().map_err(Clone::clone)?;
+            let endpoint = endpoint.as_ref().map_err(|e| {
+                let mut err = e.clone();
+                if err.code == "debug-unavailable" {
+                    err = err
+                        .with_reason("no-debug-endpoint")
+                        .with_next(format!("mindectl surfaces {wid}"));
+                    err.message.push_str(&format!(
+                        "; inspect available control surfaces with mindectl surfaces {wid}"
+                    ));
+                }
+                err
+            })?;
             let c = match client.as_mut() {
                 Some(c) => c,
                 None => client.insert(Client::open(endpoint)?),
@@ -390,8 +421,9 @@ fn run(item: &Json, wid: &str, socket: &Path, input: &mut dyn Read) -> Result<(J
                 if !c.active()? {
                     return Err(Failure::new(
                         "unverified-target",
-                        "The matching browser page must have focus",
-                    ));
+                        "The browser window has compositor focus, but focus is outside the matching page (e.g. address bar, tab bar, or modal dialog) or the page is hidden",
+                    )
+                    .with_reason("page-not-focused"));
                 }
                 recheck()?;
                 if op == "tabs" {
