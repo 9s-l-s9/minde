@@ -80,8 +80,10 @@ enum SyntheticAction {
     // Button owned by the fixed manual source, so a later wm-button-release
     // (a separate command with its own sequence) balances wm-button-press.
     ManualButton { code: u32, pressed: bool },
-    // Absolute pointer motion; queued so drags are paced against buttons.
+    // Absolute and relative pointer motion; queued so drags and batched warps
+    // stay ordered against queued synthetic clicks and keys.
     Move { x: f64, y: f64 },
+    MoveRel { dx: f64, dy: f64 },
     Scroll { dx: f64, dy: f64 },
     Unicode { ch: char },
     // Re-sends a motion frame at the current pointer position. Queued ahead
@@ -1108,11 +1110,37 @@ impl MindeState {
             WmCommand::Fullscreen { id, on } => self.set_fullscreen(id, on),
             WmCommand::Kill { id } => self.kill_window(id),
             WmCommand::WarpPointer { x, y } => {
-                self.warp_pointer((x as f64, y as f64).into());
+                if self.synthetic_timer.is_some() || !self.synthetic_actions.is_empty() {
+                    self.enqueue_synthetic(
+                        vec![(
+                            SyntheticAction::Move {
+                                x: x as f64,
+                                y: y as f64,
+                            },
+                            0,
+                        )],
+                        false,
+                    );
+                } else {
+                    self.warp_pointer((x as f64, y as f64).into());
+                }
             }
             WmCommand::WarpPointerRel { dx, dy } => {
-                let pos = self.pointer_location + Point::from((dx as f64, dy as f64));
-                self.warp_pointer(pos);
+                if self.synthetic_timer.is_some() || !self.synthetic_actions.is_empty() {
+                    self.enqueue_synthetic(
+                        vec![(
+                            SyntheticAction::MoveRel {
+                                dx: dx as f64,
+                                dy: dy as f64,
+                            },
+                            0,
+                        )],
+                        false,
+                    );
+                } else {
+                    let pos = self.pointer_location + Point::from((dx as f64, dy as f64));
+                    self.warp_pointer(pos);
+                }
             }
             WmCommand::SendString { text, delay_ms } => self.send_string(&text, delay_ms),
             WmCommand::SendKey { mods, keysym } => self.send_key(mods, &keysym),
@@ -2051,6 +2079,10 @@ impl MindeState {
                 time,
             ),
             SyntheticAction::Move { x, y } => self.warp_pointer((x, y).into()),
+            SyntheticAction::MoveRel { dx, dy } => {
+                let pos = self.pointer_location + Point::from((dx, dy));
+                self.warp_pointer(pos);
+            }
             SyntheticAction::Scroll { dx, dy } => {
                 use smithay::backend::input::{Axis, AxisSource};
                 // dx/dy are wheel notches (1.0 = one physical wheel click).
