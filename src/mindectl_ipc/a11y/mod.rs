@@ -61,6 +61,12 @@ impl Failure {
             ..Self::new("not-found", msg)
         }
     }
+    fn with_reason(code: &'static str, reason: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::new(code, msg)
+        }
+    }
     fn ambiguous(label: &str) -> Self {
         Self::new("ambiguous", format!("More than one matching {label}"))
     }
@@ -124,6 +130,7 @@ struct Options {
     value: Option<String>,
     action: Option<String>,
     interactive: bool,
+    bounds: bool,
 }
 impl Options {
     fn read_only(&self) -> bool {
@@ -141,10 +148,17 @@ impl Options {
         }
     }
     fn validate(&self, target: &(u32, String)) -> Res<()> {
-        if target.0 == 0 || target.1.is_empty() || self.depth.is_some_and(|d| d < 0) {
+        if target.0 == 0 || self.depth.is_some_and(|d| d < 0) {
             return Err(Failure::new(
                 "invalid-target",
                 "Expected positive PID, window title and nonnegative depth",
+            ));
+        }
+        if target.1.is_empty() {
+            return Err(Failure::with_reason(
+                "invalid-target",
+                "empty-title",
+                "Window has an empty title; AT-SPI title matching cannot target it safely. Inspect with mindectl call screenshot '((window . ID))' --wait.",
             ));
         }
         if !matches!(self.op.as_str(), "tree" | "batch")
@@ -214,6 +228,16 @@ impl Options {
                 o.interactive = v.parse().map_err(|_| {
                     Failure::new("invalid-option", "Expected a boolean for interactive")
                 })?;
+            } else if key == "bounds" {
+                if o.op != "tree" {
+                    return Err(Failure::new(
+                        "invalid-option",
+                        "bounds is only valid for tree",
+                    ));
+                }
+                o.bounds = v
+                    .parse()
+                    .map_err(|_| Failure::new("invalid-option", "Expected a boolean for bounds"))?;
             } else if let Some(field) = o.field(&key) {
                 *field = Some(Parser::new(v).string().ok_or_else(|| {
                     Failure::new(
@@ -250,6 +274,11 @@ impl Args {
                 .ok_or_else(|| Failure::usage("expected UTF-8 argument"))?;
             let Some(option) = arg.strip_prefix("--") else {
                 if !parsed.options.op.is_empty() || !OPS.contains(&arg) {
+                    if parsed.options.op == "set-text" {
+                        return Err(Failure::usage(
+                            "set-text requires --value TEXT; use --value '' to clear",
+                        ));
+                    }
                     return Err(Failure::usage(format!("unexpected argument: {arg}")));
                 }
                 parsed.options.op = arg.into();
@@ -265,6 +294,19 @@ impl Args {
                 parsed.options.interactive = true;
                 continue;
             }
+            if key == "bounds" {
+                if attached.is_some() {
+                    return Err(Failure::usage("--bounds takes no value"));
+                }
+                parsed.options.bounds = true;
+                continue;
+            }
+            if key == "json" {
+                if attached.is_some() {
+                    return Err(Failure::usage("--json takes no value"));
+                }
+                continue;
+            }
             if (key == "window" && parsed.window.is_some())
                 || (key == "permit" && parsed.permit.is_some())
                 || (key == "ipc-socket" && parsed.socket.is_some())
@@ -276,6 +318,9 @@ impl Args {
                 "window" | "permit" | "ipc-socket" | "pid" | "title" | "depth"
             ) && parsed.options.field(key).is_none()
             {
+                if parsed.options.op == "set-text" {
+                    return Err(Failure::usage("unknown option"));
+                }
                 return Err(Failure::usage(format!("unknown option: --{key}")));
             }
             let value = match attached {
@@ -332,6 +377,9 @@ impl Args {
         let o = &parsed.options;
         if o.interactive && o.op != "tree" {
             return Err(Failure::usage("--interactive is only valid for tree"));
+        }
+        if o.bounds && o.op != "tree" {
+            return Err(Failure::usage("--bounds is only valid for tree"));
         }
         if parsed.permit.is_some()
             && (parsed.window.is_none()

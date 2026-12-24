@@ -20,15 +20,19 @@ fn reference<'a>(r: &mut Reader<'a>) -> io::Result<(&'a str, &'a str)> {
 /// States a widget needs before the user can operate it: ENABLED, SENSITIVE,
 /// SHOWING and VISIBLE. All four live in the first state word.
 pub const OPERABLE: u32 = (1 << 8) | (1 << 24) | (1 << 25) | (1 << 30);
+/// `ATSPI_STATE_EDITABLE` (bit 7) and `ATSPI_STATE_FOCUSED` (bit 12) in word 0.
+pub const EDITABLE_BIT: u32 = 1 << 7;
+pub const FOCUSED_BIT: u32 = 1 << 12;
 /// `ATSPI_STATE_READ_ONLY` (bit 43 -> bit 11 of the second state word).
 pub const READ_ONLY_WORD1: u32 = 1 << (43 - 32);
+pub const IFACE_EDITABLE_TEXT: u8 = 1 << 1;
 /// Bit for an interface through which a widget accepts input, otherwise 0.
 /// `Value` alone is omitted because read-only indicators (such as progress bars)
 /// expose it; writable value controls (sliders, spin buttons, dials) match by role.
 pub fn input_interface(name: &str) -> u8 {
     match name.strip_prefix("org.a11y.atspi.").unwrap_or(name) {
         "Action" => 1,
-        "EditableText" => 1 << 1,
+        "EditableText" => IFACE_EDITABLE_TEXT,
         "Selection" => 1 << 2,
         _ => 0,
     }
@@ -40,6 +44,10 @@ pub struct Row {
     pub interfaces: u8,
     /// The `OPERABLE` subset of the first state word.
     pub states: u32,
+    /// Whether `ATSPI_STATE_FOCUSED` is set in word 0.
+    pub focused: bool,
+    /// Whether `ATSPI_STATE_EDITABLE` is set in word 0.
+    pub editable: bool,
     /// Whether `ATSPI_STATE_READ_ONLY` is set in the second state word.
     pub read_only: bool,
     parent: Node,
@@ -159,6 +167,8 @@ impl Snapshot {
                     role,
                     interfaces,
                     states: flags & OPERABLE,
+                    focused: flags & FOCUSED_BIT != 0,
+                    editable: flags & EDITABLE_BIT != 0,
                     read_only: flags1 & READ_ONLY_WORD1 != 0,
                     parent: parent.clone(),
                     count,

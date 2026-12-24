@@ -1547,3 +1547,88 @@ fn ambiguous_match_reports_ancestor_breadcrumbs_for_disambiguation() {
         "{body}"
     );
 }
+
+#[test]
+fn wave4_a11y_json_flag_set_text_error_empty_title_role_mismatch_and_bounds() {
+    let f = Fixture::new("interactive");
+    // Bare --json is accepted as a no-op; --json=val is rejected.
+    let ok = status(f.call(&["tree", "42", "--interactive", "--json"], ""), 0);
+    assert_eq!(
+        ok.trim(),
+        format!(r#"{{"ok": true, "result": {INTERACTIVE}}}"#)
+    );
+    let bad_json = f.call(&["tree", "42", "--json=true"], "");
+    assert_eq!(status(bad_json, 2), "");
+
+    // Positional text and unknown options on set-text never echo sensitive payloads.
+    let bad_set = f.call(
+        &[
+            "set-text",
+            "42",
+            "--role",
+            "text",
+            "--name",
+            "Übersicht",
+            "secret-val",
+        ],
+        "",
+    );
+    let stderr = String::from_utf8_lossy(&bad_set.stderr).into_owned();
+    assert_eq!(status(bad_set, 2), "");
+    assert!(stderr.contains("--value TEXT"), "{stderr}");
+    assert!(!stderr.contains("secret-val"), "{stderr}");
+    let bad_flag = f.call(&["set-text", "42", "--SECRET-TOKEN"], "");
+    let stderr_flag = String::from_utf8_lossy(&bad_flag.stderr).into_owned();
+    assert_eq!(status(bad_flag, 2), "");
+    assert!(!stderr_flag.contains("SECRET-TOKEN"), "{stderr_flag}");
+    let value_flag_missing = f.call(&["set-text", "42", "--name", "OK", "--value", "--json"], "");
+    assert_eq!(status(value_flag_missing, 2), "");
+    let value_attached_json = status(
+        f.call(&["set-text", "42", "--role", "text", "--value=--json"], ""),
+        0,
+    );
+    assert!(
+        value_attached_json.contains(r#""ok": true"#),
+        "{value_attached_json}"
+    );
+
+    // Empty window title reports distinct reason empty-title.
+    let empty_title = status(f.call(&["tree", "--pid", "23", "--title", ""], ""), 1);
+    assert!(
+        empty_title.contains(r#""error": "invalid-target""#),
+        "{empty_title}"
+    );
+    assert!(
+        empty_title.contains(r#""reason": "empty-title""#),
+        "{empty_title}"
+    );
+
+    // --bounds includes focused, editable, bounds and bounds_source.
+    let with_bounds = status(f.call(&["tree", "42", "--interactive", "--bounds"], ""), 0);
+    assert!(with_bounds.contains(r#""focused": false"#), "{with_bounds}");
+    assert!(with_bounds.contains(r#""editable": true"#), "{with_bounds}");
+    assert!(
+        with_bounds.contains(r#""bounds_source": "window""#),
+        "{with_bounds}"
+    );
+
+    // --bounds outside tree is rejected.
+    let bad_bounds = f.call(&["find", "42", "--name", "OK", "--bounds"], "");
+    assert_eq!(status(bad_bounds, 2), "");
+
+    // Role mismatch on exact name reports the actual role list.
+    let menu = Fixture::new("duplicate-menu");
+    let mismatch = status(
+        menu.call(
+            &["find", "42", "--role", "menu-item", "--name", "Image"],
+            "",
+        ),
+        1,
+    );
+    assert!(mismatch.contains(r#""error": "not-found""#), "{mismatch}");
+    assert!(
+        mismatch.contains(r#""reason": "role-mismatch""#),
+        "{mismatch}"
+    );
+    assert!(mismatch.contains(r#"as role [\"menu\"]"#), "{mismatch}");
+}

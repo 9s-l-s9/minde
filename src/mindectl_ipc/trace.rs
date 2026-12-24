@@ -126,13 +126,73 @@ fn complaint(out: &Output) -> String {
     without_strings(&first)
 }
 
+fn is_a11y_option(name: &str) -> bool {
+    matches!(
+        name,
+        "--window"
+            | "--pid"
+            | "--title"
+            | "--role"
+            | "--name"
+            | "--within-role"
+            | "--within-name"
+            | "--depth"
+            | "--value"
+            | "--permit"
+            | "--ipc-socket"
+            | "--interactive"
+            | "--bounds"
+            | "--json"
+    )
+}
+
 /// Scheme source keeps its structure; elsewhere only options, numbers and
 /// names of operations stay readable.  `call send-input!` omits its argument
-/// datum completely so typed or replaced text can never enter the trace.
+/// datum completely and `a11y set-text` redacts all values and unknown flags
+/// so typed or numeric secrets can never enter the trace.
 fn redacted_arguments(words: &[String]) -> String {
     let command = words.first().map_or("", String::as_str);
     let sensitive_call =
         command == "call" && words.get(1).map(String::as_str) == Some("send-input!");
+    let sensitive_set_text =
+        command == "a11y" && words.get(1).map(String::as_str) == Some("set-text");
+    if sensitive_set_text {
+        let mut kept = Vec::with_capacity(words.len().saturating_sub(1));
+        let mut expect_value_for: Option<&str> = None;
+        for (index, word) in words.iter().enumerate().skip(1) {
+            if index == 1 {
+                kept.push(word.clone());
+                continue;
+            }
+            if let Some(opt) = expect_value_for.take() {
+                if matches!(opt, "--window" | "--pid" | "--depth") && word.parse::<i64>().is_ok() {
+                    kept.push(word.clone());
+                } else {
+                    kept.push("…".to_owned());
+                }
+                continue;
+            }
+            if index == 2 && word.bytes().all(|b| b.is_ascii_digit()) && !word.is_empty() {
+                kept.push(word.clone());
+            } else if let Some((option, _)) =
+                word.split_once('=').filter(|_| word.starts_with("--"))
+            {
+                if is_a11y_option(option) {
+                    kept.push(format!("{option}=…"));
+                } else {
+                    kept.push("…".to_owned());
+                }
+            } else if is_a11y_option(word) {
+                kept.push(word.clone());
+                if !matches!(word.as_str(), "--interactive" | "--bounds" | "--json") {
+                    expect_value_for = Some(word.as_str());
+                }
+            } else {
+                kept.push("…".to_owned());
+            }
+        }
+        return kept.join(" ");
+    }
     let scheme =
         !sensitive_call && matches!(command, "eval" | "call" | "guide" | "request" | "wait");
     let named = matches!(
@@ -310,6 +370,17 @@ mod tests {
             ]),
             "set-text 7 --role … --value=… …"
         );
+        let pin_trace = arguments(&[
+            "a11y", "set-text", "42", "--name", "PIN", "--value", "123456",
+        ]);
+        assert_eq!(pin_trace, "set-text 42 --name … --value …");
+        assert!(!pin_trace.contains("123456"));
+        let stray_pin = arguments(&["a11y", "set-text", "42", "--name", "PIN", "123456"]);
+        assert_eq!(stray_pin, "set-text 42 --name … …");
+        assert!(!stray_pin.contains("123456"));
+        let secret_flag = arguments(&["a11y", "set-text", "42", "--SECRET"]);
+        assert_eq!(secret_flag, "set-text 42 …");
+        assert!(!secret_flag.contains("SECRET"));
         assert_eq!(arguments(&["check-config", "/home/me/x.scm"]), "…");
         assert_eq!(
             arguments(&["eval", "; comment with \"\n(wm-type \"secret\")"]),

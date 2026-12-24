@@ -6,7 +6,10 @@ use super::{
     json::{quote, strings},
     mapping::{Bounds, Mapper},
     names::{ROLES, STATES},
-    snapshot::{OPERABLE, READ_ONLY_WORD1, Snapshot, input_interface},
+    snapshot::{
+        EDITABLE_BIT, FOCUSED_BIT, IFACE_EDITABLE_TEXT, OPERABLE, READ_ONLY_WORD1, Snapshot,
+        input_interface,
+    },
     wire::{Value as V, malformed},
 };
 use std::io::ErrorKind;
@@ -102,6 +105,27 @@ impl Visit<'_> {
             .interfaces(b)?
             .iter()
             .any(|name| input_interface(name) != 0))
+    }
+    fn focused_and_editable(&self, b: &mut Bus) -> Res<(bool, bool)> {
+        let s = self.step();
+        if s.cached {
+            let row = &self.snapshot.unwrap().rows[&s.node];
+            let editable =
+                !row.read_only && (row.editable || row.interfaces & IFACE_EDITABLE_TEXT != 0);
+            return Ok((row.focused, editable));
+        }
+        let words = s.node.states(b)?;
+        let w0 = words.first().copied().unwrap_or(0);
+        let w1 = words.get(1).copied().unwrap_or(0);
+        let focused = w0 & FOCUSED_BIT != 0;
+        let read_only = w1 & READ_ONLY_WORD1 != 0;
+        let editable = !read_only
+            && (w0 & EDITABLE_BIT != 0
+                || s.node
+                    .interfaces(b)?
+                    .iter()
+                    .any(|name| input_interface(name) == IFACE_EDITABLE_TEXT));
+        Ok((focused, editable))
     }
     fn verify(&self, b: &mut Bus) -> Res<()> {
         // A live child is a new anchor. Check every subsequent cached edge,
@@ -391,9 +415,52 @@ fn lookup(
         verify_target()?;
         return Err(Failure::ambiguous_matches(label, &candidates, truncated));
     }
-    found
-        .map(|(sel, _, _)| sel)
-        .ok_or_else(|| Failure::missing(label))
+    if let Some((sel, _, _)) = found {
+        return Ok(sel);
+    }
+    if let (Some(wanted_role), Some(wanted_name)) = (role, name)
+        && !matches!(traversal, Traversal::Cached(_))
+    {
+        let mut mismatched_roles: Vec<String> = Vec::new();
+        let mut stopped_hints = false;
+        let hint_walk = walk(b, root, depth, traversal, |b, v| {
+            let Ok(actual_role) = v.role(b) else {
+                return Ok(());
+            };
+            if actual_role == wanted_role || mismatched_roles.iter().any(|r| r == &actual_role) {
+                return Ok(());
+            }
+            if v.name(b)
+                .is_ok_and(|actual_name| actual_name == wanted_name)
+            {
+                mismatched_roles.push(actual_role);
+                if mismatched_roles.len() >= 3 {
+                    stopped_hints = true;
+                    return Err(Failure::missing(label));
+                }
+            }
+            Ok(())
+        });
+        let hint_ok = match hint_walk {
+            Ok(()) => true,
+            Err(_) if stopped_hints => true,
+            Err(ref e) if e.code == "tree-limit" => true,
+            Err(_) => false,
+        };
+        if hint_ok && !mismatched_roles.is_empty() {
+            verify_target()?;
+            return Err(Failure::missing_with_reason(
+                "role-mismatch",
+                format!(
+                    "No matching {label} with role {}; found {} as role {}",
+                    quote(wanted_role),
+                    quote(&truncate_label(wanted_name, 48)),
+                    strings(&mismatched_roles)
+                ),
+            ));
+        }
+    }
+    Err(Failure::missing(label))
 }
 fn bounds(b: &mut Bus, node: &Node, frame: &Node) -> Res<Option<Bounds>> {
     if !has(&node.interfaces(b)?, "Component") {
@@ -612,8 +679,11 @@ pub fn request(
             }
         };
         if o.op == "tree" {
+            const MAX_BOUNDS_ROWS: usize = 256;
             let mut result = String::from("[");
-            walk(b, &scope.node, depth.or(Some(6)), traversal, |b, v| {
+            let mut emitted = 0usize;
+            let mut capped_bounds = false;
+            let walk_res = walk(b, &scope.node, depth.or(Some(6)), traversal, |b, v| {
                 // Skip only the row. The walk still descends, so widgets in
                 // plain containers appear with their original depth.
                 if o.interactive && !v.operable(b)? {
@@ -623,12 +693,32 @@ pub fn request(
                 if o.interactive && !v.accepts_input(b, &role)? {
                     return Ok(());
                 }
-                let row = format!(
-                    r#"{{"depth": {}, "role": {}, "name": {}}}"#,
-                    v.trail.len() - 1,
-                    quote(&role),
-                    quote(&v.name(b)?)
-                );
+                if o.bounds && emitted >= MAX_BOUNDS_ROWS {
+                    capped_bounds = true;
+                    return Err(Failure::too_large());
+                }
+                let row = if o.bounds {
+                    let (focused, editable) = v.focused_and_editable(b)?;
+                    let rect = bounds(b, &v.step().node, window)?;
+                    let (rect_json, source_json) = match rect {
+                        Some(r @ Bounds::Window(_)) => (r.json(), "\"window\""),
+                        Some(r @ Bounds::ScreenFallback(_)) => (r.json(), "\"screen\""),
+                        None => ("null".into(), "null"),
+                    };
+                    format!(
+                        r#"{{"depth": {}, "role": {}, "name": {}, "focused": {focused}, "editable": {editable}, "bounds": {rect_json}, "bounds_source": {source_json}}}"#,
+                        v.trail.len() - 1,
+                        quote(&role),
+                        quote(&v.name(b)?)
+                    )
+                } else {
+                    format!(
+                        r#"{{"depth": {}, "role": {}, "name": {}}}"#,
+                        v.trail.len() - 1,
+                        quote(&role),
+                        quote(&v.name(b)?)
+                    )
+                };
                 if result.len() + row.len() + 3 > MAX_BODY {
                     return Err(Failure::too_large());
                 }
@@ -636,8 +726,15 @@ pub fn request(
                     result.push_str(", ");
                 }
                 result.push_str(&row);
+                emitted += 1;
                 Ok(())
-            })?;
+            });
+            match walk_res {
+                Ok(()) => {}
+                Err(_) if capped_bounds => {}
+                Err(e) => return Err(e),
+            }
+            verify_target()?;
             result.push(']');
             return Ok(result);
         }
@@ -675,9 +772,9 @@ pub fn request(
             Ok(format!(r#"{{{desc}, "bounds": {relative}{mapping}}}"#))
         }
     };
-    // A cached tree can omit a new sibling. Require the same live
-    // uniqueness check for projected targets as for named actions.
-    let use_cache = use_cache && o.read_only() && o.op != "locate";
+    // A cached tree can omit a new sibling, and --bounds needs live
+    // component extents paired with live labels/roles.
+    let use_cache = use_cache && o.read_only() && o.op != "locate" && !o.bounds;
     if use_cache && o.depth.is_some_and(|d| d > 0) {
         let result = run(b, &window, Traversal::Probe);
         if !matches!(&result, Err(e) if e.code == "load-cache") {
