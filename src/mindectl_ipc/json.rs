@@ -187,6 +187,46 @@ fn scalar(value: V, out: &mut String) -> Res {
     Ok(())
 }
 
+fn action_alist_entries<'a>(value: V<'a>) -> Option<Vec<(&'a str, V<'a>)>> {
+    let items = value.proper()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let (key, val) = V::D(item).pair()?;
+        let V::D(Datum::Sym(name)) = key else {
+            return None;
+        };
+        if name == "$scheme" || !seen.insert(name.as_str()) {
+            return None;
+        }
+        entries.push((name.as_str(), val));
+    }
+    Some(entries)
+}
+
+fn action_alist_or_raw(value: V, out: &mut String) -> Res {
+    let Some(entries) = action_alist_entries(value) else {
+        return raw_scheme_json(value, out);
+    };
+    out.push_str("{\"$scheme\":");
+    json_string(&sexp::to_written(&value.datum()), out);
+    for (key, val) in entries {
+        out.push(',');
+        json_string(key, out);
+        out.push(':');
+        if matches!(val, V::D(Datum::Vector(_))) {
+            array(val, Proj::Scalar, out)?;
+        } else {
+            scalar(val, out)?;
+        }
+    }
+    out.push('}');
+    Ok(())
+}
+
 fn record(value: V, kind: &str, out: &mut String) -> Res {
     if value.is_false() {
         out.push_str("false");
@@ -275,10 +315,10 @@ fn field(kind: &str, key: &str, value: V, out: &mut String) -> Res {
                 out.push_str("null");
                 Ok(())
             } else {
-                raw_scheme_json(value, out)
+                action_alist_or_raw(value, out)
             }
         }
-        ("action-error", "details") => raw_scheme_json(value, out),
+        ("action-error", "details") => action_alist_or_raw(value, out),
         (
             _,
             "geometry"

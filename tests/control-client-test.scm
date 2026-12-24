@@ -61,6 +61,20 @@
 (check "action missing value is JSON null"
        (string=? (control-json '((status . pending) (value . null)) 'action)
                  "{\"status\":\"pending\",\"value\":null}"))
+(check "action alist value projects typed JSON fields while keeping $scheme"
+       (string=? (control-json '((status . applied)
+                                 (value . ((screenshot . "/tmp/a.png")
+                                           (new-windows . #(1 2))
+                                           (settled . quiet)
+                                           (visual-changed . #t))))
+                               'action)
+                 "{\"status\":\"applied\",\"value\":{\"$scheme\":\"((screenshot . \\\"/tmp/a.png\\\") (new-windows . #(1 2)) (settled . quiet) (visual-changed . #t))\",\"screenshot\":\"/tmp/a.png\",\"new-windows\":[1,2],\"settled\":\"quiet\",\"visual-changed\":true}}"))
+(check "action-error alist details project typed JSON fields while keeping $scheme"
+       (string=? (control-json '((status . error)
+                                 (error . ((code . invalid-step)
+                                           (details . ((step . 1) (reason . "bad chord"))))))
+                               'action)
+                 "{\"status\":\"error\",\"error\":{\"code\":\"invalid-step\",\"details\":{\"$scheme\":\"((step . 1) (reason . \\\"bad chord\\\"))\",\"step\":1,\"reason\":\"bad chord\"}}}"))
 (check "layout tree is a declared object"
        (string-contains (control-json '((groups . #(((trees . #(((head . 0) (scheme . "(leaf)")))))))) 'desktop)
                         "\"trees\":[{\"head\":0,\"scheme\":\"(leaf)\"}]"))

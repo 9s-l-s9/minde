@@ -310,6 +310,31 @@ fn json_projection() {
         j("((windows . #(((a . 1)))))", "windows").unwrap(),
         r#"{"windows":[{"a":1}]}"#
     );
+    assert_eq!(
+        j(
+            "((status . applied) (value . ((screenshot . \"/tmp/a.png\") (new-windows . #(1 2)) (settled . quiet))))",
+            "action"
+        )
+        .unwrap(),
+        r#"{"status":"applied","value":{"$scheme":"((screenshot . \"/tmp/a.png\") (new-windows . #(1 2)) (settled . quiet))","screenshot":"/tmp/a.png","new-windows":[1,2],"settled":"quiet"}}"#
+    );
+    assert_eq!(
+        j(
+            "((status . error) (error . ((code . invalid-step) (details . ((step . 1) (reason . \"bad\"))))))",
+            "action"
+        )
+        .unwrap(),
+        r#"{"status":"error","error":{"code":"invalid-step","details":{"$scheme":"((step . 1) (reason . \"bad\"))","step":1,"reason":"bad"}}}"#
+    );
+    // Duplicate keys or reserved $scheme key fall back cleanly to raw $scheme.
+    assert_eq!(
+        j("((status . applied) (value . (($scheme . 1))))", "action").unwrap(),
+        r#"{"status":"applied","value":{"$scheme":"(($scheme . 1))"}}"#
+    );
+    assert_eq!(
+        j("((status . applied) (value . ((a . 1) (a . 2))))", "action").unwrap(),
+        r#"{"status":"applied","value":{"$scheme":"((a . 1) (a . 2))"}}"#
+    );
 }
 
 // ------------------------------------------------------- differential

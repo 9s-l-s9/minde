@@ -83,6 +83,41 @@ are explicitly tagged, never inferred to be a JSON object or array."
         ((symbol? value) (write-json-string (symbol->string value) port))
         (else (write-raw-scheme-json value port))))
 
+(define (unique-action-alist? value)
+  (and (pair? value)
+       (list? value)
+       (let ((seen (make-hash-table)))
+         (let loop ((rest value))
+           (cond
+            ((null? rest) #t)
+            ((and (pair? (car rest)) (symbol? (caar rest)))
+             (let ((key (symbol->string (caar rest))))
+               (if (or (string=? key "$scheme") (hash-ref seen key))
+                   #f
+                   (begin
+                     (hash-set! seen key #t)
+                     (loop (cdr rest))))))
+            (else #f))))))
+
+(define (write-action-field value port)
+  (if (vector? value)
+      (write-array value write-scalar port)
+      (write-scalar value port)))
+
+(define (write-action-alist-or-raw value port)
+  (if (unique-action-alist? value)
+      (begin
+        (display "{\"$scheme\":" port)
+        (write-json-string (call-with-output-string (lambda (out) (write value out))) port)
+        (for-each (lambda (entry)
+                    (write-char #\, port)
+                    (write-json-string (symbol->string (car entry)) port)
+                    (write-char #\: port)
+                    (write-action-field (cdr entry) port))
+                  value)
+        (write-char #\} port))
+      (write-raw-scheme-json value port)))
+
 (define (write-type value port)
   (if (list? value) (write-array value write-type port) (write-scalar value port)))
 
@@ -131,8 +166,8 @@ are explicitly tagged, never inferred to be a JSON object or array."
    ((and (eq? kind 'event) (eq? key 'arguments)) (write-array value write-raw-scheme-json port))
    ((and (eq? kind 'action) (eq? key 'error)) (write-record value 'action-error port))
    ((and (eq? kind 'action) (eq? key 'value))
-    (if (eq? value 'null) (display "null" port) (write-raw-scheme-json value port)))
-   ((and (eq? kind 'action-error) (eq? key 'details)) (write-raw-scheme-json value port))
+    (if (eq? value 'null) (display "null" port) (write-action-alist-or-raw value port)))
+   ((and (eq? kind 'action-error) (eq? key 'details)) (write-action-alist-or-raw value port))
    ((memq key '(geometry float-geometry layouts schema-types schema-constructors effects arguments))
     (if (or (vector? value) (list? value))
         (write-array value write-scalar port)
