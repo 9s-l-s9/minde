@@ -1,0 +1,8 @@
+{
+  "id": "11-browser-visual-canvas-drag",
+  "batch": "browser",
+  "category": "browser-visual",
+  "split": "holdout",
+  "timeout_sec": 210,
+  "requires": ["chromium"]
+}

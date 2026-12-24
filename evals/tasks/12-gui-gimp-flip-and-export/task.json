@@ -1,0 +1,8 @@
+{
+  "id": "12-gui-gimp-flip-and-export",
+  "batch": "gui",
+  "category": "gui-app",
+  "split": "holdout",
+  "timeout_sec": 210,
+  "requires": ["gimp", "convert", "identify"]
+}

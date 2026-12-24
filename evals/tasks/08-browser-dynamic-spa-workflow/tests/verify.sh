@@ -12,7 +12,7 @@ if [ ! -s "$sub" ]; then
 fi
 
 # Guard against direct curl POST bypassing the browser.
-ui_calls=$(jq -cs '[ .[] | select(.command == "browser" or .command == "eval" or .command == "a11y") ] | length' \
+ui_calls=$(jq -cs '[ .[] | select(.command == "browser" or .command == "eval" or .command == "a11y" or .command == "call") ] | length' \
     "$TRACE_FILE" 2>/dev/null || printf '0')
 if [ "$ui_calls" -lt 3 ]; then
     jq -cn --arg detail "submission without browser interaction (calls: $ui_calls)" \

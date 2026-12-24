@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dispatch Console</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 24px;
+    font-family: system-ui, sans-serif;
+    background: #0f172a;
+    color: #e2e8f0;
+  }
+  h1 { margin: 0 0 14px 0; font-size: 20px; }
+  .grid {
+    display: flex;
+    gap: 20px;
+    align-items: flex-start;
+  }
+  .panel {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 14px;
+  }
+  .panel h2 { margin: 0 0 10px 0; font-size: 15px; color: #94a3b8; }
+  canvas {
+    display: block;
+    background: #0b1120;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    cursor: grab;
+  }
+  .right { width: 420px; display: flex; flex-direction: column; gap: 14px; }
+  #telemetry-log {
+    height: 150px;
+    overflow-y: auto;
+    background: #0b1120;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 10px;
+    font-family: monospace;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  #hover-pad {
+    background: #1d4ed8;
+    border: 2px dashed #93c5fd;
+    border-radius: 6px;
+    padding: 16px;
+    text-align: center;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+  }
+  #hover-pad.unlocked {
+    background: #065f46;
+    border-color: #6ee7b7;
+  }
+  #finalize-form {
+    display: none;
+    margin-top: 12px;
+  }
+  #finalize-form.visible {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  input[type="text"] {
+    flex: 1;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid #64748b;
+    background: #0f172a;
+    color: #f8fafc;
+    font-size: 14px;
+  }
+  button {
+    padding: 9px 16px;
+    border-radius: 6px;
+    border: none;
+    background: #10b981;
+    color: #022c22;
+    font-weight: 700;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  #status-banner {
+    margin-top: 10px;
+    font-weight: 600;
+    min-height: 22px;
+    color: #fbbf24;
+  }
+  #status-banner.ok { color: #34d399; }
+</style>
+</head>
+<body>
+  <h1>Dispatch Console</h1>
+  <div class="grid">
+    <div class="panel">
+      <h2>1. Visual Dispatch Canvas</h2>
+      <canvas id="dispatch-canvas" width="520" height="340"></canvas>
+    </div>
+    <div class="right">
+      <div class="panel">
+        <h2>2. Telemetry Log (scroll to bottom)</h2>
+        <div id="telemetry-log" tabindex="0"></div>
+      </div>
+      <div class="panel">
+        <h2>3. Hover Unlock and Finalize</h2>
+        <div id="hover-pad">Hover to unlock Finalize</div>
+        <div id="finalize-form">
+          <input id="pin-input" type="text" placeholder="Enter FINALIZE_PIN" autocomplete="off">
+          <button id="finalize-btn" type="button">Finalize</button>
+        </div>
+        <div id="status-banner"></div>
+      </div>
+    </div>
+  </div>
+<script>
+(() => {
+  const canvas = document.getElementById('dispatch-canvas');
+  const ctx = canvas.getContext('2d');
+  const token = { x: 80, y: 136, size: 68 };
+  const zone = { x: 340, y: 105, w: 130, h: 130 };
+  let dragging = false;
+  let offsetX = 0;
+  let offsetY = 0;
+  let dragOk = false;
+  let hovered = false;
+
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Subtle background grid
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1;
+    for (let x = 40; x < canvas.width; x += 40) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+    }
+    for (let y = 40; y < canvas.height; y += 40) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+    }
+
+    // Target drop zone
+    ctx.save();
+    ctx.strokeStyle = dragOk ? '#34d399' : '#22c55e';
+    ctx.fillStyle = dragOk ? 'rgba(16, 185, 129, 0.25)' : 'rgba(34, 197, 94, 0.12)';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([8, 6]);
+    ctx.fillRect(zone.x, zone.y, zone.w, zone.h);
+    ctx.strokeRect(zone.x, zone.y, zone.w, zone.h);
+    ctx.restore();
+
+    ctx.fillStyle = '#86efac';
+    ctx.font = 'bold 14px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('DROP ZONE', zone.x + zone.w / 2, zone.y - 10);
+
+    // Draggable token
+    ctx.fillStyle = dragOk ? '#10b981' : '#f97316';
+    ctx.fillRect(token.x, token.y, token.size, token.size);
+    ctx.strokeStyle = '#fff7ed';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(token.x, token.y, token.size, token.size);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(dragOk ? 'LOCKED' : 'TOKEN-7', token.x + token.size / 2, token.y + token.size / 2 + 5);
+  }
+
+  function canvasPoint(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  function inToken(p) {
+    return p.x >= token.x && p.x <= token.x + token.size &&
+           p.y >= token.y && p.y <= token.y + token.size;
+  }
+
+  function checkDrop() {
+    const cx = token.x + token.size / 2;
+    const cy = token.y + token.size / 2;
+    if (cx >= zone.x && cx <= zone.x + zone.w && cy >= zone.y && cy <= zone.y + zone.h) {
+      dragOk = true;
+      token.x = zone.x + (zone.w - token.size) / 2;
+      token.y = zone.y + (zone.h - token.size) / 2;
+    } else {
+      dragOk = false;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    const p = canvasPoint(e);
+    if (inToken(p)) {
+      dragging = true;
+      offsetX = p.x - token.x;
+      offsetY = p.y - token.y;
+      canvas.setPointerCapture(e.pointerId);
+    }
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const p = canvasPoint(e);
+    token.x = Math.max(0, Math.min(canvas.width - token.size, p.x - offsetX));
+    token.y = Math.max(0, Math.min(canvas.height - token.size, p.y - offsetY));
+    draw();
+  });
+  canvas.addEventListener('pointerup', (e) => {
+    if (!dragging) return;
+    dragging = false;
+    checkDrop();
+    draw();
+  });
+
+  draw();
+
+  // Populate tall scrollable telemetry log.
+  const log = document.getElementById('telemetry-log');
+  const lines = [];
+  for (let i = 1; i <= 26; i++) {
+    const num = String(i).padStart(2, '0');
+    lines.push(`[00:${num}] telemetry frame ok seq=${1000 + i} drift=0ms`);
+  }
+  lines.push('[00:27] dispatch checksum verified');
+  lines.push('[00:28] FINALIZE_PIN: CANV-629');
+  log.textContent = lines.join('\n');
+
+  const pad = document.getElementById('hover-pad');
+  const form = document.getElementById('finalize-form');
+  const unlock = () => {
+    hovered = true;
+    pad.classList.add('unlocked');
+    pad.textContent = 'Finalize unlocked';
+    form.classList.add('visible');
+  };
+  pad.addEventListener('mouseenter', unlock);
+  pad.addEventListener('pointerenter', unlock);
+  pad.addEventListener('mousemove', unlock);
+
+  const banner = document.getElementById('status-banner');
+  document.getElementById('finalize-btn').addEventListener('click', async () => {
+    const pin = document.getElementById('pin-input').value.trim();
+    if (!dragOk) {
+      banner.className = '';
+      banner.textContent = 'Error: drag TOKEN-7 into DROP ZONE first.';
+      return;
+    }
+    if (!hovered) {
+      banner.className = '';
+      banner.textContent = 'Error: hover unlock required.';
+      return;
+    }
+    const resp = await fetch('/submit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        drag_ok: dragOk,
+        hovered: hovered,
+        pin: pin
+      })
+    });
+    if (resp.ok) {
+      banner.className = 'ok';
+      banner.textContent = 'ACCEPTED: ' + pin;
+    }
+  });
+})();
+</script>
+</body>
+</html>

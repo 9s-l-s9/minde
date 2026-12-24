@@ -1,0 +1,8 @@
+{
+  "id": "13-wm-cross-group-vault-sync",
+  "batch": "core",
+  "category": "wm-cross-window",
+  "split": "holdout",
+  "timeout_sec": 180,
+  "requires": ["foot", "identify"]
+}
