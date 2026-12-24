@@ -19,7 +19,28 @@ use std::{
     },
 };
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DIRECTORY_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_directory_override(path: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_DIRECTORY_OVERRIDE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), path))
+}
+
 pub(crate) fn directory() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_DIRECTORY_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "screenshot directory must be absolute without '..'",
+            ));
+        }
+        return Ok(path);
+    }
     let path = match std::env::var_os("MINDE_SCREENSHOT_DIR").filter(|p| !p.is_empty()) {
         Some(path) => PathBuf::from(path),
         None => crate::runtime_dir::socket_path("minde/screenshots")?,

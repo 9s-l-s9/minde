@@ -2635,15 +2635,12 @@ mod tests {
         }
         struct ShotDirGuard {
             dir: std::path::PathBuf,
-            prev: Option<std::ffi::OsString>,
+            prev: Option<std::path::PathBuf>,
         }
         impl Drop for ShotDirGuard {
             fn drop(&mut self) {
+                let _ = crate::screenshot::set_test_directory_override(self.prev.take());
                 let _ = std::fs::remove_dir_all(&self.dir);
-                match &self.prev {
-                    Some(v) => unsafe { std::env::set_var("MINDE_SCREENSHOT_DIR", v) },
-                    None => unsafe { std::env::remove_var("MINDE_SCREENSHOT_DIR") },
-                }
             }
         }
         let unique = std::time::SystemTime::now()
@@ -2652,18 +2649,17 @@ mod tests {
             .as_nanos();
         let shot_root =
             std::env::temp_dir().join(format!("minde-guile-shot-{}-{unique}", std::process::id()));
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(&shot_root)
             .unwrap();
         let shot_dir = shot_root.join("shots");
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(&shot_dir)
             .unwrap();
         let _shot_guard = ShotDirGuard {
             dir: shot_root.clone(),
-            prev: std::env::var_os("MINDE_SCREENSHOT_DIR"),
+            prev: crate::screenshot::set_test_directory_override(Some(shot_dir.clone())),
         };
-        unsafe { std::env::set_var("MINDE_SCREENSHOT_DIR", &shot_dir) };
         let existing = shot_dir.join("existing.png");
         std::fs::OpenOptions::new()
             .write(true)

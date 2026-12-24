@@ -2017,116 +2017,124 @@ impl MindeState {
     }
 
     fn advance_synthetic_input(&mut self) {
-        self.restore_unicode_keymap();
-        if self.locked {
-            self.cancel_synthetic_input();
-            return;
-        }
-        self.check_takeover();
-        let Some(queued) = self.synthetic_actions.pop_front() else {
-            self.synthetic_timer = None;
-            return;
-        };
-
-        if let Some(expected) = queued.keyboard_focus.as_ref() {
-            let current = self.keyboard_focus();
-            if current.as_ref() != expected.as_ref() {
-                self.synthetic_actions
-                    .retain(|item| item.sequence != queued.sequence);
-                self.release_synthetic_keys(Some(queued.sequence));
-                self.release_pointer_buttons(|source| {
-                    *source == PointerButtonSource::Synthetic(queued.sequence)
-                });
-                tracing::debug!(
-                    sequence = queued.sequence,
-                    "synthetic typing cancelled after focus change"
-                );
-                self.advance_synthetic_input();
+        const MAX_ZERO_DELAY_STEPS_PER_TURN: usize = 64;
+        let mut steps = 0usize;
+        loop {
+            self.restore_unicode_keymap();
+            if self.locked {
+                self.cancel_synthetic_input();
                 return;
             }
-        }
+            self.check_takeover();
+            let Some(queued) = self.synthetic_actions.pop_front() else {
+                self.synthetic_timer = None;
+                return;
+            };
 
-        let time = self.start_time.elapsed().as_millis() as u32;
-        match queued.action {
-            SyntheticAction::Key { code, pressed } => {
-                self.synthetic_key(queued.sequence, code, pressed, None);
-            }
-            SyntheticAction::ChordKey {
-                code,
-                pressed,
-                mods,
-            } => {
-                self.synthetic_key(queued.sequence, code, pressed, Some(mods));
-            }
-            SyntheticAction::Button { code, pressed } => self.pointer_button_event(
-                PointerButtonSource::Synthetic(queued.sequence),
-                code,
-                if pressed {
-                    smithay::backend::input::ButtonState::Pressed
-                } else {
-                    smithay::backend::input::ButtonState::Released
-                },
-                time,
-            ),
-            SyntheticAction::ManualButton { code, pressed } => self.pointer_button_event(
-                MANUAL_BUTTON_SOURCE,
-                code,
-                if pressed {
-                    smithay::backend::input::ButtonState::Pressed
-                } else {
-                    smithay::backend::input::ButtonState::Released
-                },
-                time,
-            ),
-            SyntheticAction::Move { x, y } => self.warp_pointer((x, y).into()),
-            SyntheticAction::MoveRel { dx, dy } => {
-                let pos = self.pointer_location + Point::from((dx, dy));
-                self.warp_pointer(pos);
-            }
-            SyntheticAction::Scroll { dx, dy } => {
-                use smithay::backend::input::{Axis, AxisSource};
-                // dx/dy are wheel notches (1.0 = one physical wheel click).
-                // Browsers (Firefox/Zen) ignore purely continuous axis values
-                // from a Wheel source; they key off the discrete value120
-                // amount, so send both plus the conventional ~15 px/notch
-                // continuous value in the same frame.
-                const PX_PER_NOTCH: f64 = 15.0;
-                let mut frame =
-                    smithay::input::pointer::AxisFrame::new(time).source(AxisSource::Wheel);
-                if dx != 0.0 {
-                    frame = frame
-                        .value(Axis::Horizontal, dx * PX_PER_NOTCH)
-                        .v120(Axis::Horizontal, (dx * 120.0).round() as i32);
+            if let Some(expected) = queued.keyboard_focus.as_ref() {
+                let current = self.keyboard_focus();
+                if current.as_ref() != expected.as_ref() {
+                    self.synthetic_actions
+                        .retain(|item| item.sequence != queued.sequence);
+                    self.release_synthetic_keys(Some(queued.sequence));
+                    self.release_pointer_buttons(|source| {
+                        *source == PointerButtonSource::Synthetic(queued.sequence)
+                    });
+                    tracing::debug!(
+                        sequence = queued.sequence,
+                        "synthetic typing cancelled after focus change"
+                    );
+                    continue;
                 }
-                if dy != 0.0 {
-                    frame = frame
-                        .value(Axis::Vertical, dy * PX_PER_NOTCH)
-                        .v120(Axis::Vertical, (dy * 120.0).round() as i32);
-                }
-                self.pointer_axis_frame(frame);
             }
-            SyntheticAction::Unicode { ch } => self.synthetic_unicode(ch),
-            SyntheticAction::Hover => {
-                let pos = self.pointer_location;
-                self.warp_pointer(pos);
-            }
-        }
 
-        let delay = if self.pending_unicode.is_some() {
-            // X11 clients look up keycodes in the server's current map.
-            // For consecutive strokes Xwayland has to load the restored
-            // map and the next override first. Flush before starting the
-            // timer so rendering does not shorten the lookup interval.
-            let _ = self.display_handle.flush_clients();
-            queued.delay_after_ms.max(120)
-        } else {
-            queued.delay_after_ms
-        };
-        if self.synthetic_actions.is_empty() && self.pending_unicode.is_none() {
-            self.synthetic_timer = None;
-        } else if delay == 0 {
-            self.advance_synthetic_input();
-        } else {
+            let time = self.start_time.elapsed().as_millis() as u32;
+            match queued.action {
+                SyntheticAction::Key { code, pressed } => {
+                    self.synthetic_key(queued.sequence, code, pressed, None);
+                }
+                SyntheticAction::ChordKey {
+                    code,
+                    pressed,
+                    mods,
+                } => {
+                    self.synthetic_key(queued.sequence, code, pressed, Some(mods));
+                }
+                SyntheticAction::Button { code, pressed } => self.pointer_button_event(
+                    PointerButtonSource::Synthetic(queued.sequence),
+                    code,
+                    if pressed {
+                        smithay::backend::input::ButtonState::Pressed
+                    } else {
+                        smithay::backend::input::ButtonState::Released
+                    },
+                    time,
+                ),
+                SyntheticAction::ManualButton { code, pressed } => self.pointer_button_event(
+                    MANUAL_BUTTON_SOURCE,
+                    code,
+                    if pressed {
+                        smithay::backend::input::ButtonState::Pressed
+                    } else {
+                        smithay::backend::input::ButtonState::Released
+                    },
+                    time,
+                ),
+                SyntheticAction::Move { x, y } => self.warp_pointer((x, y).into()),
+                SyntheticAction::MoveRel { dx, dy } => {
+                    let pos = self.pointer_location + Point::from((dx, dy));
+                    self.warp_pointer(pos);
+                }
+                SyntheticAction::Scroll { dx, dy } => {
+                    use smithay::backend::input::{Axis, AxisSource};
+                    // dx/dy are wheel notches (1.0 = one physical wheel click).
+                    // Browsers (Firefox/Zen) ignore purely continuous axis values
+                    // from a Wheel source; they key off the discrete value120
+                    // amount, so send both plus the conventional ~15 px/notch
+                    // continuous value in the same frame.
+                    const PX_PER_NOTCH: f64 = 15.0;
+                    let mut frame =
+                        smithay::input::pointer::AxisFrame::new(time).source(AxisSource::Wheel);
+                    if dx != 0.0 {
+                        frame = frame
+                            .value(Axis::Horizontal, dx * PX_PER_NOTCH)
+                            .v120(Axis::Horizontal, (dx * 120.0).round() as i32);
+                    }
+                    if dy != 0.0 {
+                        frame = frame
+                            .value(Axis::Vertical, dy * PX_PER_NOTCH)
+                            .v120(Axis::Vertical, (dy * 120.0).round() as i32);
+                    }
+                    self.pointer_axis_frame(frame);
+                }
+                SyntheticAction::Unicode { ch } => self.synthetic_unicode(ch),
+                SyntheticAction::Hover => {
+                    let pos = self.pointer_location;
+                    self.warp_pointer(pos);
+                }
+            }
+
+            let mut delay = if self.pending_unicode.is_some() {
+                // X11 clients look up keycodes in the server's current map.
+                // For consecutive strokes Xwayland has to load the restored
+                // map and the next override first. Flush before starting the
+                // timer so rendering does not shorten the lookup interval.
+                let _ = self.display_handle.flush_clients();
+                queued.delay_after_ms.max(120)
+            } else {
+                queued.delay_after_ms
+            };
+            if self.synthetic_actions.is_empty() && self.pending_unicode.is_none() {
+                self.synthetic_timer = None;
+                return;
+            }
+            steps += 1;
+            if delay == 0 && steps < MAX_ZERO_DELAY_STEPS_PER_TURN {
+                continue;
+            }
+            if delay == 0 {
+                delay = 1;
+            }
             let timer = smithay::reexports::calloop::timer::Timer::from_duration(
                 Duration::from_millis(delay),
             );
@@ -2135,12 +2143,15 @@ impl MindeState {
                 state.advance_synthetic_input();
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             }) {
-                Ok(token) => self.synthetic_timer = Some(token),
+                Ok(token) => {
+                    self.synthetic_timer = Some(token);
+                    return;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "failed to schedule synthetic input");
                     self.synthetic_timer = None;
                     self.interrupt_takeover();
-                    self.advance_synthetic_input();
+                    steps = 0;
                 }
             }
         }
