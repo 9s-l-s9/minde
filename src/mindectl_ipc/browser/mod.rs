@@ -27,6 +27,7 @@ const OPS: &[&str] = &[
     "find",
     "click",
     "fill",
+    "upload",
     "screenshot",
     "batch",
     "surfaces",
@@ -152,6 +153,7 @@ fn validate(item: &Json) -> Result<&str> {
         "eval" => &["expression"],
         "find" | "click" => &["selector"],
         "fill" => &["selector", "value"],
+        "upload" => &["selector", "file"],
         _ => &[],
     };
     if required.iter().any(|k| item.get(k).is_none())
@@ -174,6 +176,9 @@ fn operation(c: &mut Client, item: &Json, op: &str) -> Result<Json> {
         "tabs" => return c.tabs().map(Json::Array),
         "screenshot" => return Ok(obj!("format"=>"png","data"=>c.screenshot()?)),
         "eval" => return c.evaluate(item.field("expression")?.clone(), obj!()),
+        "upload" => {
+            return c.upload_file(item.field("selector")?, item.field("file")?.string()?);
+        }
         "text" if item.get("selector").is_none() => {
             return c.evaluate_helper("document.body?.innerText ?? ''");
         }
@@ -209,10 +214,12 @@ fn operation(c: &mut Client, item: &Json, op: &str) -> Result<Json> {
     );
     let result = c.evaluate_helper(expression)?;
     if let Some(err) = result.get("error") {
-        return Err(Failure::new(
-            err.string()?,
-            format!("{op} failed for the selected element"),
-        ));
+        let message = result
+            .get("message")
+            .and_then(|m| m.string().ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{op} failed for the selected element"));
+        return Err(Failure::new(err.string()?, message));
     }
     result.field("value").cloned()
 }

@@ -1,13 +1,13 @@
 usage: minde-browser [-h] [--window WINDOW] [--json] [--ipc-socket IPC_SOCKET]
                      [--selector SELECTOR] [--expression EXPRESSION]
-                     [--value VALUE]
-                     {status,tabs,text,eval,find,click,fill,screenshot,batch,surfaces}
+                     [--value VALUE] [--file PATH]
+                     {status,tabs,text,eval,find,click,fill,upload,screenshot,batch,surfaces}
                      [WINDOW-ID]
 
 Control an explicitly debug-enabled browser belonging to a minde window.
 
 positional arguments:
-  {status,tabs,text,eval,find,click,fill,screenshot,batch,surfaces}
+  {status,tabs,text,eval,find,click,fill,upload,screenshot,batch,surfaces}
   WINDOW-ID             target window ID (omit for surfaces to list all
                         windows)
 
@@ -19,7 +19,8 @@ options:
   --selector SELECTOR   CSS selector, unique within the selected page
   --expression EXPRESSION
                         JavaScript expression for eval (or pass positionally)
-  --value VALUE         replacement text for fill
+  --value VALUE         replacement text or option for fill
+  --file PATH           local file path for upload on a file input
 
 batch reads a JSON array from stdin, e.g. [{"op":"text"}]. find returns
 window-relative visible bounds. Chromium estimates the viewport origin from

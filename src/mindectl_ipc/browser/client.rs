@@ -268,6 +268,78 @@ impl Client {
             .cloned()
             .unwrap_or(Json::Null))
     }
+    pub fn upload_file(&mut self, selector: &Json, file: &str) -> Result<Json> {
+        let path = std::fs::canonicalize(file)
+            .map_err(|_| Failure::new("invalid-path", format!("File does not exist: {file}")))?;
+        if !path.is_file() {
+            return Err(Failure::new(
+                "invalid-path",
+                format!("Path is not a regular file: {file}"),
+            ));
+        }
+        let abs = path.to_string_lossy().into_owned();
+        if self.gecko() {
+            let found = self.call(
+                "FindElements",
+                obj!("using"=>"css selector","value"=>selector.clone()),
+                false,
+            )?;
+            let elements = found.array()?;
+            if elements.len() != 1 {
+                return Err(Failure::new(
+                    if elements.is_empty() {
+                        "not-found"
+                    } else {
+                        "ambiguous"
+                    },
+                    "upload failed for the selected element",
+                ));
+            }
+            let Some(id) = elements[0]
+                .get("element-6066-11e4-a52e-4f735466cecf")
+                .or_else(|| elements[0].get("ELEMENT"))
+            else {
+                return Err(Failure::browser("Missing WebDriver element identifier"));
+            };
+            self.call(
+                "ElementSendKeys",
+                obj!("id"=>id.clone(),"text"=>Json::from(abs)),
+                false,
+            )?;
+            return Ok(Json::Bool(true));
+        }
+        let global = self
+            .verified_global
+            .take()
+            .ok_or_else(|| Failure::browser("Missing verified context"))?;
+        let function = format!(
+            "function () {{\n\
+             const matches = document.querySelectorAll({});\n\
+             if (matches.length !== 1) return null;\n\
+             const el = matches[0];\n\
+             if (!(el instanceof HTMLInputElement) || el.type !== \"file\" || el.matches(\":disabled\")) return null;\n\
+             return el;\n\
+             }}",
+            selector.output()
+        );
+        let reply = self.call(
+            "Runtime.callFunctionOn",
+            obj!("objectId"=>global,"functionDeclaration"=>Json::from(function),"awaitPromise"=>false,"returnByValue"=>false),
+            true,
+        )?;
+        let Some(object_id) = reply.field("result")?.get("objectId").cloned() else {
+            return Err(Failure::new(
+                "invalid-target",
+                "Selector must match one enabled file input",
+            ));
+        };
+        self.call(
+            "DOM.setFileInputFiles",
+            obj!("objectId"=>object_id,"files"=>Json::Array(vec![Json::from(abs)])),
+            true,
+        )?;
+        Ok(Json::Bool(true))
+    }
     pub fn screenshot(&mut self) -> Result<Json> {
         if self.gecko() {
             self.call("TakeScreenshot", obj!("full"=>false), false)

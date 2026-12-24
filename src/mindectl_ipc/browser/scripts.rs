@@ -39,13 +39,20 @@ pub const GECKO_VIEWPORT: &str = r##"
 "##;
 pub const CLICK: &str = r##"
     if (element.matches(":disabled")) return {error: "disabled"};
+    if (element instanceof HTMLInputElement && element.type === "file")
+        return {error: "unsupported-action", message: "Use mindectl browser upload --selector ... --file PATH for file inputs"};
     if (typeof element.click !== "function") return {error: "unsupported-action"};
     element.click();
     return {value: true};
 "##;
 pub const FILL: &str = r##"
     if (element.matches(":disabled") || element.readOnly) return {error: "disabled"};
-    if (element.isContentEditable) {
+    if (element instanceof HTMLSelectElement) {
+        const opts = Array.from(element.options);
+        const match = opts.find(o => !o.disabled && (o.value === VALUE || o.textContent.trim() === VALUE));
+        if (!match) return {error: "option-not-found", message: "No matching option in select element"};
+        element.value = match.value;
+    } else if (element.isContentEditable) {
         element.textContent = VALUE;
     } else if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) {
         if (element instanceof HTMLInputElement &&

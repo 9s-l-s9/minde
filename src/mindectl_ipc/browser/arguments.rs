@@ -145,7 +145,7 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
                 return Err(0);
             }
             "--json" if inline.is_none() => {}
-            "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" => {
+            "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" | "--file" => {
                 let v = value(name, inline, &mut args, out, false)?;
                 match name {
                     "--window" if window.is_none() => window = Some(numeric(v, name, out)?),
@@ -224,7 +224,7 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
         if matches!(&item,Json::Object(fields) if !fields.is_empty()) {
             return Err(usage(
                 out,
-                "--selector, --expression and --value do not apply to surfaces",
+                "--selector, --expression, --value and --file do not apply to surfaces",
                 false,
             ));
         }

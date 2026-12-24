@@ -284,7 +284,10 @@ fn cdp(conn: TcpStream, state: &Shared) {
         let p = field(&req, "params");
         let mut s = state.lock().unwrap();
         s.calls.push((method.into(), p.clone()));
-        if method.starts_with("Page.") || method.starts_with("Runtime.") {
+        if method.starts_with("Page.")
+            || method.starts_with("Runtime.")
+            || method.starts_with("DOM.")
+        {
             assert_eq!(string(&req, "sessionId"), "session")
         }
         if method == "Runtime.callFunctionOn" && matches!(s.change, Change::Navigate) {
@@ -316,6 +319,7 @@ fn cdp(conn: TcpStream, state: &Shared) {
             }
             "Runtime.evaluate" | "Runtime.callFunctionOn" => {
                 let object = p.get("contextId").is_some();
+                let by_value = p.get("returnByValue") != Some(&Json::Bool(false));
                 let value = if object {
                     assert!(string(p, "expression").contains("document.hasFocus()"));
                     if s.verify_lock {
@@ -333,10 +337,13 @@ fn cdp(conn: TcpStream, state: &Shared) {
                 };
                 if object && s.active {
                     obj!("result"=>obj!("objectId"=>"verified-global"))
+                } else if !by_value {
+                    obj!("result"=>obj!("objectId"=>"file-input-1"))
                 } else {
                     obj!("result"=>obj!("value"=>value))
                 }
             }
+            "DOM.setFileInputFiles" => obj!(),
             "Page.captureScreenshot" => obj!("data"=>"mock-png"),
             other => panic!("unexpected CDP method {other}"),
         };
@@ -892,7 +899,7 @@ fn browser_cli_accepts_json_and_positional_eval() {
 fn surfaces_rejects_page_options_with_or_without_window() {
     let f = Fixture::new();
     for target in [true, false] {
-        for option in ["--selector", "--expression", "--value"] {
+        for option in ["--selector", "--expression", "--value", "--file"] {
             let (n, out) = f.raw("surfaces", &[option, "unused"], target, "");
             assert_eq!(n, 2);
             assert!(
@@ -903,6 +910,75 @@ fn surfaces_rejects_page_options_with_or_without_window() {
         }
     }
     assert!(f.state.lock().unwrap().ipc.is_empty())
+}
+#[test]
+fn cdp_upload_sets_file_input_files_and_validates_path() {
+    let f = Fixture::setup(false);
+    let sample = f.temp.0.join("resume.txt");
+    fs::write(&sample, "synthetic cv").unwrap();
+    let reply = f.run(
+        "upload",
+        &["--selector", "#cv-file", "--file", sample.to_str().unwrap()],
+    );
+    assert_eq!(field(&reply, "result"), &Json::Bool(true));
+    assert_eq!(f.count("DOM.setFileInputFiles"), 1);
+    let (_, params) = f
+        .state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .find(|(m, _)| m == "DOM.setFileInputFiles")
+        .cloned()
+        .unwrap();
+    assert_eq!(string(&params, "objectId"), "file-input-1");
+    assert_eq!(
+        field(&params, "files"),
+        &Json::Array(vec![
+            fs::canonicalize(&sample)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+                .into()
+        ])
+    );
+
+    let missing = f.temp.0.join("missing.txt");
+    fail(
+        &f.run(
+            "upload",
+            &[
+                "--selector",
+                "#cv-file",
+                "--file",
+                missing.to_str().unwrap(),
+            ],
+        ),
+        "invalid-path",
+    );
+    assert_eq!(f.count("DOM.setFileInputFiles"), 1);
+}
+#[test]
+fn click_script_hints_upload_and_fill_supports_select() {
+    let f = Fixture::setup(false);
+    f.state.lock().unwrap().value = obj!(
+        "error"=>"unsupported-action",
+        "message"=>"Use mindectl browser upload --selector ... --file PATH for file inputs"
+    );
+    let reply = f.run("click", &["--selector", "#cv-file"]);
+    fail(&reply, "unsupported-action");
+    assert!(string(&reply, "message").contains("upload"));
+    let click_call = f.page_calls().pop().unwrap();
+    assert!(string(&click_call, "functionDeclaration").contains("type === \"file\""));
+
+    f.state.lock().unwrap().value = obj!("value"=>true);
+    let reply = f.run(
+        "fill",
+        &["--selector", "#role", "--value", "Systems Engineer"],
+    );
+    assert_eq!(field(&reply, "result"), &Json::Bool(true));
+    let fill_call = f.page_calls().pop().unwrap();
+    assert!(string(&fill_call, "functionDeclaration").contains("HTMLSelectElement"));
 }
 #[test]
 fn ordered_surfaces_with_commands() {
