@@ -110,6 +110,7 @@ struct Options {
     within_name: Option<String>,
     value: Option<String>,
     action: Option<String>,
+    interactive: bool,
 }
 impl Options {
     fn read_only(&self) -> bool {
@@ -190,6 +191,16 @@ impl Options {
                     Some(v.parse().map_err(|_| {
                         Failure::new("invalid-option", "Expected an integer depth")
                     })?);
+            } else if key == "interactive" {
+                if o.op != "tree" {
+                    return Err(Failure::new(
+                        "invalid-option",
+                        "interactive is only valid for tree",
+                    ));
+                }
+                o.interactive = v.parse().map_err(|_| {
+                    Failure::new("invalid-option", "Expected a boolean for interactive")
+                })?;
             } else if let Some(field) = o.field(&key) {
                 *field = Some(Parser::new(v).string().ok_or_else(|| {
                     Failure::new(
@@ -234,6 +245,13 @@ impl Args {
             let (key, attached) = option
                 .split_once('=')
                 .map_or((option, None), |(k, v)| (k, Some(v)));
+            if key == "interactive" {
+                if attached.is_some() {
+                    return Err(Failure::usage("--interactive takes no value"));
+                }
+                parsed.options.interactive = true;
+                continue;
+            }
             if (key == "window" && parsed.window.is_some())
                 || (key == "permit" && parsed.permit.is_some())
                 || (key == "ipc-socket" && parsed.socket.is_some())
@@ -299,6 +317,9 @@ impl Args {
             return Err(Failure::usage("--title belongs with --pid"));
         }
         let o = &parsed.options;
+        if o.interactive && o.op != "tree" {
+            return Err(Failure::usage("--interactive is only valid for tree"));
+        }
         if parsed.permit.is_some()
             && (parsed.window.is_none()
                 || !matches!(o.op.as_str(), "click" | "set-text")

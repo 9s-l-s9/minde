@@ -17,9 +17,31 @@ fn reference<'a>(r: &mut Reader<'a>) -> io::Result<(&'a str, &'a str)> {
     r.align(8)?;
     Ok((r.text()?, r.text()?))
 }
+/// States a widget needs before the user can operate it: ENABLED, SENSITIVE,
+/// SHOWING and VISIBLE. All four live in the first state word.
+pub const OPERABLE: u32 = (1 << 8) | (1 << 24) | (1 << 25) | (1 << 30);
+/// `ATSPI_STATE_READ_ONLY` (bit 43 -> bit 11 of the second state word).
+pub const READ_ONLY_WORD1: u32 = 1 << (43 - 32);
+/// Bit for an interface through which a widget accepts input, otherwise 0.
+/// `Value` alone is omitted because read-only indicators (such as progress bars)
+/// expose it; writable value controls (sliders, spin buttons, dials) match by role.
+pub fn input_interface(name: &str) -> u8 {
+    match name.strip_prefix("org.a11y.atspi.").unwrap_or(name) {
+        "Action" => 1,
+        "EditableText" => 1 << 1,
+        "Selection" => 1 << 2,
+        _ => 0,
+    }
+}
 pub struct Row {
     pub name: String,
     pub role: u32,
+    /// Union of `input_interface` bits.
+    pub interfaces: u8,
+    /// The `OPERABLE` subset of the first state word.
+    pub states: u32,
+    /// Whether `ATSPI_STATE_READ_ONLY` is set in the second state word.
+    pub read_only: bool,
     parent: Node,
     count: i32,
 }
@@ -85,9 +107,10 @@ impl Snapshot {
             let (parent_bus, parent_path) = reference(&mut items)?;
             let index = items.word()? as i32;
             let count = items.word()? as i32;
-            let mut interfaces = items.array_region(4)?;
-            while !interfaces.done() {
-                interfaces.text()?;
+            let mut names = items.array_region(4)?;
+            let mut interfaces = 0;
+            while !names.done() {
+                interfaces |= input_interface(names.text()?);
             }
             let name = items.text()?;
             let role = items.word()?;
@@ -95,10 +118,13 @@ impl Snapshot {
             let mut states = items.array_region(4)?;
             let mut state_count = 0;
             let mut flags = 0;
+            let mut flags1 = 0;
             while !states.done() {
                 let word = states.word()?;
                 if state_count == 0 {
                     flags = word;
+                } else if state_count == 1 {
+                    flags1 = word;
                 }
                 state_count += 1;
             }
@@ -131,6 +157,9 @@ impl Snapshot {
                 Row {
                     name: name.into(),
                     role,
+                    interfaces,
+                    states: flags & OPERABLE,
+                    read_only: flags1 & READ_ONLY_WORD1 != 0,
                     parent: parent.clone(),
                     count,
                 },

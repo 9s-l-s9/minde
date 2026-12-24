@@ -6,7 +6,7 @@ use super::{
     json::{quote, strings},
     mapping::{Bounds, Mapper},
     names::{ROLES, STATES},
-    snapshot::Snapshot,
+    snapshot::{OPERABLE, READ_ONLY_WORD1, Snapshot, input_interface},
     wire::{Value as V, malformed},
 };
 use std::io::ErrorKind;
@@ -17,6 +17,35 @@ pub fn limit() -> Failure {
 fn stale() -> Failure {
     Failure::new("stale-snapshot", "Cached child identity changed")
 }
+/// Roles that imply user input even if the toolkit exports no matching
+/// interface. "button" and "switch" are live names newer than the ROLES table.
+const INTERACTIVE_ROLES: &[&str] = &[
+    "autocomplete",
+    "button",
+    "check-box",
+    "check-menu-item",
+    "combo-box",
+    "date-editor",
+    "dial",
+    "entry",
+    "link",
+    "list-item",
+    "menu",
+    "menu-item",
+    "page-tab",
+    "password-text",
+    "push-button",
+    "push-button-menu",
+    "radio-button",
+    "radio-menu-item",
+    "slider",
+    "spin-button",
+    "switch",
+    "tearoff-menu-item",
+    "terminal",
+    "toggle-button",
+    "tree-item",
+];
 struct Step {
     node: Node,
     index: i32,
@@ -49,6 +78,30 @@ impl Visit<'_> {
             self.verify(b)?;
         }
         Ok(s.node.role(b)?)
+    }
+    fn operable(&self, b: &mut Bus) -> Res<bool> {
+        let s = self.step();
+        if s.cached {
+            let row = &self.snapshot.unwrap().rows[&s.node];
+            return Ok(row.states & OPERABLE == OPERABLE && !row.read_only);
+        }
+        let words = s.node.states(b)?;
+        let w0 = words.first().copied().unwrap_or(0);
+        let w1 = words.get(1).copied().unwrap_or(0);
+        Ok(w0 & OPERABLE == OPERABLE && w1 & READ_ONLY_WORD1 == 0)
+    }
+    fn accepts_input(&self, b: &mut Bus, role: &str) -> Res<bool> {
+        if INTERACTIVE_ROLES.contains(&role) {
+            return Ok(true);
+        }
+        let s = self.step();
+        if s.cached {
+            return Ok(self.snapshot.unwrap().rows[&s.node].interfaces != 0);
+        }
+        Ok(s.node
+            .interfaces(b)?
+            .iter()
+            .any(|name| input_interface(name) != 0))
     }
     fn verify(&self, b: &mut Bus) -> Res<()> {
         // A live child is a new anchor. Check every subsequent cached edge,
@@ -422,10 +475,19 @@ pub fn request(
         if o.op == "tree" {
             let mut result = String::from("[");
             walk(b, &scope.node, depth.or(Some(6)), traversal, |b, v| {
+                // Skip only the row. The walk still descends, so widgets in
+                // plain containers appear with their original depth.
+                if o.interactive && !v.operable(b)? {
+                    return Ok(());
+                }
+                let role = v.role(b)?;
+                if o.interactive && !v.accepts_input(b, &role)? {
+                    return Ok(());
+                }
                 let row = format!(
                     r#"{{"depth": {}, "role": {}, "name": {}}}"#,
                     v.trail.len() - 1,
-                    quote(&v.role(b)?),
+                    quote(&role),
                     quote(&v.name(b)?)
                 );
                 if result.len() + row.len() + 3 > MAX_BODY {

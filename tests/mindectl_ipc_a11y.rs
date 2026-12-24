@@ -41,6 +41,32 @@ fn array(sig: &str, values: impl IntoIterator<Item = V>) -> V {
 fn words(first: u32) -> V {
     array("u", [V::U32(first), V::U32(0)])
 }
+// Fixture for the "interactive" cases. ENABLED, SENSITIVE, SHOWING, VISIBLE.
+const OPERABLE: u32 = (1 << 8) | (1 << 24) | (1 << 25) | (1 << 30);
+fn interactive_states(path: &str) -> u32 {
+    OPERABLE
+        & !match path {
+            "/disabled" => 1 << 8,
+            "/insensitive" => 1 << 24,
+            "/offscreen" => 1 << 25,
+            "/hidden" => 1 << 30,
+            _ => 0,
+        }
+}
+fn interactive_interfaces(path: &str) -> V {
+    let extra = match path {
+        "/entry" => "EditableText",
+        "/action" | "/hidden" => "Action",
+        "/selection" => "Selection",
+        "/value" => "Value",
+        // The OK button qualifies through its role alone.
+        _ => "Component",
+    };
+    array(
+        "s",
+        ["Accessible", extra].map(|n| s(&format!("org.a11y.atspi.{n}"))),
+    )
+}
 #[derive(Default)]
 struct State {
     case: &'static str,
@@ -73,6 +99,18 @@ impl State {
             "/panel" if self.case == "duplicate-widget" || self.case == "stale-ambiguity" => {
                 &["/entry", "/ok", "/otherok"]
             }
+            "/panel" if self.case.starts_with("interactive") => &[
+                "/entry",
+                "/plain",
+                "/ok",
+                "/disabled",
+                "/insensitive",
+                "/offscreen",
+                "/hidden",
+                "/action",
+                "/selection",
+                "/value",
+            ],
             "/panel" => &["/entry", "/ok"],
             _ => &[],
         };
@@ -83,11 +121,13 @@ impl State {
             "/frame" | "/other" => (23, "frame"),
             "/panel" if self.case == "locate-menu" => (33, "menu"),
             "/panel" if self.case == "locate-clip" => (68, "viewport"),
-            "/panel" | "/panel2" => (39, "panel"),
+            "/panel" | "/panel2" | "/action" | "/selection" | "/value" => (39, "panel"),
             "/entry" if self.case == "password" => (40, "password text"),
             "/entry" if self.case == "extended" => (70, "custom widget"),
             "/entry" => (61, "text"),
-            "/ok" | "/otherok" => (43, "push button"),
+            "/ok" | "/otherok" | "/disabled" | "/insensitive" | "/offscreen" | "/hidden" => {
+                (43, "push button")
+            }
             _ => (29, "label"),
         }
     }
@@ -137,6 +177,7 @@ impl State {
                 ("manages", "/panel") => 1 << 31,
                 ("stale-state", "/entry") => 1 << 27,
                 ("defunct", "/entry") => 1 << 6,
+                (case, path) if case.starts_with("interactive") => interactive_states(path),
                 _ => 1 << 8,
             };
             let state = if path == "/entry" && self.case == "short-state" {
@@ -150,7 +191,11 @@ impl State {
                 object(&parent),
                 V::I32(index),
                 V::I32(count),
-                array("s", []),
+                if self.case.starts_with("interactive") {
+                    interactive_interfaces(&path)
+                } else {
+                    array("s", [])
+                },
                 s(&self.name(&path, true)),
                 V::U32(self.role(&path).0),
                 s(""),
@@ -173,7 +218,9 @@ impl State {
             "GetAddress" => s(&self.address),
             "GetConnectionUnixProcessID" if self.case == "peer-cache" => V::U32(std::process::id()),
             "GetConnectionUnixProcessID" | "GetProcessId" => V::U32(23),
-            "GetItems" if self.case == "cache-disconnect" => return None,
+            "GetItems" if matches!(self.case, "cache-disconnect" | "interactive-disconnect") => {
+                return None;
+            }
             "GetItems" => self.cache(),
             "GetChildren" if dest == "org.a11y.atspi.Registry" && self.case == "empty-registry" => {
                 array("(so)", [])
@@ -215,6 +262,8 @@ impl State {
                 assert_eq!(args, [V::I32(0), V::I32(4096)]);
                 s("visible")
             }
+            "GetState" if self.case.starts_with("interactive") => words(interactive_states(path)),
+            "GetInterfaces" if self.case.starts_with("interactive") => interactive_interfaces(path),
             "GetState" if self.case == "inspect" => array("u", [V::U32(1 << 8), V::U32(1 << 11)]),
             "GetState" if self.case == "locate-offscreen" && path == "/frame" => words(1 << 30),
             "GetState" if self.case.starts_with("locate") => words((1 << 25) | (1 << 30)),
@@ -805,6 +854,80 @@ fn scope_depth_and_4096_node_boundary() {
             .count(),
         4096
     );
+}
+const INTERACTIVE: &str = concat!(
+    r#"[{"depth": 2, "role": "text", "name": "\u00dcbersicht"}, "#,
+    r#"{"depth": 2, "role": "push-button", "name": "OK"}, "#,
+    r#"{"depth": 2, "role": "panel", "name": "/action"}, "#,
+    r#"{"depth": 2, "role": "panel", "name": "/selection"}]"#,
+);
+#[test]
+fn interactive_tree_keeps_only_operable_widgets_cached_and_live() {
+    let expected = format!(r#"{{"ok": true, "result": {INTERACTIVE}}}"#);
+    let args = ["tree", "42", "--interactive"];
+    let f = Fixture::new("interactive");
+    assert_eq!(status(f.call(&args, ""), 0).trim(), expected);
+    // Cached rows carry the filter bits, so no per-widget calls are needed.
+    for member in ["GetState", "GetInterfaces", "GetRoleName"] {
+        assert_eq!(f.count("/entry", member), 0, "{member}");
+    }
+    assert_eq!(
+        status(f.run(&args, "", false, false), 0).trim(),
+        expected,
+        "snapshot disabled"
+    );
+    assert!(f.count("/entry", "GetState") > 0);
+    let lost = Fixture::new("interactive-disconnect");
+    assert_eq!(status(lost.call(&args, ""), 0).trim(), expected);
+
+    let shallow = ["tree", "42", "--interactive", "--depth", "1"];
+    assert_eq!(
+        status(f.call(&shallow, ""), 0).trim(),
+        r#"{"ok": true, "result": []}"#
+    );
+    let full = tree(&f);
+    assert_eq!(full.matches(r#""depth": "#).count(), 12);
+    assert!(full.contains("/plain") && full.contains("/hidden"));
+}
+#[test]
+fn interactive_flag_is_rejected_outside_tree_before_ipc() {
+    let f = Fixture::new("interactive");
+    for args in [
+        &["find", "42", "--name", "OK", "--interactive"][..],
+        &["click", "42", "--interactive", "--name", "OK"],
+        &["batch", "42", "--interactive"],
+        &["tree", "42", "--interactive=true"],
+    ] {
+        let output = f.call(args, "");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--interactive"));
+        assert_eq!(status(output, 2), "");
+    }
+    assert!(f.state.lock().unwrap().queries.is_empty());
+}
+#[test]
+fn batch_interactive_applies_to_one_tree_item() {
+    let f = Fixture::new("interactive");
+    let body = status(
+        f.call(
+            &["batch", "42"],
+            r#"[{"op":"tree","interactive":true},{"op":"tree","interactive":false},{"op":"tree"}]"#,
+        ),
+        0,
+    );
+    let prefix = format!(r#"{{"ok":true,"results":[{INTERACTIVE},[{{"depth": 0, "role": "frame""#);
+    assert!(body.starts_with(&prefix), "{body}");
+    assert_eq!(body.matches("/plain").count(), 2);
+    for item in [
+        r#"{"op":"tree","interactive":1}"#,
+        r#"{"op":"tree","interactive":"true"}"#,
+        r#"{"op":"find","name":"OK","interactive":true}"#,
+    ] {
+        let body = status(f.call(&["batch", "42"], &format!("[{item}]")), 1);
+        assert!(
+            body.contains(r#""error": "invalid-option""#) && body.contains("interactive"),
+            "{body}"
+        );
+    }
 }
 #[test]
 fn gtk_private_peer_supplies_request_local_cache() {
