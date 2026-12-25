@@ -146,17 +146,40 @@ fn is_a11y_option(name: &str) -> bool {
     )
 }
 
+fn is_browser_fill_option(name: &str) -> bool {
+    matches!(
+        name,
+        "--window"
+            | "--selector"
+            | "--name"
+            | "--role"
+            | "--value"
+            | "--permit"
+            | "--ipc-socket"
+            | "--json"
+    )
+}
+
 /// Scheme source keeps its structure; elsewhere only options, numbers and
-/// names of operations stay readable.  `call send-input!` omits its argument
-/// datum completely and `a11y set-text` redacts all values and unknown flags
-/// so typed or numeric secrets can never enter the trace.
+/// names of operations stay readable.  `call send-input!`, `a11y set-text`,
+/// and `browser fill` redact all values and unknown flags so typed or numeric
+/// secrets can never enter the trace.
 fn redacted_arguments(words: &[String]) -> String {
     let command = words.first().map_or("", String::as_str);
     let sensitive_call =
         command == "call" && words.get(1).map(String::as_str) == Some("send-input!");
     let sensitive_set_text =
         command == "a11y" && words.get(1).map(String::as_str) == Some("set-text");
-    if sensitive_set_text {
+    let sensitive_browser_fill =
+        command == "browser" && words.get(1).map(String::as_str) == Some("fill");
+    if sensitive_set_text || sensitive_browser_fill {
+        let is_known_opt = |w: &str| {
+            if sensitive_set_text {
+                is_a11y_option(w)
+            } else {
+                is_browser_fill_option(w)
+            }
+        };
         let mut kept = Vec::with_capacity(words.len().saturating_sub(1));
         let mut expect_value_for: Option<&str> = None;
         for (index, word) in words.iter().enumerate().skip(1) {
@@ -177,12 +200,12 @@ fn redacted_arguments(words: &[String]) -> String {
             } else if let Some((option, _)) =
                 word.split_once('=').filter(|_| word.starts_with("--"))
             {
-                if is_a11y_option(option) {
+                if is_known_opt(option) {
                     kept.push(format!("{option}=…"));
                 } else {
                     kept.push("…".to_owned());
                 }
-            } else if is_a11y_option(word) {
+            } else if is_known_opt(word) {
                 kept.push(word.clone());
                 if !matches!(word.as_str(), "--interactive" | "--bounds" | "--json") {
                     expect_value_for = Some(word.as_str());
@@ -381,6 +404,17 @@ mod tests {
         let secret_flag = arguments(&["a11y", "set-text", "42", "--SECRET"]);
         assert_eq!(secret_flag, "set-text 42 …");
         assert!(!secret_flag.contains("SECRET"));
+        let browser_pin = arguments(&[
+            "browser",
+            "fill",
+            "0",
+            "--selector",
+            "#pin",
+            "--value",
+            "123456",
+        ]);
+        assert_eq!(browser_pin, "fill 0 --selector … --value …");
+        assert!(!browser_pin.contains("123456"));
         assert_eq!(arguments(&["check-config", "/home/me/x.scm"]), "…");
         assert_eq!(
             arguments(&["eval", "; comment with \"\n(wm-type \"secret\")"]),

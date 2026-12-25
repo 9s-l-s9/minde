@@ -12,7 +12,7 @@ esac
 
 native_command() {
     case ${1:-} in
-        eval|capabilities|help|search|request|call|wait|events-since|watch|batch|a11y|browser|surfaces)
+        eval|capabilities|help|search|request|call|wait|events-since|watch|batch|mcp|a11y|browser|surfaces)
             return 0 ;;
         query)
             case ${2:-} in
@@ -100,6 +100,7 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
        mindectl batch
+       mindectl mcp
        mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
        mindectl browser OP WINDOW-ID [OPTIONS]
        mindectl surfaces [WINDOW-ID] [--json]
@@ -308,6 +309,10 @@ case "$command" in
         ;;
     batch)
         echo "mindectl: batch requires mindectl-ipc" >&2
+        exit 1
+        ;;
+    mcp)
+        echo "mindectl: mcp requires mindectl-ipc" >&2
         exit 1
         ;;
     a11y)

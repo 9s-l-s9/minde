@@ -31,6 +31,7 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
        mindectl batch
+       mindectl mcp
        mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
        mindectl browser OP WINDOW-ID [OPTIONS]
        mindectl surfaces [WINDOW-ID] [--json]
@@ -551,6 +552,14 @@ impl Client<'_> {
                     2
                 } else {
                     super::batch::run(&arguments[1..])
+                };
+            }
+            Some("mcp") => {
+                return if self.out.is_captured() {
+                    self.error_text("mindectl mcp: mcp cannot be nested\n");
+                    2
+                } else {
+                    super::mcp::run(&arguments[1..])
                 };
             }
             _ => {}
