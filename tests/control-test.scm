@@ -50,11 +50,16 @@
 (define (wm-events-since sequence)
   `((sequence . ,%cursor) (gap . ,%gap?)
     (events . ,(if %gap? '() (filter (lambda (e) (> (car e) sequence)) %journal)))))
-(define (wm-screenshot path . window)
-  (set! %next-token (+ %next-token 1))
-  (set! %captures (cons (cons path window) %captures))
-  (hash-set! %automation %next-token '(screenshot pending))
-  %next-token)
+(define %checked-shot-mode 'ok)
+(define (wm-screenshot-checked path window grid rect zoom)
+  (case %checked-shot-mode
+    ((exists) 'destination-exists)
+    ((reject) #f)
+    (else
+     (set! %next-token (+ %next-token 1))
+     (set! %captures (cons (list path window grid rect zoom) %captures))
+     (hash-set! %automation %next-token '(screenshot pending))
+     %next-token)))
 (define %screenshot-directory "/tmp/minde-control-screenshots")
 (define (wm-screenshot-directory) %screenshot-directory)
 (define (wm-automation-status token) (hash-ref %automation token))
@@ -89,11 +94,11 @@
 
 ;; control-json keeps the raw Scheme tag but drops *all* named fields when
 ;; a detail key occurs twice. Check the actual wire projection as well.
-(define (check-projection reply)
-  (let ((keys (map car (details reply)))
+(define* (check-projection reply #:optional (fields (details reply)))
+  (let ((keys (map car fields))
         (json (control-json reply 'action)))
-    (check "receipt detail keys are unique" keys (delete-duplicates keys))
-    (check-true "every detail is a named JSON field"
+    (check "receipt field names are unique" keys (delete-duplicates keys))
+    (check-true "every field has a JSON projection"
                 (and (pair? keys)
                      (every (lambda (key)
                               (string-contains json (format #f "\"~a\":" key)))
@@ -718,7 +723,7 @@
             (>= (vector-ref (assq-ref (window 11) 'geometry) 0) 1280))
 
 ;; A window's owner is already resolved by ID; focus must not resolve its
-;; display name again when legacy/private state contains duplicate names.
+;; display name again when private state contains duplicate names.
 (use-modules (minde compositor model))
 (define identity-a (create-group! "control-identity-a"))
 (define identity-b (create-group! "control-identity-b"))
@@ -870,15 +875,14 @@
 (update-floating-window-geometry! 20 30 40 210 160)
 (check "settled floating policy invalidates cached facts"
        (assq-ref (window 20) 'float-geometry) '#(30 40 210 160))
-(let ((epoch %geometry-revision)
-      (geometry (hash-ref %placements 20)))
-  (set! %geometry-revision #f)
+(let ((geometry (hash-ref %placements 20)))
   (desktop-snapshot)
   (hash-set! %placements 20 '(40 50 220 180))
-  (check "native geometry stays fresh when an older bridge lacks an epoch"
+  (set! %geometry-revision (1+ %geometry-revision))
+  (check "a new geometry revision invalidates the cached window"
          (assq-ref (window 20) 'geometry) '#(40 50 220 180))
   (hash-set! %placements 20 geometry)
-  (set! %geometry-revision epoch))
+  (set! %geometry-revision (1+ %geometry-revision)))
 (let* ((before (desktop-snapshot)) (revision (assq-ref before 'revision)))
   (set! %outputs '((0 0 0 1200 720 "renamed-output") (1 1280 0 800 600 "right")))
   (check "native output metadata invalidates cached facts"
@@ -1020,39 +1024,26 @@
                 (string? (assq-ref (details reply) 'hint))))
   (when saved (hash-set! %placements 70 saved)))
 
-;; Checked screenshot primitive distinguishes destination-exists collisions from
-;; generic rejections without falling back to legacy wm-screenshot.
-(define %checked-shot-mode 'ok)
-(define (wm-screenshot-checked path . window)
-  (case %checked-shot-mode
-    ((exists) 'destination-exists)
-    ((reject) #f)
-    (else
-     (set! %next-token (+ %next-token 1))
-     (hash-set! %automation %next-token '(screenshot pending))
-     %next-token)))
-(let ((legacy-before (length %captures))
+;; Distinguish name collisions from other capture rejections.
+(let ((before (length %captures))
       (path "/tmp/minde-control-screenshots/checked.png"))
   (set! %checked-shot-mode 'ok)
   (let ((reply (act 'screenshot `((path . ,path)))))
     (check "checked screenshot queues pending automation receipt"
            (status reply) 'pending)
-    (check "checked screenshot skips legacy wm-screenshot"
-           (length %captures) legacy-before))
+    (check "screenshot queues one capture" (length %captures) (1+ before)))
   (set! %checked-shot-mode 'exists)
   (let ((reply (act 'screenshot `((path . ,path)))))
     (check "checked screenshot surfaces destination-exists on collision"
            (code reply) 'destination-exists)
     (check "destination-exists carries colliding path detail"
            (assq-ref (details reply) 'path) path)
-    (check "collision does not retry legacy wm-screenshot"
-           (length %captures) legacy-before))
+    (check "collision queues no capture" (length %captures) (1+ before)))
   (set! %checked-shot-mode 'reject)
   (let ((reply (act 'screenshot `((path . ,path)))))
     (check "checked screenshot maps #f to request-rejected"
            (code reply) 'request-rejected)
-    (check "checked rejection does not retry legacy wm-screenshot"
-           (length %captures) legacy-before))
+    (check "rejection queues no capture" (length %captures) (1+ before)))
   (set! %checked-shot-mode 'ok)
   (let* ((a (act 'screenshot '((grid . #t))))
          (b (act 'screenshot '((grid . 50))))
@@ -1148,7 +1139,7 @@
                  (assq-ref (assq-ref auto-focus 'value) 'grid))
            '(input-sequence 3 100))
     (check-true "send-input! with (screenshot . focused) auto-generates path"
-                (string? (assq-ref (assq-ref auto-focus 'value) 'screenshot)))
+                (string? (assq-ref (assq-ref auto-focus 'value) 'path)))
     ;; Simulate dialog window 72 opening, getting captured (reported in
     ;; wm-automation-status), and then closing before action-status polls:
     ;; captured-window must still report the authoritative captured ID 72.
@@ -1159,6 +1150,8 @@
     (focus-window-by-id! 71)
     (let* ((done (action-status (assq-ref auto-focus 'request-id)))
            (val (assq-ref done 'value)))
+      (check "automatic PNG path survives settlement"
+             (assq-ref val 'path) (assq-ref (assq-ref auto-focus 'value) 'path))
       (check "send-input! settled receipt preserves authoritative captured-window after focus change"
              (list (status done)
                    (assq-ref val 'focused-window)
@@ -1251,7 +1244,7 @@
       (check "send-input! capture failure reports phase, reason, completed-steps, and settled"
              (list (code failed) (assq-ref det 'phase) (assq-ref det 'reason)
                    (assq-ref det 'completed-steps) (assq-ref det 'settled)
-                   (assq-ref det 'screenshot) (assq-ref det 'captured-window))
+                   (assq-ref det 'path) (assq-ref det 'captured-window))
              '(operation-failed capture capture-failed 2 quiet #f #f))
       (check-projection failed)
       (check-true "capture failures discourage replay of completed input"
@@ -1309,7 +1302,7 @@
                 (string-contains (assq-ref (details reply) 'reason) fragment))
     (check-true "path hint gives an automatic alternative and a result field"
                 (and (string-contains hint "auto-name")
-                     (string-contains hint (if (eq? field 'path) "value.path" "value.screenshot"))))
+                     (string-contains hint "Copy value.path from the applied receipt.")))
     (check "rejected path never enters the wire receipt"
            (string-contains (control-json reply 'action) "private-name") #f)))
 (check-invalid-path (act 'screenshot '((path . "private-name.png"))) 'path "absolute")
@@ -1331,7 +1324,26 @@
    (check-constraint reply 'invalid-argument 'grid)
    (check "grid explains the default and range" (assq-ref (details reply) 'reason)
           "grid must be #f, #t (100 px), or an integer 25..400"))
- (list (act 'screenshot '((grid . 24))) (input-with 'grid 401)))
+ (list (act 'screenshot '((grid . 24)))
+       (act 'send-input! '((window . 71) (steps . ((click 10 20))) (screenshot . #t) (grid . 401)))))
+(let ((before %seq-calls))
+  (for-each
+   (lambda (grid)
+     (let ((reply (act 'send-input!
+                       (acons 'grid grid '((window . 70) (focus . #t) (steps . ((click 10 20)))
+                                           (screenshot . #f))))))
+       (check-constraint reply 'invalid-argument 'grid)
+       (check "grid without capture fails before focusing or sending input"
+              (list (assq-ref (details reply) 'reason)
+                    (assq-ref (assq-ref reply 'error) 'effects-may-have-occurred)
+                    (focused-window-id) (eq? %seq-calls before))
+              '("grid requires screenshot to be enabled" #f 71 #t))))
+   '(#t 100 401))
+  (check "grid with omitted screenshot is also rejected"
+         (code (input-with 'grid 25)) 'invalid-argument)
+  (let ((reply (input-with 'grid #f)))
+    (check "input without a screenshot accepts a disabled grid"
+           (list (status reply) (assq 'path (assq-ref reply 'value))) '(pending #f))))
 (let ((reply (input-with 'screenshot '(focused "private-name"))))
   (check-constraint reply 'invalid-argument 'screenshot)
   (check "screenshot lists accepted forms" (assq-ref (details reply) 'reason)
@@ -1353,6 +1365,10 @@
    (let* ((name (car sample)) (args (cadr sample)) (request (new-action-request))
           (reply (act name args request)) (det (details reply)))
      (check "target failure retains its code" (code reply) (caddr sample))
+     (check "target validation rejects before effects"
+            (list (assq-ref (assq-ref reply 'error) 'stage)
+                  (assq-ref (assq-ref reply 'error) 'effects-may-have-occurred))
+            '(validation #f))
      (check-projection reply)
      (check-true "target failure identifies the target and cause"
                  (and (assq-ref det 'reason)
@@ -1381,15 +1397,28 @@
      dynamic-layout ((group . "private-dynamic") (head . 0) (frame . 0)))
    (apply-layout! ((group . "I") (head . 0) (layout . "private-layout"))
      unknown-layout ((group . "I") (head . 0) (layout . "private-layout")))
+   (resize-frame-width! ((group . "private-group") (head . 0) (frame . 0) (width . 600))
+     unknown-group ((group . "private-group")))
    (resize-frame-width! ((group . "I") (head . 99) (frame . 0) (width . 600))
-     target-unavailable ((group . "I") (head . 99) (frame . 0) (width . 600) (reason . wrong-head)))))
+     unknown-frame ((group . "I") (head . 99) (frame . 0) (frame-count . 0)))
+   (resize-frame-width! ((group . "I") (head . 0) (frame . 99) (width . 600))
+     unknown-frame ((group . "I") (head . 0) (frame . 99) (frame-count . 2)))
+   (resize-frame-width! ((group . "private-dynamic") (head . 0) (frame . 0) (width . 600))
+     dynamic-layout ((group . "private-dynamic") (head . 0) (frame . 0)))
+   (resize-frame-width! ((group . "I") (head . 0) (frame . 0) (width . 9999))
+     target-unavailable ((group . "I") (head . 0) (frame . 0) (width . 9999)))))
 
 (let* ((path "/tmp/minde-control-screenshots/private-name.png")
        (shot (cons 'focused path))
        (reply (input-with 'screenshot shot)))
   (check "focused path reaches the input primitive unchanged" (car (cadddr (car %seq-calls))) shot)
   (check "pending input receipt exposes only the resolved screenshot name"
-         (assq-ref (assq-ref reply 'value) 'screenshot) path)
+         (assq-ref (assq-ref reply 'value) 'path) path)
+  (hash-set! %automation (assq-ref (assq-ref reply 'value) 'token) '(input-sequence done 71))
+  (let* ((done (action-status (assq-ref reply 'request-id))) (value (assq-ref done 'value)))
+    (check "applied input receipt exposes the captured path"
+           (list (status done) (assq-ref value 'path)) (list 'applied path))
+    (check-projection done value))
   (set! %checked-shot-mode 'exists)
   (let ((exists (act 'screenshot (list (cons 'path path)))))
     (set! %checked-shot-mode 'ok)

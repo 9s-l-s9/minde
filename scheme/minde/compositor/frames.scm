@@ -2889,7 +2889,7 @@ insets the tiled layout. Omitted sizes retain their StumpWM settings."
   (if %gaps-enabled? (gaps-off!) (gaps-on!)))
 
 (define (set-gaps! inner outer)
-  "Enables legacy gaps: INNER is shared spacing, OUTER is edge spacing.
+  "Enables shared spacing of INNER pixels between frames and OUTER at the edges.
 Use configure-gaps! and gaps-on! for StumpWM-style per-edge padding."
   (for-each validate-gap (list inner outer))
   (set! %gap-mode 'legacy)
@@ -3321,8 +3321,8 @@ groups' trees themselves via remove-window-from-tree-in!."
   (remove-window-from-active-tree! id))
 
 (define (update-output-geometry! x y width height)
-  "Single-head compatibility shim: treats the whole world as one head
-with id 0. (minde groups)' handle-output-geometry! routes here only for
-old binaries/tests; multi-head backends call handle-heads-change!."
+  "Sets the frame geometry for a single head with ID 0.
+X and Y locate its top-left corner. WIDTH and HEIGHT must be positive.
+Use heads-changed! to update multiple heads."
   (when (and (> width 0) (> height 0))
     (heads-changed! (list (list 0 x y width height)) '())))

@@ -1127,13 +1127,13 @@ file is validated first; a malformed one changes nothing."
       (echo (format #f "could not restore desktop: ~a ~s" key args)))))
 
 ;; ---------------------------------------------------------------------
-;; Compatibility text status for external bars. The versioned structured
+;; Text status for external bars. The structured
 ;; publisher lives in (minde status) and installs the frames sync hook
 ;; from init.scm, avoiding a groups <-> status module cycle.
 ;; ---------------------------------------------------------------------
 
 (define (status-line)
-  "Returns the compatibility one-line group and focused-window status."
+  "Returns the group list and focused window title on one line."
   (let ((id (focused-window-id)))
     (string-append (group-list-string)
                    " | "
@@ -1275,7 +1275,7 @@ a sync since nothing hidden is on-screen)."
   (update-floating-window-geometry! id x y w h))
 
 (define (handle-output-geometry! x y width height)
-  "Single-head compatibility path (old binaries / winit-era configs)."
+  "Update all groups for a single head with ID 0 and the given geometry."
   (when (and (> width 0) (> height 0))
     (heads-changed! (list (list 0 x y width height)) %groups)
     (show-persistence-errors!)))

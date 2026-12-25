@@ -71,7 +71,7 @@
     (command-summary . "Returns RECORD's concise user-facing summary.")
     (command-documentation . "Returns RECORD's full user-facing documentation.")
     (command-demo-id . "Returns RECORD's scripted demonstration identifier.")
-    (command-parameters . "Returns RECORD's typed named parameter schemas, or #f for legacy commands.")
+    (command-parameters . "Returns RECORD's named parameter schemas, or #f for positional commands.")
     (command-result-schema . "Returns RECORD's declared result schema, or unknown.")
     (command-scope . "Returns RECORD's declared target scope, or unknown.")
     (command-effects . "Returns RECORD's declared effects, or unknown.")
@@ -108,7 +108,7 @@
                             (scope 'unknown) (effects 'unknown)
                             (preconditions 'unknown) (completion 'unknown)
                             (retry 'unknown) (examples '()))
-  "Register a command. PARAMETERS is #f for legacy positional commands, or a
+  "Register a command. PARAMETERS is #f for positional commands, or a
 list of named schemas. Each schema has name/type and optional required,
 default, enum, minimum, maximum, min-length, max-length, and description.
 An optional parameter must have a valid default. Typed parameters determine
@@ -389,7 +389,7 @@ and alist (unique symbol keys). Compound types are (enum VALUE ...),
 (define (validate-command-arguments name arguments)
   "Validate a named ARGUMENTS alist and return values in procedure order,
 including defaults. No procedure is called. Failure throws
-command-validation-error with stable CODE and readable DETAILS. Legacy
+command-validation-error with stable CODE and readable DETAILS. Positional
 commands require their declared argument names but cannot validate types."
   (let ((command (command-ref name)))
     (unless command
@@ -449,7 +449,7 @@ commands require their declared argument names but cannot validate types."
 
 (define (describe-action name)
   "Return NAME's command contract or CLI tool entry, or #f if unknown.
-Missing legacy metadata is explicitly unknown; PARAMETERS is #f for legacy
+Undeclared metadata is unknown. PARAMETERS is #f for positional
 commands. EXAMPLES are Scheme call data, never strings to evaluate."
   (let ((command (command-ref name)))
     (if (not command)

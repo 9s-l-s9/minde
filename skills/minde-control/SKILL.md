@@ -14,7 +14,8 @@ Use the `minde` MCP tool for every supported command, including discovery
 and help. Omit the executable and shell quotes. Pass one string per argument,
 e.g. `{"args":["query","windows","--json"]}`. Authorized PNGs arrive inline
 with `call screenshot`, `call send-input!` and `wait`. Use the `mindectl` CLI
-for stdin or streams, or when MCP is absent. Examples use CLI syntax.
+for streams or stdin, including `a11y batch` and `browser batch`, or when MCP
+is absent. Examples use CLI syntax.
 
 ## Orient before acting
 
@@ -29,8 +30,9 @@ mindectl help NAME                # exact Scheme arguments, examples and return 
 ```
 
 Hidden windows have null geometry. Match by title and app ID.
-Use `surfaces ID` to check a single window. Wait for the result.
-Call a bridge only if it reports `ready: true`. Otherwise use a ready interface.
+Use `surfaces ID` to check a single window. Each row has one `command`
+array. Check `ready` and read `reason` when unavailable. The first ready
+method after native has `recommended: true`.
 Check syntax with `mindectl help send-input!` or `mindectl help screenshot`.
 
 ## Choose the highest ready interface
@@ -56,8 +58,8 @@ Check syntax with `mindectl help send-input!` or `mindectl help screenshot`.
    directly from the gridded window screenshot, including after a crop.
 
    Omit `path`. Only new files inside the session screenshot directory are allowed.
-   To save elsewhere, copy the file from the receipt's `value.path` (standalone)
-   or `value.screenshot` (after input) to the requested destination.
+   Copy `value.path` from the applied receipt. To save elsewhere, copy that file
+   to the requested destination.
 
    ```sh
    mindectl call screenshot '((window . ID) (focus . #t) (grid . 100))' --wait --json
@@ -81,6 +83,7 @@ Check syntax with `mindectl help send-input!` or `mindectl help screenshot`.
    axis), e.g. `(scroll 0 3)`, and `(sleep ms)` (0..2000 ms). Prefer `wait-quiet`.
    `(screenshot . focused)` requests a capture of the final focus, including
    an eligible dialog. `(screenshot . #t)` keeps the original target.
+   Use `grid` only when requesting a screenshot.
 
 ## Verify and recover
 

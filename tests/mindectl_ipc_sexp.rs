@@ -102,7 +102,7 @@ fn string_escapes() {
             r#""\u2028\u200d\ufeff\ue000\u3000""#,
         ),
         ("\"\u{e0001}\u{10fffd}\"", r#""\U0e0001\U10fffd""#),
-        ("\"—·…„“😀日本語é'\"", "\"—·…„“😀日本語é'\""),
+        ("\"—¡…„“😀日本語é'\"", "\"—¡…„“😀日本語é'\""),
     ] {
         assert_eq!(rt(text), want, "{text:?}");
     }
@@ -312,11 +312,11 @@ fn json_projection() {
     );
     assert_eq!(
         j(
-            "((status . applied) (value . ((screenshot . \"/tmp/a.png\") (new-windows . #(1 2)) (settled . quiet))))",
+            "((status . applied) (value . ((path . \"/tmp/a.png\") (new-windows . #(1 2)) (settled . quiet))))",
             "action"
         )
         .unwrap(),
-        r#"{"status":"applied","value":{"$scheme":"((screenshot . \"/tmp/a.png\") (new-windows . #(1 2)) (settled . quiet))","screenshot":"/tmp/a.png","new-windows":[1,2],"settled":"quiet"}}"#
+        r#"{"status":"applied","value":{"$scheme":"((path . \"/tmp/a.png\") (new-windows . #(1 2)) (settled . quiet))","path":"/tmp/a.png","new-windows":[1,2],"settled":"quiet"}}"#
     );
     assert_eq!(
         j(
@@ -369,7 +369,7 @@ const NASTY: &[&str] = &[
     "\u{1}",
     "\u{7f}",
     "—",
-    "·",
+    "¡",
     "…",
     "„Zitat“",
     "😀",

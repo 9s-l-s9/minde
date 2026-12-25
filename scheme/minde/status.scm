@@ -379,7 +379,7 @@ When REDACT? is true, window titles and application identifiers are omitted."
    "}"))
 
 (define* (current-state-json #:key (redact? #f))
-  "Returns the current compositor state as one compact schema-v1 JSON object."
+  "Returns the current compositor state as one compact JSON object."
   (let* ((sequence %sequence)
          (generated-at-ms (current-time-milliseconds))
          (runtime (call-runtime-info))
@@ -482,7 +482,7 @@ When REDACT? is true, window titles and application identifiers are omitted."
       (write-status-files!))))
 
 (define (publish-status!)
-  "Atomically publishes status.json and the compatibility text status file.
+  "Atomically publishes status.json and the minde-status text file.
 Unchanged compositor state is not rewritten after a successful publication;
 the sequence advances per change even when several changes coalesce into one
 write. Failed writes remain pending for the next publication, which retries
