@@ -64,12 +64,12 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-export EVAL_AGENT EVAL_MODEL EVAL_THINKING EVAL_SKILL_DIR EVAL_SKILL_ARM MINDE_EVAL_BROWSER_DEBUG
-
 if [ ! -f "$EVAL_SKILL_DIR/SKILL.md" ]; then
     echo "evals/run: missing SKILL.md in --skill-dir: $EVAL_SKILL_DIR" >&2
     exit 2
 fi
+EVAL_SKILL_DIR=$(CDPATH='' cd -P "$EVAL_SKILL_DIR" && pwd)
+export EVAL_AGENT EVAL_MODEL EVAL_THINKING EVAL_SKILL_DIR EVAL_SKILL_ARM MINDE_EVAL_BROWSER_DEBUG
 
 adapter="$REPO_ROOT/evals/adapters/$EVAL_AGENT.sh"
 if [ ! -f "$adapter" ]; then
