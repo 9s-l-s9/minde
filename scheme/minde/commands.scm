@@ -552,7 +552,10 @@ commands. EXAMPLES are Scheme call data, never strings to evaluate."
         "  mindectl surfaces [WINDOW-ID]                 route browser, a11y, or visual per window"
         "  mindectl query windows --json                 list windows (id, title, app-id, geometry)"
         "  mindectl a11y tree WINDOW-ID --interactive    operable GTK/AT-SPI widgets (a11y --help)"
-        "  mindectl browser snapshot WINDOW-ID           browser DOM snapshot when debug bridge is on"
+        "  mindectl browser text WINDOW-ID               read a debug-enabled browser page"
+        "  mindectl browser find WINDOW-ID --selector CSS  locate a unique element (or use --all)"
+        "  mindectl browser click WINDOW-ID --selector CSS"
+        "  mindectl browser fill WINDOW-ID --selector CSS --value TEXT"
         "  mindectl call ACTION '((k . v) ...)' --wait   run a typed control action below"
         "Typed control actions:")
       action-lines

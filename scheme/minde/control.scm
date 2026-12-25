@@ -399,19 +399,57 @@ Null denotes unavailable information. Locking forces content redaction."
   (throw 'control-error code details))
 
 (define (require-window id)
-  (or (window-group id) (fail 'unknown-window `((window . ,id)))))
+  (or (window-group id)
+      (fail 'unknown-window
+            `((window . ,id)
+              (reason . "No current window has this ID.")
+              (hint . "Run mindectl query windows --json for current window IDs.")))))
 
 (define (require-group name)
   (let ((trimmed (string-trim-both name)))
     (or (find (lambda (g) (string=? trimmed (string-trim-both (group-name g)))) (groups))
-        (fail 'unknown-group `((group . ,name))))))
+        (fail 'unknown-group
+              `((group . ,name)
+                (reason . "No current group has this name.")
+                (hint . "Run mindectl query desktop --json and check groups[].name."))))))
 
-(define (screenshot-path-valid? path)
-  (let ((directory (rust-call-if-bound 'wm-screenshot-directory)))
-    (and (string? directory) (string-prefix? "/" directory)
-         (string-prefix? (string-append (string-trim-right directory #\/) "/") path)
-         (not (member ".." (string-split path #\/)))
-         (not (string-index path #\nul)))))
+;; Share the same constraints and diagnostics between preflight and execution.
+;; Only allocate a name during execution. Never retain a rejected path.
+(define (capture-path parameter path generate?)
+  (define (reject reason)
+    (fail 'invalid-path
+          `((parameter . ,parameter) (reason . ,reason)
+            (hint . ,(if (eq? parameter 'path)
+                         "Omit path to auto-name the PNG in the session screenshot directory. Copy value.path from the applied receipt."
+                         "Use (screenshot . #t) or (screenshot . focused) to auto-name the PNG in the session screenshot directory. Copy value.screenshot from the applied receipt.")))))
+  (let ((dir (rust-call-if-bound 'wm-screenshot-directory)))
+    (cond
+     ((not (and (string? dir) (string-prefix? "/" dir)))
+      (reject "The session screenshot directory is unavailable. Check wm-screenshot-directory."))
+     ((not path)
+      (and generate?
+           (begin
+             (set! %screenshot-seq (+ %screenshot-seq 1))
+             (string-append dir "/shot-" %session "-" (number->string %screenshot-seq) ".png"))))
+     ((string-index path #\nul) (reject "A screenshot path cannot contain NUL."))
+     ((member ".." (string-split path #\/)) (reject "A screenshot path cannot contain a .. component."))
+     ((not (string-prefix? (string-append (string-trim-right dir #\/) "/") path))
+      (reject "Use an absolute path below the session screenshot directory (wm-screenshot-directory)."))
+     (else path))))
+
+(define (input-screenshot screenshot generate?)
+  (cond
+   ((not screenshot) #f)
+   ((or (eq? screenshot #t) (eq? screenshot 'focused))
+    (let ((path (capture-path 'screenshot #f generate?)))
+      (if (and path (eq? screenshot 'focused)) (cons 'focused path) path)))
+   ((and (pair? screenshot) (eq? (car screenshot) 'focused) (string? (cdr screenshot)))
+    (cons 'focused (capture-path 'screenshot (cdr screenshot) generate?)))
+   ((string? screenshot) (capture-path 'screenshot screenshot generate?))
+   (else
+    (fail 'invalid-argument
+          '((command . send-input!) (parameter . screenshot)
+            (reason . "screenshot must be #f, #t, focused, a path string, or (focused . path)"))))))
 
 (define (focus-target! id)
   (let ((g (require-window id)))
@@ -455,12 +493,32 @@ Null denotes unavailable information. Locking forces content redaction."
     (fail 'postcondition-failed `((window . ,id))))
   `((window . ,id) (fullscreen . ,enabled)))
 
+(define (require-manual-frame g name head index)
+  (let* ((tree (group-head-tree g head))
+         (count (if tree (length (frame-leaves tree)) 0)))
+    (unless (< index count)
+      (fail 'unknown-frame
+            `((group . ,name) (head . ,head) (frame . ,index) (frame-count . ,count)
+              (reason . ,(if tree "The zero-based frame index is out of range."
+                             "This group has no frame tree on the requested head."))
+              (hint . "Run mindectl query desktop --json and check groups[].frames for head and index."))))
+    (when (dynamic-group? g)
+      (fail 'dynamic-layout
+            `((group . ,name) (head . ,head) (frame . ,index)
+              (reason . "The group tiles automatically. This operation requires a manual group.")
+              (hint . "Run mindectl query desktop --json and choose a group with dynamic=false."))))
+    tree))
+
+(define (require-layout name head layout)
+  (or (layout:layout-spec layout)
+      (fail 'unknown-layout
+            `((group . ,name) (head . ,head) (layout . ,layout)
+              (reason . "No registered layout has this name.")
+              (hint . "Run mindectl query desktop --json and choose a name from layouts.")))))
+
 (define (select-frame! name head index)
   (let* ((g (require-group name))
-         (tree (group-head-tree g head)))
-    (unless (and tree (< index (length (frame-leaves tree))))
-      (fail 'unknown-frame `((group . ,name) (head . ,head) (frame . ,index))))
-    (when (dynamic-group? g) (fail 'dynamic-layout `((group . ,name))))
+         (tree (require-manual-frame g name head index)))
     (switch-to-group! g)
     (focus-head! head)
     (unless (and (eq? g (current-group)) (= head (current-head-id)))
@@ -484,14 +542,10 @@ Null denotes unavailable information. Locking forces content redaction."
     (when (memq name '(switch-group! move-window-to-group! split-frame! apply-layout!))
       (let ((g (require-group group)))
         (when (memq name '(split-frame! apply-layout!))
-          (let ((tree (group-head-tree g (assq-ref arguments 'head)))
-                (index (if (eq? name 'split-frame!) (assq-ref arguments 'frame) 0)))
-            (unless (and tree (< index (length (frame-leaves tree))))
-              (fail 'unknown-frame))
-            (when (dynamic-group? g) (fail 'dynamic-layout))))))
-    (when (and (eq? name 'apply-layout!)
-               (not (layout:layout-spec (assq-ref arguments 'layout))))
-      (fail 'unknown-layout))
+          (require-manual-frame g group (assq-ref arguments 'head)
+                                (if (eq? name 'split-frame!) (assq-ref arguments 'frame) 0)))))
+    (when (eq? name 'apply-layout!)
+      (require-layout group (assq-ref arguments 'head) (assq-ref arguments 'layout)))
     (when (eq? name 'arrange-pair!)
       (let ((reason (pair-target-unavailable-reason
                      group
@@ -507,13 +561,9 @@ Null denotes unavailable information. Locking forces content redaction."
             (zoom (assq-ref arguments 'zoom)))
         (when (and focus? (rust-call-if-bound 'wm-session-locked?))
           (fail 'locked))
-        (if path
-            (begin
-              (unless (screenshot-path-valid? path) (fail 'invalid-path))
-              (when (false-if-exception (lstat path))
-                (fail 'destination-exists `((path . ,path)))))
-            (unless (string? (rust-call-if-bound 'wm-screenshot-directory))
-              (fail 'invalid-path)))
+        (capture-path 'path path #f)
+        (when (and path (false-if-exception (lstat path)))
+          (fail 'destination-exists `((path . ,path))))
         (when grid (parse-grid-step grid))
         (when rect
           (validate-crop-rect rect)
@@ -546,22 +596,7 @@ Null denotes unavailable information. Locking forces content redaction."
              (screenshot (assq-ref arguments 'screenshot))
              (grid (assq-ref arguments 'grid))
              (step-grid (and grid (parse-grid-step grid 'send-input!)))
-             (explicit-shot
-              (cond
-               ((not screenshot) #f)
-               ((or (eq? screenshot #t) (eq? screenshot 'focused))
-                (unless (string? (rust-call-if-bound 'wm-screenshot-directory))
-                  (fail 'invalid-path))
-                #f)
-               ((and (pair? screenshot) (eq? (car screenshot) 'focused) (string? (cdr screenshot)))
-                (unless (screenshot-path-valid? (cdr screenshot)) (fail 'invalid-path))
-                screenshot)
-               ((string? screenshot)
-                (unless (screenshot-path-valid? screenshot) (fail 'invalid-path))
-                screenshot)
-               (else
-                (fail 'invalid-argument
-                      '((command . send-input!) (reason . type-or-constraint) (parameter . screenshot))))))
+             (explicit-shot (input-screenshot screenshot #f))
              (wait-quiet-ms (parse-wait-quiet (assq-ref arguments 'wait-quiet))))
         (let loop ((rest steps) (idx 0))
           (unless (null? rest)
@@ -625,7 +660,7 @@ Null denotes unavailable information. Locking forces content redaction."
     `((group . ,(group-name g)) (head . ,head) (frame-count . ,(+ before 1)))))
 
 (define (layout-target! name head layout)
-  (unless (layout:layout-spec layout) (fail 'unknown-layout `((layout . ,layout))))
+  (require-layout name head layout)
   (select-frame! name head 0)
   (let ((wanted (layout:layout-spec layout)) (g (current-group)))
     (layout:apply-layout! layout)
@@ -661,20 +696,33 @@ Null denotes unavailable information. Locking forces content redaction."
    ((not (pair-eligible? left right #t)) 'window-not-eligible)
    (else #f)))
 
-(define (selected-width-plan name head index width)
-  (and (eq? (require-group name) (current-group)) (eqv? head (current-head-id))
-       (not (or (fullscreen-window) (dynamic-group?) (group-float? (current-group))))
-       (current-tree)
-       (eqv? index (list-index (lambda (f) (eq? f (current-frame)))
-                               (frame-leaves (current-tree))))
-       (eqv? (focused-window-id) (frame-current-window (current-frame)))
-       ((@@ (minde compositor frames) frame-width-plan) width)))
+;; Voice commands probe for a possible step and depend on #f at the limit.
+;; The typed action can report the same refusal with its target and cause.
+(define* (selected-width-plan name head index width #:optional (unavailable (lambda (_) #f)))
+  (cond
+   ((not (eq? (require-group name) (current-group))) (unavailable 'inactive-group))
+   ((not (eqv? head (current-head-id))) (unavailable 'wrong-head))
+   ((fullscreen-window) (unavailable 'fullscreen-active))
+   ((dynamic-group?) (unavailable 'dynamic-group))
+   ((group-float? (current-group)) (unavailable 'floating-group))
+   ((not (current-tree)) (unavailable 'missing-frame-tree))
+   ((not (eqv? index (list-index (lambda (f) (eq? f (current-frame)))
+                                 (frame-leaves (current-tree)))))
+    (unavailable 'frame-not-selected))
+   ((not (eqv? (focused-window-id) (frame-current-window (current-frame))))
+    (unavailable 'window-not-focused))
+   (else (or ((@@ (minde compositor frames) frame-width-plan) width)
+             (unavailable 'width-unavailable)))))
 
 (define (resize-width-target! name head index width)
-  (let* ((group (current-group)) (frame (current-frame)) (before (frame-w frame))
-         (window (focused-window-id))
-         (plan (selected-width-plan name head index width)))
-    (unless plan (fail 'target-unavailable))
+  (define (unavailable reason)
+    (fail 'target-unavailable
+          `((group . ,name) (head . ,head) (frame . ,index) (width . ,width)
+            (reason . ,reason)
+            (hint . "Check the focused manual frame with mindectl query desktop --json. A horizontal split and a feasible width change of 1..32 pixels are required."))))
+  (let* ((plan (selected-width-plan name head index width unavailable))
+         (group (current-group)) (frame (current-frame)) (before (frame-w frame))
+         (window (focused-window-id)))
     ((cdr plan))
     (unless (and (eq? group (current-group)) (= head (current-head-id))
                  (eq? frame (current-frame)) (eqv? window (focused-window-id))
@@ -707,20 +755,14 @@ Null denotes unavailable information. Locking forces content redaction."
     (fail 'request-rejected `((window . ,id))))
   `((window . ,id) (completion . window-disappeared)))
 
-(define (next-screenshot-path)
-  (let ((dir (rust-call-if-bound 'wm-screenshot-directory)))
-    (unless (and (string? dir) (not (string-null? dir)))
-      (fail 'invalid-path))
-    (set! %screenshot-seq (+ %screenshot-seq 1))
-    (string-append dir "/shot-" %session "-" (number->string %screenshot-seq) ".png")))
-
 (define* (parse-grid-step grid #:optional (command 'screenshot))
   (cond
    ((not grid) #f)
    ((eq? grid #t) 100)
    ((and (exact-integer? grid) (<= 25 grid 400)) grid)
    (else (fail 'invalid-argument
-               `((command . ,command) (reason . type-or-constraint) (parameter . grid))))))
+               `((command . ,command) (parameter . grid)
+                 (reason . "grid must be #f, #t (100 px), or an integer 25..400"))))))
 
 (define (parse-wait-quiet value)
   (cond
@@ -739,7 +781,7 @@ Null denotes unavailable information. Locking forces content redaction."
                (<= (list-ref rect 0) 32768) (<= (list-ref rect 1) 32768)
                (<= (list-ref rect 2) 8192) (<= (list-ref rect 3) 8192))
     (fail 'invalid-argument
-          '((command . screenshot) (reason . "rect must be (x y w h) with x,y>=0 and w,h>=1")
+          '((command . screenshot) (reason . "rect must be (x y w h) with integer origin x,y in 0..32768 and size w,h in 1..8192")
             (parameter . rect)))))
 
 (define (fail-invalid-step reply)
@@ -793,13 +835,26 @@ Null denotes unavailable information. Locking forces content redaction."
 
 (define %locked-redacted-fields
   '(window focused-window new-windows closed-windows title-changed
-    captured-window pointer-shape text-input))
+    captured-window pointer-shape text-input path screenshot
+    group head frame frame-count layout width before left right))
 
 (define (redact-locked-alist alist)
+  (define (omit fields keys)
+    (remove (lambda (field) (and (pair? field) (memq (car field) keys))) fields))
   (if (and (pair? alist) (list? alist))
-      (filter (lambda (entry)
-                (not (and (pair? entry) (memq (car entry) %locked-redacted-fields))))
-              alist)
+      (map (match-lambda
+             ;; A typed windows or desktop-snapshot receipt may predate the
+             ;; lock. Keep its original facts, with the same omissions as a
+             ;; live locked query. Do not edit the cached receipt in place.
+             (('windows . (? vector? windows))
+              (cons 'windows
+                    (vector-map (lambda (w)
+                                  (if (list? w) (omit w '(title app-id)) w))
+                                windows)))
+             (('redacted . #f)
+              (cons 'redacted (and (every pair? alist) (vector? (assq-ref alist 'windows)))))
+             (entry entry))
+           (omit alist %locked-redacted-fields))
       alist))
 
 (define (redact-locked-receipt receipt)
@@ -824,23 +879,8 @@ Null denotes unavailable information. Locking forces content redaction."
     (fail 'locked))
   (let* ((step-grid (parse-grid-step grid 'send-input!))
          (wait-quiet-ms (parse-wait-quiet wait-quiet))
-         (capture-focused? (or (eq? screenshot 'focused)
-                               (and (pair? screenshot) (eq? (car screenshot) 'focused))))
-         (resolved-shot
-          (cond
-           ((not screenshot) #f)
-           ((or (eq? screenshot #t) (eq? screenshot 'focused)) (next-screenshot-path))
-           ((and (pair? screenshot) (eq? (car screenshot) 'focused) (string? (cdr screenshot)))
-            (unless (screenshot-path-valid? (cdr screenshot))
-              (fail 'invalid-path `((path . ,(cdr screenshot)))))
-            (cdr screenshot))
-           ((string? screenshot)
-            (unless (screenshot-path-valid? screenshot)
-              (fail 'invalid-path `((path . ,screenshot))))
-            screenshot)
-           (else
-            (fail 'invalid-argument
-                  '((command . send-input!) (reason . type-or-constraint) (parameter . screenshot)))))))
+         (shot-arg (input-screenshot screenshot #t))
+         (resolved-shot (if (pair? shot-arg) (cdr shot-arg) shot-arg)))
     (require-window window)
     (when (and focus? (not (eqv? window (focused-window-id))))
       (focus-target! window))
@@ -855,10 +895,6 @@ Null denotes unavailable information. Locking forces content redaction."
               (hint . "Window has no visible geometry; focus it first with focus-window!."))))
     (let* ((before-ids (all-window-ids))
            (before-title-hash (window-title-digest window))
-           (shot-arg (and resolved-shot
-                          (if capture-focused?
-                              (cons 'focused resolved-shot)
-                              resolved-shot)))
            (result
             (cond
              ((> wait-quiet-ms 0)
@@ -894,12 +930,7 @@ Null denotes unavailable information. Locking forces content redaction."
   (let* ((step (parse-grid-step grid))
          (_ (when rect (validate-crop-rect rect)))
          (checked? (rust-bound? 'wm-screenshot-checked))
-         (resolved (if path
-                       (begin
-                         (unless (screenshot-path-valid? path)
-                           (fail 'invalid-path `((path . ,path))))
-                         path)
-                       (next-screenshot-path))))
+         (resolved (capture-path 'path path #t)))
     (when (and (not checked?) (or rect (> zoom 1) step))
       (fail 'unsupported-context
             '((reason . "grid, rect and zoom require wm-screenshot-checked"))))
@@ -1019,7 +1050,7 @@ Loading this module has no compositor side effects; call after legacy setup."
                   '((name . grid) (type . any) (default . #f))
                   '((name . wait-quiet) (type . any) (default . #f)))
             'window '(input focus file) 'automation
-            "Run paced window-relative input steps ((move x y), (click [x y [btn [count]]]), (double-click x y), (right-click x y), (drag x1 y1 x2 y2 [steps]), (key \"ctrl+a\"), (type \"text\" [delay]), (replace \"text\" [delay]), (paste), (scroll [x y] dx dy) where dx/dy are wheel notches -100..100, (sleep ms)) on WINDOW, settle (set wait-quiet to #t for 2500 ms or integer 150..5000 ms to wait adaptively until repaints/dialogs go quiet for settle-ms clamped to 80..1000 ms instead of guessing sleeps), and optionally capture a trailing PNG (screenshot #t for target window, focused for whichever window holds focus after settle such as a newly opened dialog, or a path; grid #t or 25..400). Settled receipts report focused-window, new-windows, closed-windows, title-changed, and (with wait-quiet) settled and visual-changed. Observe completion with --wait or action-status."
+            "Run 1..64 paced input steps relative to WINDOW. Steps include (move x y), (click [x y [btn [count]]]), (double-click x y), (right-click x y), (drag x1 y1 x2 y2 [steps]), (key \"ctrl+a\"), (type \"text\" [delay]), (replace \"text\" [delay]), (paste), (scroll [x y] dx dy) with -100..100 wheel notches per axis, and (sleep 0..2000) (max 10000 ms total). Set wait-quiet to #t (2500 ms) or 150..5000 ms to wait for repaints to stop for settle-ms (clamped to 80..1000 ms). For a trailing PNG of the target, set screenshot to #t or a path string. Use focused or (focused . path) to capture the window focused after settling. It must be the target, an eligible same-app window or a parent/child dialog. Grid accepts #t or 25..400. Settled receipts report focused-window, new-windows, closed-windows, title-changed, and (with wait-quiet) settled and visual-changed. Observe completion with --wait or action-status."
             '(perform-action! 'send-input!
                '((window . 0)
                  (focus . #t)
@@ -1105,6 +1136,26 @@ they cannot execute again. Allocate before transmitting a retryable action."
     (lambda (_ code . details)
       (error-result id code 'result-encoding details))))
 
+(define (input-failure-details meta)
+  ;; Take each field once. Duplicate names make control-json fall back to
+  ;; raw Scheme for the entire details alist. Hints contain no session data.
+  (let* ((fields
+          (filter-map (lambda (key)
+                        (find (lambda (entry) (and (pair? entry) (eq? key (car entry))))
+                              (or meta '())))
+                      '(phase reason completed-steps)))
+         (reason (assq-ref fields 'reason))
+         (hint
+          (cond
+           ((eq? (assq-ref fields 'phase) 'capture)
+            "Input steps already completed. Check focus and capture separately without replaying input.")
+           ((eq? reason 'popup-grab)
+            "An active popup or menu grab blocked input. Inspect the active popup or use a11y or keyboard navigation.")
+           ((eq? reason 'focus-changed)
+            "Focus moved during input. Check completed-steps and focused-window before sending only the remaining steps.")
+           (else #f))))
+    (if hint (append fields `((hint . ,hint))) fields)))
+
 (define (observed-action-status id session)
   (let* ((n (receipt-number id)) (entry (and n (hash-ref %receipts n))))
     (cond
@@ -1157,13 +1208,8 @@ they cannot execute again. Allocate before transmitting a retryable action."
                      (vector-set! entry 3 #f)
                      (let* ((settle-out (and (pair? (cddr state)) (pair? (cdddr state)) (symbol? (cadddr state)) (cadddr state)))
                             (meta (and (>= (length state) 5) (list? (list-ref state 4)) (list-ref state 4)))
-                            (meta-diag
-                             (if meta
-                                 (filter (lambda (p) (and (pair? p) (memq (car p) '(phase reason completed-steps))))
-                                         meta)
-                                 '()))
                             (extra (if (eq? (car state) 'input-sequence)
-                                       (append meta-diag
+                                       (append (input-failure-details meta)
                                                (if settle-out
                                                    `((settled . ,settle-out)
                                                      (visual-changed . ,(not (eq? settle-out 'no-change))))
@@ -1364,7 +1410,7 @@ This procedure never waits or silently retries."
                 (vector-set! entry 2 (and pending? completion))
                 (vector-set! entry 3 (and pending? %pending-input-context))
                 (set! %pending-input-context #f)
-                (copy-datum response)))))))
+                (copy-datum (redact-locked-receipt response))))))))
       (lambda (key . args)
         (let* ((known? (and (memq key '(control-error command-validation-error ipc-data-error))
                             (pair? args)))
@@ -1376,7 +1422,7 @@ This procedure never waits or silently retries."
           (when (and entry reserved?)
             (vector-set! entry 1 response)
             (vector-set! entry 2 #f))
-          (if (and entry reserved?) (copy-datum response) response))))))
+          (copy-datum (redact-locked-receipt response)))))))
 
 (define %event-cache-slots 2048)
 ;; A character takes at most four UTF-8 bytes. Limit each entry to 2 KiB of

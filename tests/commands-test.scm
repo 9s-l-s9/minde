@@ -217,6 +217,9 @@
        (let ((text (help)))
          (and (string? text)
               (string-contains text "mindectl surfaces")
+              (not (string-contains text "browser snapshot"))
+              (every (lambda (op) (string-contains text (string-append "mindectl browser " op)))
+                     '("text" "find" "click" "fill"))
               (string-contains text "typed!")
               (string-contains text "integer>=1"))))
 
