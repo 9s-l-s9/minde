@@ -130,6 +130,9 @@ impl State {
                 "/selection",
                 "/value",
             ],
+            "/panel" if self.case.starts_with("labelled-by") => {
+                &["/label-name", "/label-ctrl", "/entry", "/ok"]
+            }
             "/panel" => &["/entry", "/ok"],
             _ => &[],
         };
@@ -162,6 +165,9 @@ impl State {
             "/layer" => "Layer",
             "/img-transform" | "/lay-transform" => "Transform",
             "/img-flip" | "/lay-flip" => "Flip Vertically",
+            "/label-name" => "Filename",
+            "/label-ctrl" => "Wrong Controller",
+            "/entry" if self.case.starts_with("labelled-by") => "",
             "/entry" if self.case == "size" => return "é".repeat(1_450_000),
             "/entry" if !cache && (self.renamed || self.case == "stale-name") => "Edited",
             "/entry" => "Übersicht",
@@ -272,6 +278,18 @@ impl State {
                     {
                         s("Other")
                     }
+                    "Name"
+                        if self.case == "labelled-by-stale"
+                            && path == "/label-name"
+                            && self
+                                .calls
+                                .iter()
+                                .filter(|(p, m)| p == "/label-name" && m == "Get")
+                                .count()
+                                >= 2 =>
+                    {
+                        s("Changed")
+                    }
                     "Name" => {
                         if self.case == "lock-on-ambiguous" && path == "/lay-flip" {
                             self.locked = true;
@@ -292,6 +310,28 @@ impl State {
                 assert_eq!(args, [V::I32(0), V::I32(4096)]);
                 s("visible")
             }
+            "GetRelationSet" if self.case.starts_with("labelled-by") && path == "/entry" => {
+                // Include CONTROLLED_BY (4), a foreign-bus LABELLED_BY (2), and a same-bus
+                // LABELLED_BY (2) so only the same-bus LABELLED_BY target resolves.
+                array(
+                    "(ua(so))",
+                    [
+                        V::Struct(vec![V::U32(4), array("(so)", [object("/label-ctrl")])]),
+                        V::Struct(vec![
+                            V::U32(2),
+                            array(
+                                "(so)",
+                                [
+                                    V::Struct(vec![s(":1.99"), V::Path("/foreign".into())]),
+                                    object("/label-name"),
+                                ],
+                            ),
+                        ]),
+                    ],
+                )
+            }
+            "GetRelationSet" => array("(ua(so))", []),
+            "GetState" if self.case.starts_with("labelled-by") => words(OPERABLE),
             "GetState" if self.case.starts_with("interactive") => words(interactive_states(path)),
             "GetInterfaces" if self.case.starts_with("interactive") => interactive_interfaces(path),
             "GetState" if self.case == "inspect" => array("u", [V::U32(1 << 8), V::U32(1 << 11)]),
@@ -1631,4 +1671,82 @@ fn wave4_a11y_json_flag_set_text_error_empty_title_role_mismatch_and_bounds() {
         "{mismatch}"
     );
     assert!(mismatch.contains(r#"as role [\"menu\"]"#), "{mismatch}");
+}
+
+#[test]
+fn wave6_a11y_labelled_by_resolves_unnamed_input_and_ignores_controlled_by() {
+    let f = Fixture::new("labelled-by");
+
+    // tree --interactive --bounds exposes the same-bus LABELLED_BY (2) target
+    // while ignoring CONTROLLED_BY (4) and foreign-bus targets.
+    let tree_out = status(f.call(&["tree", "42", "--interactive", "--bounds"], ""), 0);
+    assert!(
+        tree_out.contains(r#""role": "text", "name": "", "label": "Filename""#),
+        "{tree_out}"
+    );
+    assert!(
+        !tree_out.contains(r#""label": "Wrong Controller""#),
+        "{tree_out}"
+    );
+
+    // CONTROLLED_BY (4) must never match --name.
+    err(
+        &f,
+        &["find", "42", "--role", "text", "--name", "Wrong Controller"],
+        "not-found",
+    );
+
+    // Same-bus LABELLED_BY (2) resolves both find and set-text on the unnamed input.
+    let found = status(
+        f.call(&["find", "42", "--role", "text", "--name", "Filename"], ""),
+        0,
+    );
+    assert!(found.contains(r#""ok": true"#), "{found}");
+
+    let set = status(
+        f.call(
+            &[
+                "set-text",
+                "42",
+                "--role",
+                "text",
+                "--name",
+                "Filename",
+                "--value",
+                "renamed.png",
+            ],
+            "",
+        ),
+        0,
+    );
+    assert!(set.contains(r#""ok": true"#), "{set}");
+    assert!(
+        f.state
+            .lock()
+            .unwrap()
+            .mutations
+            .iter()
+            .any(|m| m.starts_with("SetTextContents /entry")),
+        "expected SetTextContents on /entry: {:?}",
+        f.state.lock().unwrap().mutations
+    );
+
+    // If the live LABELLED_BY target changes before mutation, set-text must
+    // refuse and leave the widget untouched.
+    let stale = Fixture::new("labelled-by-stale");
+    err(
+        &stale,
+        &[
+            "set-text",
+            "42",
+            "--role",
+            "text",
+            "--name",
+            "Filename",
+            "--value",
+            "should-not-write",
+        ],
+        "not-found",
+    );
+    assert!(stale.state.lock().unwrap().mutations.is_empty());
 }
