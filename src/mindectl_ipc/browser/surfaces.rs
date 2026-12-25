@@ -2,7 +2,6 @@
 use super::{
     Failure, Result,
     json::{Json, obj},
-    ws,
 };
 use crate::{paths, transport};
 use std::ffi::{CString, OsStr, OsString};
@@ -180,8 +179,7 @@ fn native(dir: &Path, socket: &Path) -> (bool, Vec<OsString>) {
     ]);
     (ready, ctl)
 }
-// P1 accepts the standalone target form through a11y::run. Keep the
-// explicit socket even for non-default compositor instances.
+// Probe the same compositor instance as the returned commands.
 fn probe_tree(wid: &str, socket: &Path) -> bool {
     let args: [OsString; 7] = [
         "tree".into(),
@@ -197,11 +195,12 @@ fn probe_tree(wid: &str, socket: &Path) -> bool {
 pub fn rows(wid: &str, socket: &Path, probe: &Json) -> Result<Json> {
     let dir = siblings();
     let (ready, ctl) = native(&dir, socket);
-    let eval = |expr: String| {
-        let mut c = ctl.clone();
-        c.extend(["eval".into(), expr.into(), "--json".into()]);
-        c
-    };
+    let mut geometry = ctl.clone();
+    geometry.extend([
+        "eval".into(),
+        format!("(wm-window-geometry {wid})").into(),
+        "--json".into(),
+    ]);
     let helper = |name: &str, op: &str| {
         vec![
             dir.join(name).into_os_string(),
@@ -215,52 +214,32 @@ pub fn rows(wid: &str, socket: &Path, probe: &Json) -> Result<Json> {
     let argv = |cmd: Vec<OsString>| {
         Json::Array(cmd.iter().map(|arg| Json::from(arg.as_os_str())).collect())
     };
-    let row = |name: &str, ready: bool, cmd: Vec<OsString>| obj!("name" => name, "ready" => ready, "command" => argv(cmd));
-    let mut rows = vec![row(
-        "native",
-        ready,
-        eval(format!("(wm-window-geometry {wid})")),
-    )];
-    if let Some(name) = probe.get("protocol").and_then(|v| v.string().ok()) {
-        let available = probe.get("ready") == Some(&Json::Bool(true));
-        let mut protocol = row(name, available, helper("minde-browser", "tabs"));
-        if !available {
-            protocol.set(
-                "reason",
-                probe
-                    .get("reason")
-                    .cloned()
-                    .unwrap_or_else(|| "debug-unavailable".into()),
-            )?;
+    let row = |name: &str, ready: bool, cmd: Vec<OsString>, reason: &str| -> Result<Json> {
+        let mut row = obj!("name" => name, "ready" => ready, "command" => argv(cmd));
+        if !ready {
+            row.set("reason", reason.into())?;
         }
-        rows.push(protocol);
+        Ok(row)
+    };
+    let unavailable = "control-client-unavailable";
+    let mut rows = vec![row("native", ready, geometry, unavailable)?];
+    if let Some(name) = probe.get("protocol").and_then(|v| v.string().ok()) {
+        rows.push(row(
+            name,
+            probe.get("ready") == Some(&Json::Bool(true)),
+            helper("minde-browser", "tabs"),
+            probe
+                .get("reason")
+                .and_then(|v| v.string().ok())
+                .unwrap_or("debug-unavailable"),
+        )?);
     }
-    let available = probe_tree(wid, socket);
-    let mut tree = row("a11y", available, helper("minde-a11y", "tree"));
-    if !available {
-        tree.set("reason", "no-a11y-tree".into())?;
-    }
-    rows.push(tree);
-    let token: String = ws::random::<6>()?
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let mut visual = row(
-        "visual",
-        ready,
-        eval(format!(
-            "(and (not (wm-session-locked?)) (wm-screenshot (string-append (wm-screenshot-directory) \"/window-{wid}-{token}.png\") {wid}))"
-        )),
-    );
-    if let Json::Object(ref mut fields) = visual {
-        fields.push((
-            "tip".into(),
-            format!(
-                "For gridded capture (or zoomed crop with rect/zoom) and batched window-relative input without manual sleeps, use: mindectl call screenshot '((window . {wid}) (grid . #t))' --wait and mindectl call send-input! '((window . {wid}) (focus . #t) (steps . ((click X Y) (replace \"...\") (key \"Return\"))) (wait-quiet . #t) (screenshot . focused) (grid . #t))' --wait (wait-quiet waits for repaints/dialogs to settle; screenshot focused captures newly opened dialogs and reports focused-window/new-windows/visual-changed)"
-            )
-            .into(),
-        ));
-    }
+    rows.push(row(
+        "a11y",
+        probe_tree(wid, socket),
+        helper("minde-a11y", "tree"),
+        "no-a11y-tree",
+    )?);
     let mut capture = ctl;
     capture.extend([
         "call".into(),
@@ -269,9 +248,9 @@ pub fn rows(wid: &str, socket: &Path, probe: &Json) -> Result<Json> {
         "--wait".into(),
         "--json".into(),
     ]);
-    visual.set("typed_command", argv(capture))?;
+    let mut visual = row("visual", ready, capture, unavailable)?;
+    visual.set("tip", "Use send-input! for window-relative steps. Add (wait-quiet . #t) (screenshot . focused) (grid . #t) to capture the focused window after it settles.".into())?;
     rows.push(visual);
-    // The existing row order is also the preference order after native.
     if let Some(best) = rows
         .iter_mut()
         .skip(1)

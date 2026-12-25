@@ -1077,16 +1077,26 @@ fn ordered_surfaces_with_commands() {
     let rows = result.array().unwrap();
     assert_eq!(field(&rows[1], "ready"), &true.into());
     for row in rows {
-        assert!(matches!(field(row, "ready"), Json::Bool(_)));
+        assert_eq!(
+            row.get("reason").is_some(),
+            field(row, "ready") == &Json::Bool(false)
+        );
+        let Json::Object(fields) = row else {
+            panic!("expected surface object")
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(_, v)| matches!(v, Json::Array(_)))
+                .count(),
+            1
+        );
         let cmd = field(row, "command").array().unwrap();
         assert!(cmd.iter().all(|v| v.string().is_ok()));
         assert!(cmd.contains(&f.ipc.display().to_string().into()))
     }
-    assert!(
-        field(&rows[3], "command")
-            .compact()
-            .contains("wm-screenshot")
-    );
+    let visual = field(&rows[3], "command").array().unwrap();
+    assert_eq!(visual[visual.len() - 4], "screenshot".into());
     let tip = string(&rows[3], "tip");
     assert!(tip.contains("send-input!") && tip.contains("(grid . #t)"));
 }
@@ -1123,10 +1133,10 @@ fn surfaces_recommend_the_first_ready_helper_and_preserve_capture_target() {
             }
             assert_eq!(field(&rows[2], "ready"), &false.into());
             assert_eq!(string(&rows[2], "reason"), "no-a11y-tree");
-            let legacy = field(&rows[3], "command").array().unwrap();
-            let typed = field(&rows[3], "typed_command").array().unwrap();
-            let (prefix, call) = typed.split_at(typed.len() - 5);
-            assert_eq!(prefix, &legacy[..legacy.len() - 3]);
+            let native = field(&rows[0], "command").array().unwrap();
+            let visual = field(&rows[3], "command").array().unwrap();
+            let (prefix, call) = visual.split_at(visual.len() - 5);
+            assert_eq!(prefix, &native[..native.len() - 3]);
             if available {
                 assert_eq!(prefix.last(), Some(&f.ipc.display().to_string().into()));
             } else {

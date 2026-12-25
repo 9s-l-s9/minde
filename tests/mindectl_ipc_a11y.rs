@@ -729,7 +729,13 @@ fn surfaces_recommend_a_ready_tree_before_visual_capture() {
         "{result}"
     );
     let (_, helpers) = result.split_once(r#""name":"a11y""#).unwrap();
-    let (a11y, _) = helpers.split_once(r#""name":"visual""#).unwrap();
+    let (a11y, visual) = helpers.split_once(r#""name":"visual""#).unwrap();
+    assert!(
+        visual.contains(
+            r#""call","screenshot","((window.42)(focus.#t)(grid.100))","--wait","--json"]"#
+        ),
+        "{visual}"
+    );
     assert!(
         a11y.contains(r#""ready":true"#) && a11y.contains(r#""recommended":true"#),
         "{result}"
