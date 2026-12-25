@@ -112,11 +112,12 @@ jq -cs \
     --argjson exit_code "$exit_code" \
     --argjson timed_out "$timed_out" \
     '
+    def turn_msgs:
+      [ .[] | select(.type == "turn_end" and (.message.role? == "assistant")) | .message ];
+    def fallback_msgs:
+      [ .[] | select(.type == "message_end" and (.message.role? == "assistant")) | .message ];
     def assistant_msgs:
-      [ .[]
-        | if .type == "message_end" and (.message.role? == "assistant") then .message
-          elif .type == "turn_end" and (.message.role? == "assistant") then .message
-          else empty end ];
+      if (turn_msgs | length) > 0 then turn_msgs else fallback_msgs end;
     def tool_starts:
       [ .[] | select(.type == "tool_execution_start") ];
     def bash_cmds:
