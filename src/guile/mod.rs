@@ -2023,9 +2023,59 @@ unsafe extern "C" fn wm_automation_status(token: Scm) -> Scm {
     let Some(result) = crate::automation_dnd::automation_results().get(token as u64) else {
         return from_bool(false);
     };
+    let locked = SESSION_LOCKED.load(Ordering::SeqCst);
+    let captured_window = (!locked).then_some(result.captured_window).flatten();
+    let pointer_shape = (!locked).then_some(result.meta.pointer_shape).flatten();
+    let text_input = (!locked).then_some(result.meta.text_input).flatten();
+    // Build the metadata alist directly onto a stack-rooted accumulator
+    // (reverse order) so every freshly consed pair stays reachable to bdw-gc.
+    let mut meta_alist = ffi::SCM_EOL;
+    if let Some(ti) = text_input {
+        let pair = unsafe { ffi::scm_cons(from_symbol("text-input"), from_symbol(ti)) };
+        meta_alist = unsafe { ffi::scm_cons(pair, meta_alist) };
+    }
+    if let Some(shape) = pointer_shape {
+        let pair = unsafe { ffi::scm_cons(from_symbol("pointer-shape"), from_symbol(shape)) };
+        meta_alist = unsafe { ffi::scm_cons(pair, meta_alist) };
+    }
+    if let Some(completed_steps) = result.meta.completed_steps {
+        let pair = unsafe {
+            ffi::scm_cons(
+                from_symbol("completed-steps"),
+                from_i64(i64::from(completed_steps)),
+            )
+        };
+        meta_alist = unsafe { ffi::scm_cons(pair, meta_alist) };
+    }
+    if let Some(reason) = result.meta.reason {
+        let pair = unsafe {
+            ffi::scm_cons(
+                from_symbol("reason"),
+                from_symbol(crate::automation_dnd::failure_reason_name(reason)),
+            )
+        };
+        meta_alist = unsafe { ffi::scm_cons(pair, meta_alist) };
+    }
+    if let Some(phase) = result.meta.phase {
+        let pair = unsafe {
+            ffi::scm_cons(
+                from_symbol("phase"),
+                from_symbol(crate::automation_dnd::phase_name(phase)),
+            )
+        };
+        meta_alist = unsafe { ffi::scm_cons(pair, meta_alist) };
+    }
     let op = from_symbol(crate::automation_dnd::operation_name(result.operation));
     let status = from_symbol(crate::automation_dnd::status_name(result.status));
-    match (result.captured_window, result.settle) {
+    if meta_alist != ffi::SCM_EOL {
+        let cap = captured_window.map_or_else(|| from_bool(false), |wid| from_i64(wid as i64));
+        let settle = result.settle.map_or_else(
+            || from_bool(false),
+            |s| from_symbol(crate::automation_dnd::settle_name(s)),
+        );
+        return scm_list(&[op, status, cap, settle, meta_alist]);
+    }
+    match (captured_window, result.settle) {
         (Some(wid), Some(settle)) => scm_list(&[
             op,
             status,

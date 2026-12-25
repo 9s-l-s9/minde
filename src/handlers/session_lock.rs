@@ -129,6 +129,7 @@ impl SessionLockHandler for MindeState {
         self.enforce_lock_focus();
         self.caret_leave(false);
         self.set_text_input_focus(None);
+        self.active_popup_grab = None;
         self.update_keyboard_shortcuts_inhibitors(None);
         self.clear_pointer_focus();
         // Clear focus/grabs first, then release held input without delivering

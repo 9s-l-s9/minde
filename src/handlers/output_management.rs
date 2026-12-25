@@ -1445,6 +1445,7 @@ mod tests {
                     operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     captured_window: None,
                     settle: None,
+                    meta: Default::default(),
                     grid_step: None,
                     grid_origin: (0, 0),
                     zoom: 1,

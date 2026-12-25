@@ -1210,12 +1210,60 @@
   (let* ((nc-call (act 'send-input!
                        '((window . 71) (focus . #t) (steps . ((click 10 20))) (wait-quiet . 800))))
          (tok (assq-ref (assq-ref nc-call 'value) 'token)))
-    (hash-set! %automation tok '(input-sequence done #f no-change))
+    (hash-set! %automation tok '(input-sequence done #f no-change
+                                  ((completed-steps . 1) (pointer-shape . text) (text-input . enabled))))
     (let* ((done (action-status (assq-ref nc-call 'request-id)))
            (val (assq-ref done 'value)))
       (check "send-input! wait-quiet reports settled=no-change and visual-changed=#f"
              (list (status done) (assq-ref val 'settled) (assq-ref val 'visual-changed))
-             '(applied no-change #f)))))
+             '(applied no-change #f))
+      (check "send-input! settled receipt propagates pointer-shape and text-input hints"
+             (list (assq-ref val 'pointer-shape) (assq-ref val 'text-input))
+             '(text enabled))))
+  (let* ((cap-fail (act 'send-input!
+                        '((window . 71) (focus . #t)
+                          (steps . ((click 10 20) (key "Return")))
+                          (wait-quiet . #t) (screenshot . focused))))
+         (tok (assq-ref (assq-ref cap-fail 'value) 'token)))
+    (hash-set! %automation tok '(input-sequence failed #f quiet
+                                  ((phase . capture) (reason . capture-failed) (completed-steps . 2))))
+    (let* ((failed (action-status (assq-ref cap-fail 'request-id)))
+           (det (details failed)))
+      (check "send-input! capture failure reports phase, reason, completed-steps, and settled"
+             (list (code failed) (assq-ref det 'phase) (assq-ref det 'reason)
+                   (assq-ref det 'completed-steps) (assq-ref det 'settled)
+                   (assq-ref det 'screenshot) (assq-ref det 'captured-window))
+             '(operation-failed capture capture-failed 2 quiet #f #f))))
+  (let* ((grab-fail (act 'send-input!
+                         '((window . 71) (focus . #t) (steps . ((click 10 20))))))
+         (tok (assq-ref (assq-ref grab-fail 'value) 'token)))
+    (hash-set! %automation tok '(input-sequence cancelled #f #f
+                                  ((phase . input) (reason . popup-grab) (completed-steps . 0))))
+    (let* ((failed (action-status (assq-ref grab-fail 'request-id)))
+           (det (details failed)))
+      (check "send-input! input cancel reports phase, reason, and completed-steps"
+             (list (code failed) (assq-ref det 'phase) (assq-ref det 'reason)
+                   (assq-ref det 'completed-steps))
+             '(operation-failed input popup-grab 0))))
+  ;; Locked observation and cached replay redact window IDs and UI hints.
+  (let* ((ok-call (act 'send-input!
+                       '((window . 71) (focus . #t) (steps . ((click 10 20))) (wait-quiet . #t))))
+         (req-id (assq-ref ok-call 'request-id))
+         (tok (assq-ref (assq-ref ok-call 'value) 'token)))
+    (hash-set! %automation tok '(input-sequence done 71 quiet
+                                  ((pointer-shape . text) (text-input . enabled))))
+    (let ((settled (action-status req-id)))
+      (check "unlocked settled receipt includes hints"
+             (assq-ref (assq-ref settled 'value) 'pointer-shape) 'text))
+    (set! %locked? #t)
+    (let* ((replayed (action-status req-id))
+           (val (assq-ref replayed 'value)))
+      (check "locked cached receipt redacts window IDs and hints"
+             (list (assq-ref val 'window) (assq-ref val 'focused-window)
+                   (assq-ref val 'captured-window) (assq-ref val 'pointer-shape)
+                   (assq-ref val 'text-input))
+             '(#f #f #f #f #f)))
+    (set! %locked? #f)))
 
 (format #t "control-test: ~a checks, ~a failures~%" checks failures)
 (unless (zero? failures) (exit 1))

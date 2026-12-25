@@ -301,7 +301,7 @@ impl MindeState {
         }
     }
 
-    pub(super) fn surface_root(&self, surface: &WlSurface) -> WlSurface {
+    pub(crate) fn surface_root(&self, surface: &WlSurface) -> WlSurface {
         let root = subsurface_root(surface);
         let popup = surface_popup(&self.popups, &root, get_role(&root));
         popup_owner(popup.as_ref()).unwrap_or(root)

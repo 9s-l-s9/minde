@@ -55,6 +55,10 @@ impl KeyboardRepeat {
 pub(crate) struct KeyboardPresses(std::collections::HashMap<u32, bool>);
 
 impl KeyboardPresses {
+    pub(crate) fn is_physically_held(&self, code: u32) -> bool {
+        self.0.contains_key(&code)
+    }
+
     fn held(&self, code: u32) -> Option<bool> {
         self.0.get(&code).copied()
     }
@@ -93,6 +97,10 @@ pub(crate) struct PointerButtons(Vec<(PointerButtonSource, u32)>);
 impl PointerButtons {
     pub(crate) fn any_pressed(&self) -> bool {
         !self.0.is_empty()
+    }
+
+    pub(crate) fn only_owned_by(&self, source: PointerButtonSource) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|(owner, _)| *owner == source)
     }
 
     /// Forward only the first press and the last release of a shared button.

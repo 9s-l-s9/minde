@@ -201,7 +201,7 @@
     (wm-drop-text "(wm-drop-text x y text)"
      "Schedule a native Wayland plain-text copy drop and return its token or #f.")
     (wm-automation-status "(wm-automation-status token)"
-     "Return (OPERATION STATUS), (OPERATION STATUS CAPTURED-WINDOW), or (OPERATION STATUS CAPTURED-WINDOW-OR-#F SETTLE-OUTCOME) for a recent asynchronous automation token, or #f.")))
+     "Return (OPERATION STATUS), (OPERATION STATUS CAPTURED-WINDOW), (OPERATION STATUS CAPTURED-WINDOW-OR-#F SETTLE-OUTCOME), or (OPERATION STATUS CAPTURED-WINDOW-OR-#F SETTLE-OUTCOME-OR-#F META-ALIST) for a recent asynchronous automation token, or #f.")))
 
 ;; Hook events and native journal events (automation-result, window-geometry).
 ;; name, payload argument names, one-line description.

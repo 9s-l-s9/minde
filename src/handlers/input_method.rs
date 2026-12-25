@@ -99,6 +99,9 @@ impl MindeState {
         if text_input.focus() == focus {
             return;
         }
+        // Wayland text-input-v3 resets active state on leave; drop tracked
+        // committed state so a reused object cannot bleed across surfaces.
+        self.text_input_states.clear();
         text_input.leave();
         text_input.set_focus(focus);
         text_input.enter();

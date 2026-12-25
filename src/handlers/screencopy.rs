@@ -87,6 +87,7 @@ pub enum CaptureFrame {
         operation: crate::automation_dnd::AutomationOperation,
         captured_window: Option<u64>,
         settle: Option<crate::automation_dnd::SettleOutcome>,
+        meta: crate::automation_dnd::AutomationMeta,
         grid_step: Option<u32>,
         grid_origin: (u32, u32),
         zoom: u32,
@@ -94,18 +95,63 @@ pub enum CaptureFrame {
     },
 }
 
+fn fail_file_capture(
+    token: crate::automation_dnd::AutomationToken,
+    operation: crate::automation_dnd::AutomationOperation,
+    settle: Option<crate::automation_dnd::SettleOutcome>,
+    meta: crate::automation_dnd::AutomationMeta,
+    locked: bool,
+) {
+    use crate::automation_dnd::{
+        AutomationMeta, AutomationOperation, AutomationPhase, AutomationStatus, FailureReason,
+        record_and_publish_meta,
+    };
+    let (status, reason) = if locked {
+        (AutomationStatus::Cancelled, FailureReason::Locked)
+    } else {
+        (AutomationStatus::Failed, FailureReason::CaptureFailed)
+    };
+    let failure_meta = if operation == AutomationOperation::InputSequence {
+        AutomationMeta {
+            phase: Some(AutomationPhase::Capture),
+            reason: Some(reason),
+            completed_steps: meta.completed_steps,
+            pointer_shape: None,
+            text_input: None,
+        }
+    } else {
+        AutomationMeta::default()
+    };
+    record_and_publish_meta(
+        token,
+        operation,
+        status,
+        None,
+        if operation == AutomationOperation::InputSequence {
+            settle
+        } else {
+            None
+        },
+        failure_meta,
+    );
+}
+
 impl CaptureFrame {
     fn fail(self, reason: CaptureFailureReason) {
+        self.fail_with_lock(reason, false);
+    }
+
+    fn fail_with_lock(self, reason: CaptureFailureReason, locked: bool) {
         match self {
             Self::Ext(frame) => frame.fail(reason),
             Self::Wlr(frame) => frame.fail(),
             Self::File {
-                token, operation, ..
-            } => crate::automation_dnd::record_and_publish(
                 token,
                 operation,
-                crate::automation_dnd::AutomationStatus::Failed,
-            ),
+                settle,
+                meta,
+                ..
+            } => fail_file_capture(token, operation, settle, meta, locked),
         }
     }
 }
@@ -314,6 +360,7 @@ impl MindeState {
         output: Option<&Output>,
         reason: CaptureFailureReason,
     ) {
+        let locked = self.locked;
         self.capture_cache.clear(output);
         if let Some(output) = output {
             for capture in self
@@ -323,7 +370,7 @@ impl MindeState {
                 .into_iter()
                 .flatten()
             {
-                capture.frame.fail(reason);
+                capture.frame.fail_with_lock(reason, locked);
             }
         } else {
             for capture in self
@@ -332,7 +379,7 @@ impl MindeState {
                 .drain()
                 .flat_map(|(_, frames)| frames)
             {
-                capture.frame.fail(reason);
+                capture.frame.fail_with_lock(reason, locked);
             }
         }
     }
@@ -957,14 +1004,13 @@ pub(crate) fn satisfy_output_captures<R>(
                     operation,
                     captured_window,
                     settle,
+                    meta,
                     grid_step,
                     grid_origin,
                     zoom,
                     scale,
                 } => {
-                    use crate::automation_dnd::{
-                        AutomationStatus, record_and_publish, record_and_publish_details,
-                    };
+                    use crate::automation_dnd::{AutomationStatus, record_and_publish_meta};
                     match scene.snapshot_bgra(renderer) {
                         Ok(mut pixels) => {
                             let size = capture.size;
@@ -984,7 +1030,7 @@ pub(crate) fn satisfy_output_captures<R>(
                                             Some(buf)
                                         }
                                         None => {
-                                            record_and_publish(token, operation, AutomationStatus::Failed);
+                                            fail_file_capture(token, operation, settle, meta, false);
                                             return;
                                         }
                                     }
@@ -1027,30 +1073,30 @@ pub(crate) fn satisfy_output_captures<R>(
                                 };
                                 drop(encoder);
                                 drop(slot);
-                                record_and_publish_details(
-                                    token,
-                                    operation,
-                                    status,
-                                    if status == AutomationStatus::Done {
-                                        captured_window
-                                    } else {
-                                        None
-                                    },
-                                    if status == AutomationStatus::Done {
-                                        settle
-                                    } else {
-                                        None
-                                    },
-                                );
+                                if status == AutomationStatus::Done {
+                                    record_and_publish_meta(
+                                        token,
+                                        operation,
+                                        status,
+                                        captured_window,
+                                        settle,
+                                        crate::automation_dnd::AutomationMeta {
+                                            completed_steps: None,
+                                            ..meta
+                                        },
+                                    );
+                                } else {
+                                    fail_file_capture(token, operation, settle, meta, false);
+                                }
                             });
                             if let Err(error) = spawned {
                                 tracing::warn!(%error, "wm-screenshot encoder unavailable");
-                                record_and_publish(token, operation, AutomationStatus::Failed);
+                                fail_file_capture(token, operation, settle, meta, false);
                             }
                         }
                         Err(err) => {
                             tracing::warn!(%err, "wm-screenshot readback failed");
-                            record_and_publish(token, operation, AutomationStatus::Failed);
+                            fail_file_capture(token, operation, settle, meta, false);
                         }
                     }
                 }
@@ -1197,6 +1243,7 @@ mod tests {
                     operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     captured_window: None,
                     settle: None,
+                    meta: Default::default(),
                     grid_step: None,
                     grid_origin: (0, 0),
                     zoom: 1,
@@ -1252,6 +1299,7 @@ mod tests {
                     operation: crate::automation_dnd::AutomationOperation::Screenshot,
                     captured_window: None,
                     settle: None,
+                    meta: Default::default(),
                     grid_step: None,
                     grid_origin: (0, 0),
                     zoom: 1,

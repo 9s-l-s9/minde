@@ -83,25 +83,76 @@ pub fn settle_name(outcome: SettleOutcome) -> &'static str {
     }
 }
 
-/// Records a terminal automation result and publishes the matching
-/// `automation-result` event line. Callable from render paths that don't
-/// have `MindeState`.
-pub fn record_and_publish(
-    token: AutomationToken,
-    operation: AutomationOperation,
-    status: AutomationStatus,
-) {
-    record_and_publish_details(token, operation, status, None, None);
+/// Execution phase at which an automation operation failed or completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationPhase {
+    Input,
+    Settle,
+    Capture,
 }
 
-/// Records a terminal automation result with optional captured window ID and
-/// adaptive quiet-settle outcome.
-pub fn record_and_publish_details(
+pub fn phase_name(phase: AutomationPhase) -> &'static str {
+    match phase {
+        AutomationPhase::Input => "input",
+        AutomationPhase::Settle => "settle",
+        AutomationPhase::Capture => "capture",
+    }
+}
+
+/// Specific cause when `send-input!` cancels or fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReason {
+    PopupGrab,
+    PointerGrab,
+    FocusChanged,
+    TargetHidden,
+    TargetObscured,
+    OutOfBounds,
+    UserInput,
+    Locked,
+    CaptureFailed,
+    CaptureUnauthorized,
+    KeymapUnavailable,
+    InternalError,
+}
+
+pub fn failure_reason_name(reason: FailureReason) -> &'static str {
+    match reason {
+        FailureReason::PopupGrab => "popup-grab",
+        FailureReason::PointerGrab => "pointer-grab",
+        FailureReason::FocusChanged => "focus-changed",
+        FailureReason::TargetHidden => "target-hidden",
+        FailureReason::TargetObscured => "target-obscured",
+        FailureReason::OutOfBounds => "out-of-bounds",
+        FailureReason::UserInput => "user-input",
+        FailureReason::Locked => "locked",
+        FailureReason::CaptureFailed => "capture-failed",
+        FailureReason::CaptureUnauthorized => "capture-unauthorized",
+        FailureReason::KeymapUnavailable => "keymap-unavailable",
+        FailureReason::InternalError => "internal-error",
+    }
+}
+
+/// Optional completion-time and diagnostic metadata carried on an
+/// `AutomationResult` (always `Copy`, zero heap allocations).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AutomationMeta {
+    pub phase: Option<AutomationPhase>,
+    pub reason: Option<FailureReason>,
+    pub completed_steps: Option<u32>,
+    pub pointer_shape: Option<&'static str>,
+    pub text_input: Option<&'static str>,
+}
+
+/// Records a terminal automation result with full completion/failure metadata
+/// and publishes the matching `automation-result` event line.
+pub fn record_and_publish_meta(
     token: AutomationToken,
     operation: AutomationOperation,
     status: AutomationStatus,
     captured_window: Option<u64>,
     settle: Option<SettleOutcome>,
+    meta: AutomationMeta,
 ) {
     automation_results().record_and_publish(AutomationResult {
         token,
@@ -109,6 +160,7 @@ pub fn record_and_publish_details(
         status,
         captured_window,
         settle,
+        meta,
     });
 }
 
@@ -119,6 +171,7 @@ pub struct AutomationResult {
     pub status: AutomationStatus,
     pub captured_window: Option<u64>,
     pub settle: Option<SettleOutcome>,
+    pub meta: AutomationMeta,
 }
 
 /// Thread-safe, bounded completion history. Updating an existing token moves it
@@ -164,6 +217,7 @@ impl AutomationResults {
             status: AutomationStatus::Pending,
             captured_window: None,
             settle: None,
+            meta: AutomationMeta::default(),
         });
         token
     }
@@ -381,6 +435,7 @@ impl AutomationDndSource {
             status,
             captured_window: None,
             settle: None,
+            meta: AutomationMeta::default(),
         });
     }
 }
@@ -510,6 +565,7 @@ mod tests {
                 status,
                 captured_window: None,
                 settle: None,
+                meta: AutomationMeta::default(),
             });
         }
         assert!(results.get(2).is_none());
@@ -580,6 +636,52 @@ mod tests {
         assert_eq!(
             results.get(newer).unwrap().status,
             AutomationStatus::Pending
+        );
+    }
+
+    #[test]
+    fn phase_and_failure_reason_wire_names_are_stable() {
+        assert_eq!(phase_name(AutomationPhase::Input), "input");
+        assert_eq!(phase_name(AutomationPhase::Settle), "settle");
+        assert_eq!(phase_name(AutomationPhase::Capture), "capture");
+        assert_eq!(failure_reason_name(FailureReason::PopupGrab), "popup-grab");
+        assert_eq!(
+            failure_reason_name(FailureReason::PointerGrab),
+            "pointer-grab"
+        );
+        assert_eq!(
+            failure_reason_name(FailureReason::FocusChanged),
+            "focus-changed"
+        );
+        assert_eq!(
+            failure_reason_name(FailureReason::TargetHidden),
+            "target-hidden"
+        );
+        assert_eq!(
+            failure_reason_name(FailureReason::TargetObscured),
+            "target-obscured"
+        );
+        assert_eq!(
+            failure_reason_name(FailureReason::OutOfBounds),
+            "out-of-bounds"
+        );
+        assert_eq!(failure_reason_name(FailureReason::UserInput), "user-input");
+        assert_eq!(failure_reason_name(FailureReason::Locked), "locked");
+        assert_eq!(
+            failure_reason_name(FailureReason::CaptureFailed),
+            "capture-failed"
+        );
+        assert_eq!(
+            failure_reason_name(FailureReason::CaptureUnauthorized),
+            "capture-unauthorized"
+        );
+        assert_eq!(
+            failure_reason_name(FailureReason::KeymapUnavailable),
+            "keymap-unavailable"
+        );
+        assert_eq!(
+            failure_reason_name(FailureReason::InternalError),
+            "internal-error"
         );
     }
 }

@@ -419,7 +419,7 @@
    ((name . wm-events-since) (signature . "(wm-events-since cursor)") (documentation . "Return ((sequence . N) (gap . BOOL) (events . ((SEQ LINE) ...))). A gap means CURSOR is stale or in the future; resnapshot. The journal has finite count and byte bounds."))
    ((name . wm-drop-files) (signature . "(wm-drop-files x y paths)") (documentation . "Schedule a native Wayland copy drop of absolute regular-file PATHS and return its token or #f."))
    ((name . wm-drop-text) (signature . "(wm-drop-text x y text)") (documentation . "Schedule a native Wayland plain-text copy drop and return its token or #f."))
-   ((name . wm-automation-status) (signature . "(wm-automation-status token)") (documentation . "Return (OPERATION STATUS), (OPERATION STATUS CAPTURED-WINDOW), or (OPERATION STATUS CAPTURED-WINDOW-OR-#F SETTLE-OUTCOME) for a recent asynchronous automation token, or #f.")))
+   ((name . wm-automation-status) (signature . "(wm-automation-status token)") (documentation . "Return (OPERATION STATUS), (OPERATION STATUS CAPTURED-WINDOW), (OPERATION STATUS CAPTURED-WINDOW-OR-#F SETTLE-OUTCOME), or (OPERATION STATUS CAPTURED-WINDOW-OR-#F SETTLE-OUTCOME-OR-#F META-ALIST) for a recent asynchronous automation token, or #f.")))
   (hooks
    ((name . new-window) (arguments id title app-id) (documentation . "A window was mapped and placed."))
    ((name . window-title-changed) (arguments id title app-id) (documentation . "A mapped window changed its title or application identifier."))

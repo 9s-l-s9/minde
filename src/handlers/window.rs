@@ -19,6 +19,13 @@ use smithay::{
 
 impl MindeState {
     pub(crate) fn unmap_window(&mut self, window: &Window) {
+        if let Some(id) = self.id_for_window(window)
+            && self
+                .active_popup_grab
+                .is_some_and(|(_, root)| root == Some(id))
+        {
+            self.active_popup_grab = None;
+        }
         crate::state::forget_surface_window(window);
         if window.is_x11() {
             self.forget_x11_window(window);

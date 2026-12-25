@@ -773,22 +773,51 @@ Null denotes unavailable information. Locking forces content redaction."
            (sha256-hex (string-append %session (string #\nul) title))))))
 
 (define (input-sequence-delta ctx window captured-window)
-  (let* ((locked? (and (rust-call-if-bound 'wm-session-locked?) #t))
-         (after-ids (all-window-ids))
-         (before-ids (if ctx (list-ref ctx 0) after-ids))
-         (before-title-hash (and ctx (list-ref ctx 1)))
-         (new-ids (filter (lambda (id) (not (memv id before-ids))) after-ids))
-         (closed-ids (filter (lambda (id) (not (memv id after-ids))) before-ids))
-         (focused (or (focused-window-id) 'null))
-         (title-changed? (and (not locked?) ctx
-                              (not (equal? before-title-hash (window-title-digest window))))))
-    (append `((focused-window . ,focused)
-              (new-windows . ,(list->vector new-ids))
-              (closed-windows . ,(list->vector closed-ids))
-              (title-changed . ,title-changed?))
-            (if captured-window
-                `((captured-window . ,captured-window))
-                '()))))
+  (if (rust-call-if-bound 'wm-session-locked?)
+      '()
+      (let* ((after-ids (all-window-ids))
+             (before-ids (if ctx (list-ref ctx 0) after-ids))
+             (before-title-hash (and ctx (list-ref ctx 1)))
+             (new-ids (filter (lambda (id) (not (memv id before-ids))) after-ids))
+             (closed-ids (filter (lambda (id) (not (memv id after-ids))) before-ids))
+             (focused (or (focused-window-id) 'null))
+             (title-changed? (and ctx
+                                  (not (equal? before-title-hash (window-title-digest window))))))
+        (append `((focused-window . ,focused)
+                  (new-windows . ,(list->vector new-ids))
+                  (closed-windows . ,(list->vector closed-ids))
+                  (title-changed . ,title-changed?))
+                (if captured-window
+                    `((captured-window . ,captured-window))
+                    '())))))
+
+(define %locked-redacted-fields
+  '(window focused-window new-windows closed-windows title-changed
+    captured-window pointer-shape text-input))
+
+(define (redact-locked-alist alist)
+  (if (and (pair? alist) (list? alist))
+      (filter (lambda (entry)
+                (not (and (pair? entry) (memq (car entry) %locked-redacted-fields))))
+              alist)
+      alist))
+
+(define (redact-locked-receipt receipt)
+  (if (and (rust-call-if-bound 'wm-session-locked?) (pair? receipt) (list? receipt))
+      (map (lambda (entry)
+             (cond
+              ((and (pair? entry) (eq? (car entry) 'value))
+               (cons 'value (redact-locked-alist (cdr entry))))
+              ((and (pair? entry) (eq? (car entry) 'error) (pair? (cdr entry)) (list? (cdr entry)))
+               (cons 'error
+                     (map (lambda (e)
+                            (if (and (pair? e) (eq? (car e) 'details))
+                                (cons 'details (redact-locked-alist (cdr e)))
+                                e))
+                          (cdr entry))))
+              (else entry)))
+           receipt)
+      receipt))
 
 (define (send-input-target! window steps focus? settle-ms screenshot grid wait-quiet)
   (when (rust-call-if-bound 'wm-session-locked?)
@@ -1105,6 +1134,12 @@ they cannot execute again. Allocate before transmitting a retryable action."
                      (vector-set! entry 3 #f)
                      (let* ((captured (and (pair? (cddr state)) (exact-integer? (caddr state)) (caddr state)))
                             (settle-out (and (pair? (cddr state)) (pair? (cdddr state)) (symbol? (cadddr state)) (cadddr state)))
+                            (meta (and (>= (length state) 5) (list? (list-ref state 4)) (list-ref state 4)))
+                            (meta-hints
+                             (if meta
+                                 (filter (lambda (p) (and (pair? p) (memq (car p) '(pointer-shape text-input))))
+                                         meta)
+                                 '()))
                             (settled
                              (if (eq? (car state) 'input-sequence)
                                  (append value
@@ -1114,14 +1149,27 @@ they cannot execute again. Allocate before transmitting a retryable action."
                                          (if settle-out
                                              `((settled . ,settle-out)
                                                (visual-changed . ,(not (eq? settle-out 'no-change))))
-                                             '()))
+                                             '())
+                                         meta-hints)
                                  value)))
                        (settle-result id settled)))
                     (else
                      (vector-set! entry 3 #f)
-                     (let ((extra (if (eq? (car state) 'input-sequence)
-                                      (input-sequence-delta ctx (assq-ref value 'window) #f)
-                                      '())))
+                     (let* ((settle-out (and (pair? (cddr state)) (pair? (cdddr state)) (symbol? (cadddr state)) (cadddr state)))
+                            (meta (and (>= (length state) 5) (list? (list-ref state 4)) (list-ref state 4)))
+                            (meta-diag
+                             (if meta
+                                 (filter (lambda (p) (and (pair? p) (memq (car p) '(phase reason completed-steps))))
+                                         meta)
+                                 '()))
+                            (extra (if (eq? (car state) 'input-sequence)
+                                       (append meta-diag
+                                               (if settle-out
+                                                   `((settled . ,settle-out)
+                                                     (visual-changed . ,(not (eq? settle-out 'no-change))))
+                                                   '())
+                                               (input-sequence-delta ctx (assq-ref value 'window) #f))
+                                       '())))
                        (error-result id 'operation-failed 'observation
                                      (append `((operation . ,(car state)) (status . ,(cadr state)))
                                              extra)))))))
@@ -1131,8 +1179,8 @@ they cannot execute again. Allocate before transmitting a retryable action."
           (vector-set! entry 2 #f))
         (if (eq? pending 'executing)
             ;; A hook can observe this provisional receipt before the action returns.
-            (seal-result old)
-            (copy-datum (or updated old))))))))
+            (seal-result (redact-locked-receipt old))
+            (copy-datum (redact-locked-receipt (or updated old)))))))))
 
 (define* (action-status id #:key (session %session))
   "Returns a stored action result, refreshing asynchronous completion.

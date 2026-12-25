@@ -266,6 +266,8 @@ impl XdgShellHandler for MindeState {
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
+        let root_window_id =
+            crate::state::window_for_surface(&root).and_then(|window| self.id_for_window(&window));
         match self.popups.grab_popup(root.into(), kind, &seat, serial) {
             Ok(mut grab) => {
                 if let Some(keyboard) = seat.get_keyboard() {
@@ -290,6 +292,7 @@ impl XdgShellHandler for MindeState {
                     }
                     pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
                 }
+                self.active_popup_grab = Some((serial, root_window_id));
             }
             Err(error) => {
                 // A denied grab must dismiss the popup (xdg-shell spec);

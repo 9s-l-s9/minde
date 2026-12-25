@@ -140,6 +140,7 @@ enum SyntheticAction {
         window_id: u64,
         target_parent: Option<u64>,
         target_pid: Option<u32>,
+        step_count: u32,
         settle_ms: u64,
         wait_quiet_ms: u64,
         screenshot: Option<crate::guile::SequenceScreenshot>,
@@ -162,6 +163,7 @@ struct PendingQuietSettle {
     window_id: u64,
     target_parent: Option<u64>,
     target_pid: Option<u32>,
+    step_count: u32,
     screenshot: Option<crate::guile::SequenceScreenshot>,
     quiet_ms: u64,
     deadline: std::time::Instant,
@@ -248,6 +250,8 @@ struct QueuedSyntheticAction {
     // When set (`send-input!`), pointer/scroll/keyboard steps verify live
     // target ownership and seat cleanliness before dispatch.
     target_window: Option<u64>,
+    // True on the final low-level action of one `send-input!` InputStep.
+    completes_step: bool,
 }
 
 /// MIME types the compositor offers for the text it owns (clipboard,
@@ -600,6 +604,14 @@ pub struct MindeState {
     synthetic_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     active_sequence_activity: Option<ActiveSequenceActivity>,
     pending_quiet_settle: Option<PendingQuietSettle>,
+    sequence_completed_steps: std::collections::HashMap<u64, u32>,
+    pub(crate) active_popup_grab: Option<(smithay::utils::Serial, Option<u64>)>,
+    pub(crate) cursor_owner: Option<smithay::reexports::wayland_server::backend::ClientId>,
+    pub(crate) cursor_request_client: Option<smithay::reexports::wayland_server::backend::ClientId>,
+    pub(crate) text_input_states: std::collections::HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        (Option<bool>, Option<bool>),
+    >,
     next_synthetic_sequence: u64,
     takeover: Option<takeover::Takeover>,
     synthetic_keys: Vec<(u64, u32)>,
@@ -1064,6 +1076,11 @@ impl MindeState {
             synthetic_timer: None,
             active_sequence_activity: None,
             pending_quiet_settle: None,
+            sequence_completed_steps: std::collections::HashMap::new(),
+            active_popup_grab: None,
+            cursor_owner: None,
+            cursor_request_client: None,
+            text_input_states: std::collections::HashMap::new(),
             next_synthetic_sequence: 0,
             takeover: None,
             synthetic_keys: Vec::new(),
@@ -1353,6 +1370,7 @@ impl MindeState {
                 zoom,
                 crate::automation_dnd::AutomationOperation::Screenshot,
                 None,
+                crate::automation_dnd::AutomationMeta::default(),
             ),
             WmCommand::InputSequence {
                 window_id,
@@ -1813,10 +1831,36 @@ impl MindeState {
         zoom: u32,
         operation: crate::automation_dnd::AutomationOperation,
         settle: Option<crate::automation_dnd::SettleOutcome>,
+        meta: crate::automation_dnd::AutomationMeta,
     ) {
-        use crate::automation_dnd::{AutomationStatus, record_and_publish};
+        use crate::automation_dnd::{
+            AutomationMeta, AutomationOperation, AutomationPhase, AutomationStatus, FailureReason,
+            record_and_publish_meta,
+        };
         let fail = |token| {
-            record_and_publish(token, operation, AutomationStatus::Failed);
+            let failure_meta = if operation == AutomationOperation::InputSequence {
+                AutomationMeta {
+                    phase: Some(AutomationPhase::Capture),
+                    reason: Some(FailureReason::CaptureFailed),
+                    completed_steps: meta.completed_steps,
+                    pointer_shape: None,
+                    text_input: None,
+                }
+            } else {
+                AutomationMeta::default()
+            };
+            record_and_publish_meta(
+                token,
+                operation,
+                AutomationStatus::Failed,
+                None,
+                if operation == AutomationOperation::InputSequence {
+                    settle
+                } else {
+                    None
+                },
+                failure_meta,
+            );
         };
         if !(1..=4).contains(&zoom) {
             return fail(token);
@@ -1895,6 +1939,7 @@ impl MindeState {
                 operation,
                 captured_window: window_id,
                 settle,
+                meta,
                 grid_step,
                 grid_origin,
                 zoom,
@@ -2210,6 +2255,7 @@ impl MindeState {
                         delay_after_ms,
                         keyboard_focus: keyboard_focus.clone(),
                         target_window: None,
+                        completes_step: false,
                     }),
             );
         if self.synthetic_timer.is_none() && self.pending_quiet_settle.is_none() {
@@ -2217,11 +2263,219 @@ impl MindeState {
         }
     }
 
+    /// Resolves a toplevel, subsurface, or popup surface back to the owning
+    /// managed window ID.
+    pub(crate) fn window_id_for_surface_or_popup(&self, surface: &WlSurface) -> Option<u64> {
+        let root = self.surface_root(surface);
+        if let Some(window) = window_for_surface(&root) {
+            return self.id_for_window(&window);
+        }
+        let popup = self.popups.find_popup(&root)?;
+        let popup_root = smithay::desktop::find_popup_root_surface(&popup).ok()?;
+        let window = window_for_surface(&popup_root)?;
+        self.id_for_window(&window)
+    }
+
+    /// Live focused window ID, resolving an open popup back to its root
+    /// toplevel and tolerating a freshly destroyed submenu while the root's
+    /// `PopupKeyboardGrab` is still installed on the seat.
+    fn focused_window_or_popup_id(&self) -> Option<u64> {
+        use smithay::reexports::wayland_server::Resource;
+        if let Some(surface) = self.keyboard_focus()
+            && surface.is_alive()
+            && let Some(id) = self.window_id_for_surface_or_popup(&surface)
+        {
+            return Some(id);
+        }
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && let Some((serial, Some(root_wid))) = self.active_popup_grab
+            && keyboard.has_grab(serial)
+            && keyboard
+                .with_grab(|_, grab| {
+                    grab.downcast_ref::<smithay::desktop::PopupKeyboardGrab<MindeState>>()
+                        .is_some()
+                })
+                .unwrap_or(false)
+            && self.window_geometry(root_wid).is_some()
+        {
+            return Some(root_wid);
+        }
+        None
+    }
+
+    fn pointer_grab_failure_reason(
+        &self,
+        window_id: u64,
+    ) -> Option<crate::automation_dnd::FailureReason> {
+        use crate::automation_dnd::FailureReason;
+        let Some(pointer) = self.seat.get_pointer() else {
+            return Some(FailureReason::PointerGrab);
+        };
+        if !pointer.is_grabbed() {
+            return None;
+        }
+        let is_popup_grab = pointer
+            .with_grab(|_, grab| {
+                grab.downcast_ref::<smithay::desktop::PopupPointerGrab<MindeState>>()
+                    .is_some()
+            })
+            .unwrap_or(false);
+        if is_popup_grab
+            && let Some((serial, root)) = self.active_popup_grab
+            && pointer.has_grab(serial)
+        {
+            return if root == Some(window_id) {
+                None
+            } else {
+                Some(FailureReason::PopupGrab)
+            };
+        }
+        Some(if is_popup_grab {
+            FailureReason::PopupGrab
+        } else {
+            FailureReason::PointerGrab
+        })
+    }
+
+    fn keyboard_interference_reason(
+        &self,
+        sequence: u64,
+        target_window: Option<u64>,
+    ) -> Option<crate::automation_dnd::FailureReason> {
+        use crate::automation_dnd::FailureReason;
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return Some(FailureReason::UserInput);
+        };
+        if keyboard.is_grabbed() {
+            let is_popup_grab = keyboard
+                .with_grab(|_, grab| {
+                    grab.downcast_ref::<smithay::desktop::PopupKeyboardGrab<MindeState>>()
+                        .is_some()
+                })
+                .unwrap_or(false);
+            let own_popup = is_popup_grab
+                && target_window.is_some_and(|wid| {
+                    self.active_popup_grab.is_some_and(|(serial, root)| {
+                        root == Some(wid) && keyboard.has_grab(serial)
+                    })
+                });
+            if !own_popup {
+                return Some(if is_popup_grab {
+                    FailureReason::PopupGrab
+                } else {
+                    FailureReason::UserInput
+                });
+            }
+        }
+        if keyboard.pressed_keys().iter().any(|kc| {
+            !self
+                .synthetic_keys
+                .iter()
+                .any(|(seq, code)| *seq == sequence && *code == kc.raw())
+        }) {
+            return Some(FailureReason::UserInput);
+        }
+        None
+    }
+
+    fn keyboard_focus_matches_target(
+        &self,
+        current: Option<&WlSurface>,
+        expected: Option<&WlSurface>,
+        target_window: Option<u64>,
+    ) -> bool {
+        if current == expected {
+            return true;
+        }
+        let Some(wid) = target_window else {
+            return false;
+        };
+        self.focused_window_or_popup_id() == Some(wid)
+    }
+
+    fn snapshot_pointer_shape(
+        &self,
+        target_window: u64,
+        captured_window: Option<u64>,
+    ) -> Option<&'static str> {
+        use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+        use smithay::reexports::wayland_server::Resource;
+        if self.locked {
+            return None;
+        }
+        let focus_surface = self.seat.get_pointer()?.current_focus()?;
+        if !focus_surface.is_alive() {
+            return None;
+        }
+        let pointed = self.window_id_for_surface_or_popup(&focus_surface)?;
+        if pointed != target_window && captured_window != Some(pointed) {
+            return None;
+        }
+        if self.window_at(self.pointer_location) != Some(pointed) {
+            return None;
+        }
+        let focus_client = self
+            .display_handle
+            .get_client(focus_surface.id())
+            .ok()
+            .map(|c| c.id());
+        let status = self.cursor_state.status();
+        let owner_matches = self.cursor_owner.is_some() && self.cursor_owner == focus_client;
+        let is_unowned_default = self.cursor_owner.is_none()
+            && matches!(status, CursorImageStatus::Named(CursorIcon::Default));
+        if !owner_matches && !is_unowned_default {
+            return None;
+        }
+        match status {
+            CursorImageStatus::Named(icon) => Some(icon.name()),
+            CursorImageStatus::Hidden => Some("hidden"),
+            CursorImageStatus::Surface(surface) => surface.is_alive().then_some("surface"),
+        }
+    }
+
+    fn snapshot_text_input_state(
+        &self,
+        target_window: u64,
+        captured_window: Option<u64>,
+    ) -> Option<&'static str> {
+        use smithay::reexports::wayland_server::Resource;
+        use smithay::wayland::text_input::TextInputSeat;
+        if self.locked {
+            return None;
+        }
+        let focused = self.focused_window_or_popup_id()?;
+        if focused != target_window && captured_window != Some(focused) {
+            return None;
+        }
+        let mut saw_committed = false;
+        let mut any_enabled = false;
+        self.seat.text_input().with_focused_text_input(|ti, _| {
+            if let Some(&(_, Some(committed))) = self.text_input_states.get(&ti.id()) {
+                saw_committed = true;
+                if committed {
+                    any_enabled = true;
+                }
+            }
+        });
+        if any_enabled {
+            Some("enabled")
+        } else if saw_committed {
+            Some("disabled")
+        } else {
+            None
+        }
+    }
+
     fn cancel_synthetic_sequence(
         &mut self,
         sequence: u64,
         status: crate::automation_dnd::AutomationStatus,
+        reason: crate::automation_dnd::FailureReason,
     ) {
+        use crate::automation_dnd::{
+            AutomationMeta, AutomationOperation, AutomationPhase, failure_reason_name,
+            record_and_publish_meta,
+        };
         if self
             .active_sequence_activity
             .as_ref()
@@ -2229,14 +2483,30 @@ impl MindeState {
         {
             self.active_sequence_activity = None;
         }
+        let completed_steps = self.sequence_completed_steps.remove(&sequence);
+        tracing::debug!(
+            sequence,
+            reason = failure_reason_name(reason),
+            completed_steps = completed_steps.unwrap_or(0),
+            "synthetic input sequence terminated"
+        );
         for item in &self.synthetic_actions {
             if item.sequence == sequence
                 && let SyntheticAction::FinishSequence { token, .. } = item.action
             {
-                crate::automation_dnd::record_and_publish(
+                record_and_publish_meta(
                     token,
-                    crate::automation_dnd::AutomationOperation::InputSequence,
+                    AutomationOperation::InputSequence,
                     status,
+                    None,
+                    None,
+                    AutomationMeta {
+                        phase: Some(AutomationPhase::Input),
+                        reason: Some(reason),
+                        completed_steps: Some(completed_steps.unwrap_or(0)),
+                        pointer_shape: None,
+                        text_input: None,
+                    },
                 );
             }
         }
@@ -2246,23 +2516,11 @@ impl MindeState {
         self.release_pointer_buttons(|source| *source == PointerButtonSource::Synthetic(sequence));
     }
 
-    fn keyboard_interfered_for_sequence(&self, sequence: u64) -> bool {
-        let Some(keyboard) = self.seat.get_keyboard() else {
-            return true;
-        };
-        if keyboard.is_grabbed() {
-            return true;
-        }
-        keyboard.pressed_keys().iter().any(|kc| {
-            !self
-                .synthetic_keys
-                .iter()
-                .any(|(seq, code)| *seq == sequence && *code == kc.raw())
-        })
-    }
-
     fn advance_synthetic_input(&mut self) {
-        use crate::automation_dnd::{AutomationOperation, AutomationStatus, record_and_publish};
+        use crate::automation_dnd::{
+            AutomationMeta, AutomationOperation, AutomationPhase, AutomationStatus, FailureReason,
+            record_and_publish_meta,
+        };
 
         const MAX_ZERO_DELAY_STEPS_PER_TURN: usize = 64;
         let mut steps = 0usize;
@@ -2283,27 +2541,57 @@ impl MindeState {
                 return;
             };
 
+            // Never cancel the release of a key this sequence itself pressed:
+            // opening a submenu or closing a dialog on press shifts focus before
+            // the paired release arrives 8 ms later.  If focus left the target
+            // window, still release without projecting synthetic chord modifiers
+            // onto the unrelated surface.
+            let is_key_release = matches!(
+                queued.action,
+                SyntheticAction::Key { pressed: false, .. }
+                    | SyntheticAction::ChordKey { pressed: false, .. }
+            );
+            let mut release_focus_lost = false;
             if let Some(expected) = queued.keyboard_focus.as_ref() {
                 let current = self.keyboard_focus();
-                let focus_lost = current.as_ref() != expected.as_ref();
-                let interfered = queued.target_window.is_some()
-                    && self.keyboard_interfered_for_sequence(queued.sequence);
-                if focus_lost || interfered {
-                    if let SyntheticAction::FinishSequence { token, .. } = queued.action {
-                        record_and_publish(
-                            token,
-                            AutomationOperation::InputSequence,
+                let focus_lost = !self.keyboard_focus_matches_target(
+                    current.as_ref(),
+                    expected.as_ref(),
+                    queued.target_window,
+                );
+                if is_key_release {
+                    release_focus_lost = focus_lost;
+                } else {
+                    let interfered_reason = queued.target_window.and_then(|_| {
+                        self.keyboard_interference_reason(queued.sequence, queued.target_window)
+                    });
+                    if focus_lost || interfered_reason.is_some() {
+                        let reason = interfered_reason.unwrap_or(FailureReason::FocusChanged);
+                        let completed_steps =
+                            self.sequence_completed_steps.get(&queued.sequence).copied();
+                        if let SyntheticAction::FinishSequence { token, .. } = queued.action {
+                            record_and_publish_meta(
+                                token,
+                                AutomationOperation::InputSequence,
+                                AutomationStatus::Cancelled,
+                                None,
+                                None,
+                                AutomationMeta {
+                                    phase: Some(AutomationPhase::Input),
+                                    reason: Some(reason),
+                                    completed_steps: Some(completed_steps.unwrap_or(0)),
+                                    pointer_shape: None,
+                                    text_input: None,
+                                },
+                            );
+                        }
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
                             AutomationStatus::Cancelled,
+                            reason,
                         );
+                        continue;
                     }
-                    self.cancel_synthetic_sequence(queued.sequence, AutomationStatus::Cancelled);
-                    tracing::debug!(
-                        sequence = queued.sequence,
-                        focus_lost,
-                        interfered,
-                        "synthetic typing cancelled after focus or seat interference"
-                    );
-                    continue;
                 }
             }
 
@@ -2317,21 +2605,34 @@ impl MindeState {
                     pressed,
                     mods,
                 } => {
-                    self.synthetic_key(queued.sequence, code, pressed, Some(mods));
+                    let effective_mods = if !pressed && release_focus_lost {
+                        None
+                    } else {
+                        Some(mods)
+                    };
+                    self.synthetic_key(queued.sequence, code, pressed, effective_mods);
                 }
                 SyntheticAction::Button { code, pressed } => {
-                    if pressed
-                        && let Some(wid) = queued.target_window
-                        && (self.window_geometry(wid).is_none()
-                            || self.window_at(self.pointer_location) != Some(wid)
-                            || self.pointer_buttons.any_pressed()
-                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
-                    {
-                        self.cancel_synthetic_sequence(
-                            queued.sequence,
-                            AutomationStatus::Cancelled,
-                        );
-                        continue;
+                    if pressed && let Some(wid) = queued.target_window {
+                        let fail_reason = if self.window_geometry(wid).is_none() {
+                            Some(FailureReason::TargetHidden)
+                        } else if self.pointer_buttons.any_pressed() {
+                            Some(FailureReason::UserInput)
+                        } else if let Some(grab_reason) = self.pointer_grab_failure_reason(wid) {
+                            Some(grab_reason)
+                        } else if self.window_at(self.pointer_location) != Some(wid) {
+                            Some(FailureReason::TargetObscured)
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = fail_reason {
+                            self.cancel_synthetic_sequence(
+                                queued.sequence,
+                                AutomationStatus::Cancelled,
+                                reason,
+                            );
+                            continue;
+                        }
                     }
                     self.pointer_button_event(
                         PointerButtonSource::Synthetic(queued.sequence),
@@ -2360,22 +2661,38 @@ impl MindeState {
                         self.cancel_synthetic_sequence(
                             queued.sequence,
                             AutomationStatus::Cancelled,
+                            FailureReason::TargetHidden,
                         );
                         continue;
                     };
                     if rx < 0.0 || ry < 0.0 || rx >= f64::from(ww) || ry >= f64::from(wh) {
-                        self.cancel_synthetic_sequence(queued.sequence, AutomationStatus::Failed);
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Failed,
+                            FailureReason::OutOfBounds,
+                        );
                         continue;
                     }
                     let pos = Point::from((f64::from(wx) + rx, f64::from(wy) + ry));
-                    let own_button_held = self.pointer_buttons.any_pressed();
-                    if !own_button_held
-                        && (self.window_at(pos) != Some(window_id)
-                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
-                    {
+                    let own_button_held = self
+                        .pointer_buttons
+                        .only_owned_by(PointerButtonSource::Synthetic(queued.sequence));
+                    let foreign_button_held =
+                        self.pointer_buttons.any_pressed() && !own_button_held;
+                    let fail_reason = if foreign_button_held {
+                        Some(FailureReason::UserInput)
+                    } else if let Some(grab_reason) = self.pointer_grab_failure_reason(window_id) {
+                        Some(grab_reason)
+                    } else if !own_button_held && self.window_at(pos) != Some(window_id) {
+                        Some(FailureReason::TargetObscured)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = fail_reason {
                         self.cancel_synthetic_sequence(
                             queued.sequence,
                             AutomationStatus::Cancelled,
+                            reason,
                         );
                         continue;
                     }
@@ -2386,16 +2703,24 @@ impl MindeState {
                     self.warp_pointer(pos);
                 }
                 SyntheticAction::Scroll { dx, dy } => {
-                    if let Some(wid) = queued.target_window
-                        && (self.window_geometry(wid).is_none()
-                            || self.window_at(self.pointer_location) != Some(wid)
-                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
-                    {
-                        self.cancel_synthetic_sequence(
-                            queued.sequence,
-                            AutomationStatus::Cancelled,
-                        );
-                        continue;
+                    if let Some(wid) = queued.target_window {
+                        let fail_reason = if self.window_geometry(wid).is_none() {
+                            Some(FailureReason::TargetHidden)
+                        } else if let Some(grab_reason) = self.pointer_grab_failure_reason(wid) {
+                            Some(grab_reason)
+                        } else if self.window_at(self.pointer_location) != Some(wid) {
+                            Some(FailureReason::TargetObscured)
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = fail_reason {
+                            self.cancel_synthetic_sequence(
+                                queued.sequence,
+                                AutomationStatus::Cancelled,
+                                reason,
+                            );
+                            continue;
+                        }
                     }
                     use smithay::backend::input::{Axis, AxisSource};
                     // dx/dy are wheel notches (1.0 = one physical wheel click).
@@ -2420,21 +2745,33 @@ impl MindeState {
                 }
                 SyntheticAction::Unicode { ch } => {
                     if !self.synthetic_unicode(ch) && queued.target_window.is_some() {
-                        self.cancel_synthetic_sequence(queued.sequence, AutomationStatus::Failed);
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Failed,
+                            FailureReason::KeymapUnavailable,
+                        );
                         continue;
                     }
                 }
                 SyntheticAction::Hover => {
-                    if let Some(wid) = queued.target_window
-                        && (self.window_geometry(wid).is_none()
-                            || self.window_at(self.pointer_location) != Some(wid)
-                            || self.seat.get_pointer().is_none_or(|p| p.is_grabbed()))
-                    {
-                        self.cancel_synthetic_sequence(
-                            queued.sequence,
-                            AutomationStatus::Cancelled,
-                        );
-                        continue;
+                    if let Some(wid) = queued.target_window {
+                        let fail_reason = if self.window_geometry(wid).is_none() {
+                            Some(FailureReason::TargetHidden)
+                        } else if let Some(grab_reason) = self.pointer_grab_failure_reason(wid) {
+                            Some(grab_reason)
+                        } else if self.window_at(self.pointer_location) != Some(wid) {
+                            Some(FailureReason::TargetObscured)
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = fail_reason {
+                            self.cancel_synthetic_sequence(
+                                queued.sequence,
+                                AutomationStatus::Cancelled,
+                                reason,
+                            );
+                            continue;
+                        }
                     }
                     let pos = self.pointer_location;
                     self.warp_pointer(pos);
@@ -2458,10 +2795,12 @@ impl MindeState {
                     window_id,
                     target_parent,
                     target_pid,
+                    step_count,
                     settle_ms,
                     wait_quiet_ms,
                     screenshot,
                 } => {
+                    self.sequence_completed_steps.remove(&queued.sequence);
                     let prior_activity = self
                         .active_sequence_activity
                         .take()
@@ -2472,6 +2811,7 @@ impl MindeState {
                             window_id,
                             target_parent,
                             target_pid,
+                            step_count,
                             settle_ms,
                             wait_quiet_ms,
                             prior_activity,
@@ -2488,11 +2828,18 @@ impl MindeState {
                             window_id,
                             target_parent,
                             target_pid,
+                            step_count,
                             screenshot,
                             None,
                         );
                     }
                 }
+            }
+            if queued.completes_step {
+                *self
+                    .sequence_completed_steps
+                    .entry(queued.sequence)
+                    .or_insert(0) += 1;
             }
 
             let mut delay = if self.pending_unicode.is_some() {
@@ -2532,6 +2879,13 @@ impl MindeState {
                     tracing::warn!(%error, "failed to schedule synthetic input");
                     self.synthetic_timer = None;
                     self.interrupt_takeover();
+                    if queued.target_window.is_some() {
+                        self.cancel_synthetic_sequence(
+                            queued.sequence,
+                            AutomationStatus::Failed,
+                            FailureReason::InternalError,
+                        );
+                    }
                     steps = 0;
                 }
             }
@@ -2552,6 +2906,11 @@ impl MindeState {
                 return;
             };
             self.synthetic_keys.remove(index);
+            // If the user physically holds the same keycode, drop synthetic
+            // ownership without synthesizing an early release into the seat.
+            if self.keyboard_presses.is_physically_held(code) {
+                return;
+            }
         }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
@@ -2693,15 +3052,43 @@ impl MindeState {
 
     /// Cancel queued automation and balance only the presses it owns.
     pub(crate) fn cancel_synthetic_input(&mut self) {
+        use crate::automation_dnd::{
+            AutomationMeta, AutomationOperation, AutomationPhase, AutomationStatus, FailureReason,
+            record_and_publish_meta,
+        };
+        let reason = if self.locked {
+            FailureReason::Locked
+        } else {
+            FailureReason::UserInput
+        };
         self.restore_unicode_keymap();
         self.active_sequence_activity = None;
-        self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Cancelled);
+        self.cancel_quiet_settle(AutomationStatus::Cancelled, reason);
+        let mut completed_map = std::mem::take(&mut self.sequence_completed_steps);
         for item in self.synthetic_actions.drain(..) {
-            if let SyntheticAction::FinishSequence { token, .. } = item.action {
-                crate::automation_dnd::record_and_publish(
+            if let SyntheticAction::FinishSequence {
+                token, step_count, ..
+            } = item.action
+            {
+                let completed = completed_map.remove(&item.sequence).unwrap_or(0);
+                let phase = if completed >= step_count {
+                    AutomationPhase::Settle
+                } else {
+                    AutomationPhase::Input
+                };
+                record_and_publish_meta(
                     token,
-                    crate::automation_dnd::AutomationOperation::InputSequence,
-                    crate::automation_dnd::AutomationStatus::Cancelled,
+                    AutomationOperation::InputSequence,
+                    AutomationStatus::Cancelled,
+                    None,
+                    None,
+                    AutomationMeta {
+                        phase: Some(phase),
+                        reason: Some(reason),
+                        completed_steps: Some(completed),
+                        pointer_shape: None,
+                        text_input: None,
+                    },
                 );
             }
         }
@@ -2712,23 +3099,39 @@ impl MindeState {
         self.release_pointer_buttons(|source| matches!(source, PointerButtonSource::Synthetic(_)));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn complete_input_sequence(
         &mut self,
         token: u64,
         window_id: u64,
         target_parent: Option<u64>,
         target_pid: Option<u32>,
+        step_count: u32,
         screenshot: Option<crate::guile::SequenceScreenshot>,
         settle: Option<crate::automation_dnd::SettleOutcome>,
     ) {
         use crate::automation_dnd::{
-            AutomationOperation, AutomationStatus, record_and_publish, record_and_publish_details,
+            AutomationMeta, AutomationOperation, AutomationPhase, AutomationStatus, FailureReason,
+            record_and_publish_meta,
         };
         if self.locked {
-            record_and_publish(
+            record_and_publish_meta(
                 token,
                 AutomationOperation::InputSequence,
                 AutomationStatus::Cancelled,
+                None,
+                settle,
+                AutomationMeta {
+                    phase: Some(if settle.is_some() {
+                        AutomationPhase::Settle
+                    } else {
+                        AutomationPhase::Capture
+                    }),
+                    reason: Some(FailureReason::Locked),
+                    completed_steps: Some(step_count),
+                    pointer_shape: None,
+                    text_input: None,
+                },
             );
             return;
         }
@@ -2736,14 +3139,12 @@ impl MindeState {
             Some(shot) => {
                 let target = if shot.capture_focused {
                     // Use live seat keyboard focus (never stale desktop
-                    // selection while a layer surface holds focus), and
-                    // restrict capture to the target window, its parent
-                    // (when closing a dialog), a transient child, or a
-                    // same-PID window snapshotted before unmap.
-                    let focused_id = self
-                        .keyboard_focus()
-                        .and_then(|surface| window_for_surface(&surface))
-                        .and_then(|window| self.id_for_window(&window));
+                    // selection while a layer surface holds focus), resolving
+                    // an open popup back to its root toplevel, and restrict
+                    // capture to the target window, its parent (when closing a
+                    // dialog), a transient child, or a same-PID window
+                    // snapshotted before unmap.
+                    let focused_id = self.focused_window_or_popup_id();
                     let effective_pid = target_pid.or_else(|| self.window_pid(window_id));
                     let allowed = focused_id.filter(|&fid| {
                         focused_capture_target_allowed(
@@ -2756,10 +3157,19 @@ impl MindeState {
                         )
                     });
                     let Some(target_id) = allowed else {
-                        record_and_publish(
+                        record_and_publish_meta(
                             token,
                             AutomationOperation::InputSequence,
                             AutomationStatus::Failed,
+                            None,
+                            settle,
+                            AutomationMeta {
+                                phase: Some(AutomationPhase::Capture),
+                                reason: Some(FailureReason::CaptureUnauthorized),
+                                completed_steps: Some(step_count),
+                                pointer_shape: None,
+                                text_input: None,
+                            },
                         );
                         return;
                     };
@@ -2768,6 +3178,15 @@ impl MindeState {
                     // Fail closed if the target window disappeared or hid;
                     // never silently widen capture scope to an entire output.
                     Some(window_id)
+                };
+                let pointer_shape = self.snapshot_pointer_shape(window_id, target);
+                let text_input = self.snapshot_text_input_state(window_id, target);
+                let meta = AutomationMeta {
+                    phase: None,
+                    reason: None,
+                    completed_steps: Some(step_count),
+                    pointer_shape,
+                    text_input,
                 };
                 self.queue_screenshot(
                     shot.destination,
@@ -2778,29 +3197,55 @@ impl MindeState {
                     1,
                     AutomationOperation::InputSequence,
                     settle,
+                    meta,
                 );
             }
             None => {
-                record_and_publish_details(
+                let pointer_shape = self.snapshot_pointer_shape(window_id, None);
+                let text_input = self.snapshot_text_input_state(window_id, None);
+                record_and_publish_meta(
                     token,
                     AutomationOperation::InputSequence,
                     AutomationStatus::Done,
                     None,
                     settle,
+                    AutomationMeta {
+                        phase: None,
+                        reason: None,
+                        completed_steps: None,
+                        pointer_shape,
+                        text_input,
+                    },
                 );
             }
         }
     }
 
-    fn cancel_quiet_settle(&mut self, status: crate::automation_dnd::AutomationStatus) {
+    fn cancel_quiet_settle(
+        &mut self,
+        status: crate::automation_dnd::AutomationStatus,
+        reason: crate::automation_dnd::FailureReason,
+    ) {
+        use crate::automation_dnd::{
+            AutomationMeta, AutomationOperation, AutomationPhase, record_and_publish_meta,
+        };
         if let Some(mut pending) = self.pending_quiet_settle.take() {
             if let Some(timer) = pending.timer.take() {
                 self.handle.remove(timer);
             }
-            crate::automation_dnd::record_and_publish(
+            record_and_publish_meta(
                 pending.token,
-                crate::automation_dnd::AutomationOperation::InputSequence,
+                AutomationOperation::InputSequence,
                 status,
+                None,
+                None,
+                AutomationMeta {
+                    phase: Some(AutomationPhase::Settle),
+                    reason: Some(reason),
+                    completed_steps: Some(pending.step_count),
+                    pointer_shape: None,
+                    text_input: None,
+                },
             );
         }
     }
@@ -2812,17 +3257,31 @@ impl MindeState {
         window_id: u64,
         target_parent: Option<u64>,
         target_pid: Option<u32>,
+        step_count: u32,
         settle_ms: u64,
         wait_quiet_ms: u64,
         prior_activity: bool,
         screenshot: Option<crate::guile::SequenceScreenshot>,
     ) {
-        self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Cancelled);
+        use crate::automation_dnd::{
+            AutomationMeta, AutomationOperation, AutomationPhase, AutomationStatus, FailureReason,
+            record_and_publish_meta,
+        };
+        self.cancel_quiet_settle(AutomationStatus::Cancelled, FailureReason::UserInput);
         if self.locked {
-            crate::automation_dnd::record_and_publish(
+            record_and_publish_meta(
                 token,
-                crate::automation_dnd::AutomationOperation::InputSequence,
-                crate::automation_dnd::AutomationStatus::Cancelled,
+                AutomationOperation::InputSequence,
+                AutomationStatus::Cancelled,
+                None,
+                None,
+                AutomationMeta {
+                    phase: Some(AutomationPhase::Settle),
+                    reason: Some(FailureReason::Locked),
+                    completed_steps: Some(step_count),
+                    pointer_shape: None,
+                    text_input: None,
+                },
             );
             return;
         }
@@ -2839,6 +3298,7 @@ impl MindeState {
             window_id,
             target_parent,
             target_pid,
+            step_count,
             screenshot,
             quiet_ms,
             deadline,
@@ -2874,7 +3334,17 @@ impl MindeState {
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to schedule quiet-settle timer");
-                self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Failed);
+                self.cancel_quiet_settle(
+                    crate::automation_dnd::AutomationStatus::Failed,
+                    crate::automation_dnd::FailureReason::InternalError,
+                );
+                if !self.locked
+                    && self.synthetic_timer.is_none()
+                    && self.pending_quiet_settle.is_none()
+                    && !self.synthetic_actions.is_empty()
+                {
+                    self.advance_synthetic_input();
+                }
             }
         }
     }
@@ -2898,6 +3368,7 @@ impl MindeState {
             pending.window_id,
             pending.target_parent,
             pending.target_pid,
+            pending.step_count,
             pending.screenshot,
             Some(outcome),
         );
@@ -2925,7 +3396,10 @@ impl MindeState {
     fn note_quiet_settle_window_event(&mut self, wid: u64, is_unmap: bool) {
         if self.locked {
             self.active_sequence_activity = None;
-            self.cancel_quiet_settle(crate::automation_dnd::AutomationStatus::Cancelled);
+            self.cancel_quiet_settle(
+                crate::automation_dnd::AutomationStatus::Cancelled,
+                crate::automation_dnd::FailureReason::Locked,
+            );
             return;
         }
         if self.active_sequence_activity.is_none() && self.pending_quiet_settle.is_none() {
@@ -2936,8 +3410,7 @@ impl MindeState {
         let w_visible = self.window_geometry(wid).is_some();
         let live_focused = self
             .keyboard_focus()
-            .and_then(|surface| window_for_surface(&surface))
-            .and_then(|window| self.id_for_window(&window));
+            .and_then(|surface| self.window_id_for_surface_or_popup(&surface));
 
         if let Some((target_id, target_parent, target_pid)) = self
             .active_sequence_activity
@@ -3122,26 +3595,34 @@ impl MindeState {
         screenshot: Option<crate::guile::SequenceScreenshot>,
         token: u64,
     ) {
-        use crate::automation_dnd::{AutomationOperation, AutomationStatus, record_and_publish};
+        use crate::automation_dnd::{
+            AutomationMeta, AutomationOperation, AutomationPhase, AutomationStatus, FailureReason,
+            record_and_publish_meta,
+        };
         use crate::guile::InputStep;
 
-        if self.locked {
-            record_and_publish(
+        let fail_with = |status: AutomationStatus, reason: FailureReason| {
+            record_and_publish_meta(
                 token,
                 AutomationOperation::InputSequence,
-                AutomationStatus::Cancelled,
-            );
-            return;
-        }
-        let fail = || {
-            record_and_publish(
-                token,
-                AutomationOperation::InputSequence,
-                AutomationStatus::Failed,
+                status,
+                None,
+                None,
+                AutomationMeta {
+                    phase: Some(AutomationPhase::Input),
+                    reason: Some(reason),
+                    completed_steps: Some(0),
+                    pointer_shape: None,
+                    text_input: None,
+                },
             );
         };
+        if self.locked {
+            fail_with(AutomationStatus::Cancelled, FailureReason::Locked);
+            return;
+        }
         let Some([_wx, _wy, ww, wh]) = self.window_geometry(window_id) else {
-            fail();
+            fail_with(AutomationStatus::Failed, FailureReason::TargetHidden);
             return;
         };
         let expected_focus = self
@@ -3149,8 +3630,10 @@ impl MindeState {
             .and_then(|window| window.wl_surface().map(|surface| surface.into_owned()));
         let target_parent = self.window_hints(window_id).and_then(|h| h.parent);
         let target_pid = self.window_pid(window_id);
+        let step_count = steps.len() as u32;
 
-        let mut planned: Vec<(SyntheticAction, u64, bool)> = Vec::new();
+        // (action, delay_after_ms, pin_keyboard_focus, completes_step)
+        let mut planned: Vec<(SyntheticAction, u64, bool, bool)> = Vec::new();
         if wait_quiet_ms > 0 {
             planned.push((
                 SyntheticAction::BeginActivityTrack {
@@ -3160,16 +3643,18 @@ impl MindeState {
                 },
                 0,
                 false,
+                false,
             ));
         }
         let mut needs_keyboard = false;
         let in_bounds = |x: i32, y: i32| x >= 0 && y >= 0 && x < ww && y < wh;
 
         for step in steps {
+            let before_len = planned.len();
             match step {
                 InputStep::Move { x, y } => {
                     if !in_bounds(x, y) {
-                        fail();
+                        fail_with(AutomationStatus::Failed, FailureReason::OutOfBounds);
                         return;
                     }
                     planned.push((
@@ -3179,6 +3664,7 @@ impl MindeState {
                             ry: f64::from(y),
                         },
                         30,
+                        false,
                         false,
                     ));
                 }
@@ -3190,7 +3676,7 @@ impl MindeState {
                 } => {
                     if let (Some(rx), Some(ry)) = (x, y) {
                         if !in_bounds(rx, ry) {
-                            fail();
+                            fail_with(AutomationStatus::Failed, FailureReason::OutOfBounds);
                             return;
                         }
                         planned.push((
@@ -3201,9 +3687,10 @@ impl MindeState {
                             },
                             80,
                             false,
+                            false,
                         ));
                     } else {
-                        planned.push((SyntheticAction::Hover, 80, false));
+                        planned.push((SyntheticAction::Hover, 80, false, false));
                     }
                     let code = synthetic_button_code(button);
                     for click in 0..count {
@@ -3214,6 +3701,7 @@ impl MindeState {
                             },
                             35,
                             false,
+                            false,
                         ));
                         planned.push((
                             SyntheticAction::Button {
@@ -3221,6 +3709,7 @@ impl MindeState {
                                 pressed: false,
                             },
                             if click + 1 < count { 70 } else { 40 },
+                            false,
                             false,
                         ));
                     }
@@ -3233,7 +3722,7 @@ impl MindeState {
                     steps,
                 } => {
                     if !in_bounds(x1, y1) || !in_bounds(x2, y2) {
-                        fail();
+                        fail_with(AutomationStatus::Failed, FailureReason::OutOfBounds);
                         return;
                     }
                     const STEP_MS: u64 = 15;
@@ -3248,6 +3737,7 @@ impl MindeState {
                         },
                         80,
                         false,
+                        false,
                     ));
                     planned.push((
                         SyntheticAction::Button {
@@ -3255,6 +3745,7 @@ impl MindeState {
                             pressed: true,
                         },
                         50,
+                        false,
                         false,
                     ));
                     for idx in 1..=steps {
@@ -3267,6 +3758,7 @@ impl MindeState {
                             },
                             if idx == steps { 60 } else { STEP_MS },
                             false,
+                            false,
                         ));
                     }
                     planned.push((
@@ -3276,16 +3768,17 @@ impl MindeState {
                         },
                         40,
                         false,
+                        false,
                     ));
                 }
                 InputStep::Key { mods, keysym } => {
                     needs_keyboard = true;
                     let Some(actions) = self.key_actions(mods, &keysym) else {
-                        fail();
+                        fail_with(AutomationStatus::Failed, FailureReason::KeymapUnavailable);
                         return;
                     };
                     for (action, delay) in actions {
-                        planned.push((action, delay, true));
+                        planned.push((action, delay, true, false));
                     }
                     if let Some(last) = planned.last_mut() {
                         last.1 = last.1.max(30);
@@ -3293,13 +3786,15 @@ impl MindeState {
                 }
                 InputStep::Type { text, delay_ms } => {
                     needs_keyboard = true;
-                    if !text.is_empty() {
+                    if text.is_empty() {
+                        planned.push((SyntheticAction::Wait, 0, true, false));
+                    } else {
                         let Some(actions) = self.string_actions(&text, delay_ms) else {
-                            fail();
+                            fail_with(AutomationStatus::Failed, FailureReason::KeymapUnavailable);
                             return;
                         };
                         for (action, delay) in actions {
-                            planned.push((action, delay, true));
+                            planned.push((action, delay, true, false));
                         }
                         if let Some(last) = planned.last_mut() {
                             last.1 = last.1.max(30);
@@ -3309,28 +3804,28 @@ impl MindeState {
                 InputStep::Replace { text, delay_ms } => {
                     needs_keyboard = true;
                     let Some(select_all) = self.key_actions(4, "a") else {
-                        fail();
+                        fail_with(AutomationStatus::Failed, FailureReason::KeymapUnavailable);
                         return;
                     };
                     let Some(backspace) = self.key_actions(0, "BackSpace") else {
-                        fail();
+                        fail_with(AutomationStatus::Failed, FailureReason::KeymapUnavailable);
                         return;
                     };
                     for (action, delay) in select_all {
-                        planned.push((action, delay, true));
+                        planned.push((action, delay, true, false));
                     }
-                    planned.push((SyntheticAction::Wait, 40, true));
+                    planned.push((SyntheticAction::Wait, 40, true, false));
                     for (action, delay) in backspace {
-                        planned.push((action, delay, true));
+                        planned.push((action, delay, true, false));
                     }
-                    planned.push((SyntheticAction::Wait, 40, true));
+                    planned.push((SyntheticAction::Wait, 40, true, false));
                     if !text.is_empty() {
                         let Some(typed) = self.string_actions(&text, delay_ms) else {
-                            fail();
+                            fail_with(AutomationStatus::Failed, FailureReason::KeymapUnavailable);
                             return;
                         };
                         for (action, delay) in typed {
-                            planned.push((action, delay, true));
+                            planned.push((action, delay, true, false));
                         }
                         if let Some(last) = planned.last_mut() {
                             last.1 = last.1.max(30);
@@ -3340,11 +3835,11 @@ impl MindeState {
                 InputStep::Paste => {
                     needs_keyboard = true;
                     let Some(actions) = self.key_actions(4, "v") else {
-                        fail();
+                        fail_with(AutomationStatus::Failed, FailureReason::KeymapUnavailable);
                         return;
                     };
                     for (action, delay) in actions {
-                        planned.push((action, delay, true));
+                        planned.push((action, delay, true, false));
                     }
                     if let Some(last) = planned.last_mut() {
                         last.1 = last.1.max(40);
@@ -3353,7 +3848,7 @@ impl MindeState {
                 InputStep::Scroll { x, y, dx, dy } => {
                     if let (Some(rx), Some(ry)) = (x, y) {
                         if !in_bounds(rx, ry) {
-                            fail();
+                            fail_with(AutomationStatus::Failed, FailureReason::OutOfBounds);
                             return;
                         }
                         planned.push((
@@ -3364,22 +3859,30 @@ impl MindeState {
                             },
                             40,
                             false,
+                            false,
                         ));
                     }
-                    planned.push((SyntheticAction::Scroll { dx, dy }, 40, false));
+                    planned.push((SyntheticAction::Scroll { dx, dy }, 40, false, false));
                 }
                 InputStep::Sleep { ms } => {
-                    planned.push((SyntheticAction::Wait, ms, false));
+                    planned.push((SyntheticAction::Wait, ms, false, false));
+                    // Increment completed-steps only after the sleep elapses.
+                    planned.push((SyntheticAction::Wait, 0, false, false));
                 }
+            }
+            if planned.len() > before_len
+                && let Some(last) = planned.last_mut()
+            {
+                last.3 = true;
             }
         }
 
         if needs_keyboard && expected_focus.is_none() {
-            fail();
+            fail_with(AutomationStatus::Failed, FailureReason::TargetHidden);
             return;
         }
         if wait_quiet_ms == 0 && settle_ms > 0 {
-            planned.push((SyntheticAction::Wait, settle_ms, false));
+            planned.push((SyntheticAction::Wait, settle_ms, false, false));
         }
         planned.push((
             SyntheticAction::FinishSequence {
@@ -3387,27 +3890,30 @@ impl MindeState {
                 window_id,
                 target_parent,
                 target_pid,
+                step_count,
                 settle_ms,
                 wait_quiet_ms,
                 screenshot,
             },
             0,
             false,
+            false,
         ));
 
         self.next_synthetic_sequence = self.next_synthetic_sequence.wrapping_add(1);
         let sequence = self.next_synthetic_sequence;
+        self.sequence_completed_steps.insert(sequence, 0);
         let pinned_focus = Some(expected_focus);
-        self.synthetic_actions
-            .extend(planned.into_iter().map(|(action, delay_after_ms, pin)| {
-                QueuedSyntheticAction {
-                    sequence,
-                    action,
-                    delay_after_ms,
-                    keyboard_focus: if pin { pinned_focus.clone() } else { None },
-                    target_window: Some(window_id),
-                }
-            }));
+        self.synthetic_actions.extend(planned.into_iter().map(
+            |(action, delay_after_ms, pin, completes_step)| QueuedSyntheticAction {
+                sequence,
+                action,
+                delay_after_ms,
+                keyboard_focus: if pin { pinned_focus.clone() } else { None },
+                target_window: Some(window_id),
+                completes_step,
+            },
+        ));
         if self.synthetic_timer.is_none() && self.pending_quiet_settle.is_none() {
             self.advance_synthetic_input();
         }

@@ -83,6 +83,7 @@ impl SeatHandler for MindeState {
         _seat: &Seat<Self>,
         image: smithay::input::pointer::CursorImageStatus,
     ) {
+        self.cursor_owner = self.cursor_request_client.clone();
         self.cursor_state.set_status(image);
         self.schedule_redraw_at(&[self.pointer_location]);
     }
@@ -122,6 +123,7 @@ impl smithay::wayland::tablet_manager::TabletSeatHandler for MindeState {
         if self.locked {
             return;
         }
+        self.cursor_owner = None;
         self.cursor_state.set_status(image);
         self.schedule_redraw_at(&[self.pointer_location]);
     }
