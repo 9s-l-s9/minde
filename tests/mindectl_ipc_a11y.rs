@@ -614,6 +614,8 @@ impl Fixture {
                                     }
                                     _ => "(ok (7 -14 42 25 40))",
                                 }
+                            } else if state.case == "surfaces" && expr.contains("(cdr title)") {
+                                "(ok (23 (34 92 128578 10) (97 98 99)))"
                             } else if state.case == "retarget" && state.queries.len() == 3 {
                                 "(ok (24 (65)))"
                             } else {
@@ -708,6 +710,31 @@ fn err(f: &Fixture, args: &[&str], code: &str) {
 }
 fn tree(f: &Fixture) -> String {
     status(f.call(&["tree", "42"], ""), 0)
+}
+
+#[test]
+fn surfaces_recommend_a_ready_tree_before_visual_capture() {
+    let f = Fixture::new("surfaces");
+    let output = Command::new(env!("CARGO_BIN_EXE_mindectl-ipc"))
+        .args(["surfaces", "42"])
+        .env("XDG_RUNTIME_DIR", &f.dir)
+        .env("AT_SPI_BUS_ADDRESS", &f.address)
+        .env("DBUS_SESSION_BUS_ADDRESS", &f.address)
+        .output()
+        .unwrap();
+    let result = status(output, 0).split_whitespace().collect::<String>();
+    assert_eq!(
+        result.matches(r#""recommended":true"#).count(),
+        1,
+        "{result}"
+    );
+    let (_, helpers) = result.split_once(r#""name":"a11y""#).unwrap();
+    let (a11y, _) = helpers.split_once(r#""name":"visual""#).unwrap();
+    assert!(
+        a11y.contains(r#""ready":true"#) && a11y.contains(r#""recommended":true"#),
+        "{result}"
+    );
+    assert!(!a11y.contains(r#""reason":"#));
 }
 
 #[test]

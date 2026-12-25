@@ -1092,6 +1092,65 @@ fn ordered_surfaces_with_commands() {
 }
 
 #[test]
+fn surfaces_recommend_the_first_ready_helper_and_preserve_capture_target() {
+    for (gecko, protocol) in [(false, "cdp"), (true, "marionette")] {
+        for available in [true, false] {
+            let mut f = Fixture::new();
+            f.browser(gecko, true, available, false);
+            if !available {
+                let socket = f.temp.0.join("minde-ipc.sock");
+                std::os::unix::fs::symlink(&f.ipc, &socket).unwrap();
+                f.ipc = socket;
+            }
+            let probe = f.run("status", &[]);
+            let reply = f.run("surfaces", &[]);
+            let result = field(&reply, "result");
+            assert_eq!(names(result), ["native", protocol, "a11y", "visual"]);
+            let rows = result.array().unwrap();
+            let best = if available { 1 } else { 3 };
+            for (i, row) in rows.iter().enumerate() {
+                if i == best {
+                    assert_eq!(field(row, "ready"), &true.into());
+                    assert_eq!(field(row, "recommended"), &true.into());
+                } else {
+                    assert_eq!(row.get("recommended"), None);
+                }
+            }
+            assert_eq!(field(&rows[1], "ready"), &available.into());
+            assert_eq!(rows[1].get("reason"), field(&probe, "result").get("reason"));
+            if !available {
+                assert!(!string(&rows[1], "reason").is_empty());
+            }
+            assert_eq!(field(&rows[2], "ready"), &false.into());
+            assert_eq!(string(&rows[2], "reason"), "no-a11y-tree");
+            let legacy = field(&rows[3], "command").array().unwrap();
+            let typed = field(&rows[3], "typed_command").array().unwrap();
+            let (prefix, call) = typed.split_at(typed.len() - 5);
+            assert_eq!(prefix, &legacy[..legacy.len() - 3]);
+            if available {
+                assert_eq!(prefix.last(), Some(&f.ipc.display().to_string().into()));
+            } else {
+                assert_eq!(
+                    prefix[1],
+                    format!("XDG_RUNTIME_DIR={}", f.temp.0.display()).into()
+                );
+            }
+            assert_eq!(
+                call,
+                [
+                    "call",
+                    "screenshot",
+                    "((window . 7) (focus . #t) (grid . 100))",
+                    "--wait",
+                    "--json"
+                ]
+                .map(Json::from)
+            );
+        }
+    }
+}
+
+#[test]
 fn control_frames_do_not_consume_message_budget() {
     let msg = br#"["123456"]"#;
     let mut wire = vec![];

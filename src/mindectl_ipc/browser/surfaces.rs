@@ -212,24 +212,35 @@ pub fn rows(wid: &str, socket: &Path, probe: &Json) -> Result<Json> {
             socket.as_os_str().into(),
         ]
     };
-    let row = |name: &str, ready: bool, cmd: Vec<OsString>| {
-        let args: Vec<_> = cmd.iter().map(|arg| Json::from(arg.as_os_str())).collect();
-        obj!("name" => name, "ready" => ready, "command" => args)
+    let argv = |cmd: Vec<OsString>| {
+        Json::Array(cmd.iter().map(|arg| Json::from(arg.as_os_str())).collect())
     };
+    let row = |name: &str, ready: bool, cmd: Vec<OsString>| obj!("name" => name, "ready" => ready, "command" => argv(cmd));
     let mut rows = vec![row(
         "native",
         ready,
         eval(format!("(wm-window-geometry {wid})")),
     )];
     if let Some(name) = probe.get("protocol").and_then(|v| v.string().ok()) {
-        rows.push(row(
-            name,
-            probe.get("ready") == Some(&true.into()),
-            helper("minde-browser", "tabs"),
-        ))
+        let available = probe.get("ready") == Some(&Json::Bool(true));
+        let mut protocol = row(name, available, helper("minde-browser", "tabs"));
+        if !available {
+            protocol.set(
+                "reason",
+                probe
+                    .get("reason")
+                    .cloned()
+                    .unwrap_or_else(|| "debug-unavailable".into()),
+            )?;
+        }
+        rows.push(protocol);
     }
-    let tree = helper("minde-a11y", "tree");
-    rows.push(row("a11y", probe_tree(wid, socket), tree));
+    let available = probe_tree(wid, socket);
+    let mut tree = row("a11y", available, helper("minde-a11y", "tree"));
+    if !available {
+        tree.set("reason", "no-a11y-tree".into())?;
+    }
+    rows.push(tree);
     let token: String = ws::random::<6>()?
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -250,6 +261,23 @@ pub fn rows(wid: &str, socket: &Path, probe: &Json) -> Result<Json> {
             .into(),
         ));
     }
+    let mut capture = ctl;
+    capture.extend([
+        "call".into(),
+        "screenshot".into(),
+        format!("((window . {wid}) (focus . #t) (grid . 100))").into(),
+        "--wait".into(),
+        "--json".into(),
+    ]);
+    visual.set("typed_command", argv(capture))?;
     rows.push(visual);
+    // The existing row order is also the preference order after native.
+    if let Some(best) = rows
+        .iter_mut()
+        .skip(1)
+        .find(|r| r.get("ready") == Some(&Json::Bool(true)))
+    {
+        best.set("recommended", true.into())?;
+    }
     Ok(Json::Array(rows))
 }
