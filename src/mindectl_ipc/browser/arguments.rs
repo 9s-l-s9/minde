@@ -12,6 +12,50 @@ pub(super) struct Config {
 }
 const HELP: &str = include_str!("help.txt");
 const BROKER_HELP: &str = include_str!("broker-help.txt");
+const SURFACES_HELP: &str = include_str!("surfaces-help.txt");
+
+/// Inspect only options owned by this program. Chromium arguments after a
+/// broker operand or -- must pass through unchanged, including --help.
+pub(crate) fn help(raw: &[OsString]) -> Option<&'static str> {
+    let broker = raw.first().is_some_and(|v| v == "broker");
+    let mut operation = None;
+    let mut args = raw[usize::from(broker)..].iter();
+    while let Some(arg) = args.next() {
+        let (key, inline) = option(arg);
+        match key.to_str()? {
+            "-h" | "--help" if inline.is_none() => {
+                return Some(if broker {
+                    BROKER_HELP
+                } else if operation == Some("surfaces") {
+                    SURFACES_HELP
+                } else {
+                    HELP
+                });
+            }
+            "--" => break,
+            "--chromium" if broker => {}
+            "--user-data-dir" if broker => {
+                if inline.is_none() {
+                    args.next()?;
+                }
+            }
+            _ if broker => break,
+            "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" | "--file" => {
+                if inline.is_none() {
+                    args.next()?;
+                }
+            }
+            // Only the operation selects the page. A positional eval
+            // expression can itself be "surfaces". Accept ID OP as well.
+            word if !word.starts_with('-') && !word.bytes().all(|b| b.is_ascii_digit()) => {
+                operation.get_or_insert(word);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn usage(out: &mut Output, msg: &str, broker: bool) -> i32 {
     let help = if broker { BROKER_HELP } else { HELP };
     let usage = help.split_once("\n\n").unwrap().0;
@@ -63,10 +107,6 @@ fn broker_args(raw: &[OsString], out: &mut Output) -> i32 {
         let (name, inline) = option(arg);
         match name.to_str() {
             Some("--") if inline.is_none() => break,
-            Some("-h" | "--help") if inline.is_none() => {
-                out.stdout.extend(BROKER_HELP.as_bytes());
-                return 0;
-            }
             Some("--chromium") if inline.is_none() => chromium = true,
             Some("--user-data-dir") => match value("--user-data-dir", inline, &mut args, out, true)
             {
@@ -120,6 +160,10 @@ fn numeric(v: &OsStr, label: &str, out: &mut Output) -> Result<String, i32> {
     })
 }
 pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
+    if let Some(text) = help(raw) {
+        out.stdout.extend_from_slice(text.as_bytes());
+        return Err(0);
+    }
     if raw.first().is_some_and(|v| v == "broker") {
         return Err(broker_args(&raw[1..], out));
     }
@@ -139,10 +183,6 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
             "--" if inline.is_none() => {
                 position.extend(args);
                 break;
-            }
-            "-h" | "--help" if inline.is_none() => {
-                out.stdout.extend(HELP.as_bytes());
-                return Err(0);
             }
             "--json" if inline.is_none() => {}
             "--all" if inline.is_none() => {
@@ -247,11 +287,12 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
     })
 }
 pub(super) fn mindectl(args: &[OsString], out: &mut Output, surfaces: bool) -> i32 {
-    if !surfaces
-        && args
-            .first()
-            .is_some_and(|v| v == "broker" || v == "--help" || v == "-h")
-    {
+    if let Some(text) = help(args) {
+        out.stdout
+            .extend_from_slice(if surfaces { SURFACES_HELP } else { text }.as_bytes());
+        return 0;
+    }
+    if !surfaces && args.first().is_some_and(|v| v == "broker") {
         return super::run_standalone(args, out);
     }
     if !surfaces && args.first().is_some_and(|v| v == "surfaces") {

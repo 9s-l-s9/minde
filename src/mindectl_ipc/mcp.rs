@@ -22,19 +22,35 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+const USAGE: &str = "usage: mindectl mcp\n";
 const MAX_REQUEST: usize = 1024 * 1024;
 const MAX_ARGS: usize = 256;
 const MAX_PNG_BYTES: usize = 8 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-const TOOL_DESCRIPTION: &str = "Run any mindectl command against Minde (Scheme IPC actions via call, query, eval, help; or out-of-process a11y, browser, and surfaces bridges). When call screenshot, call send-input!, or wait succeeds with an authorized PNG screenshot, the PNG is returned inline as an image content block beside the receipt text.";
+const TOOL_DESCRIPTION: &str = concat!(
+    "Run a one-shot mindectl command (up to 256 arguments, 1 MiB per request). ",
+    "Use query, help, call, eval, surfaces, a11y or browser. ",
+    "The tool rejects watch, subscribe, repl, batch, mcp and browser broker. ",
+    "Bridge batches cannot read stdin here. ",
+    r#"Omit path for an automatic screenshot name, e.g. ["call","screenshot","((window . 0))","--wait","--json"]. "#,
+    "An applied receipt from call screenshot, call send-input! or wait may include an ",
+    "authorized PNG up to 8 MiB. Inline delivery is best-effort while unlocked. Always check the receipt."
+);
+
+pub fn help(arguments: &[OsString]) -> Option<&'static str> {
+    match arguments {
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE),
+        _ => None,
+    }
+}
 
 /// `arguments` follow the word `mcp`. Speaks newline-delimited JSON-RPC 2.0 on
 /// stdin/stdout per the MCP 2024-11-05 stdio transport specification.
 pub fn run(arguments: &[OsString]) -> i32 {
     if !arguments.is_empty() {
-        eprintln!("usage: mindectl mcp");
+        eprint!("{USAGE}");
         return 2;
     }
     let stdin = io::stdin();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Browser control for explicitly opted-in, compositor-identified windows.
 mod arguments;
+pub(crate) use arguments::help;
 pub(crate) mod broker;
 mod client;
 pub(crate) mod frames;
@@ -19,7 +20,7 @@ use std::path::Path;
 use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_FRAME: usize = 32 * 1024 * 1024;
-const OPS: &[&str] = &[
+pub(crate) const OPS: &[&str] = &[
     "status",
     "tabs",
     "text",

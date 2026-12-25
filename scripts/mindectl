@@ -25,23 +25,25 @@ native_command() {
     esac
 }
 
-reject_target_options() {
+# Delay a target error until we know whether this is an offline help
+# request. Never dispatch a command with an injected target.
+duplicate_target=''
+scan_target_options() {
     target_command=$1
     if [ "$target_command" = surfaces ]; then shift; else shift 3; fi
     seen_window=false
     for arg do
         case $arg in
-            --ipc-socket|--ipc-socket=*) option=--ipc-socket ;;
+            --ipc-socket|--ipc-socket=*) duplicate_target=--ipc-socket ;;
             --window|--window=*)
                 if [ "$target_command" = surfaces ] && [ "$seen_window" = false ]; then
                     seen_window=true
                     continue
                 fi
-                option=--window ;;
+                duplicate_target=--window ;;
             *) continue ;;
         esac
-        echo "mindectl: provide $option only once" >&2
-        exit 2
+        return 0
     done
 }
 
@@ -49,15 +51,16 @@ case ${1:-} in
     a11y|browser)
         case ${2:-} in
             -h|--help|broker) ;;
-            *) if [ "$#" -ge 3 ]; then reject_target_options "$@"; fi ;;
+            *) if [ "$#" -ge 3 ]; then scan_target_options "$@"; fi ;;
         esac ;;
-    surfaces) reject_target_options "$@" ;;
+    surfaces) scan_target_options "$@" ;;
 esac
 
 case ${0##*/} in
     mindectl-guile) ;;
     *)
-        if [ -z "${MINDE_NO_NATIVE_CTL+x}${MINDE_GUILE+x}" ] && native_command "$@"; then
+        if [ -z "$duplicate_target" ] && [ -z "${MINDE_NO_NATIVE_CTL+x}${MINDE_GUILE+x}" ] &&
+            native_command "$@"; then
             for native in "$script_dir/mindectl-ipc" \
                           "$script_dir/../target/release/mindectl-ipc" \
                           "$script_dir/../target/debug/mindectl-ipc"; do
@@ -72,20 +75,6 @@ esac
 # line); developers can point it elsewhere with MINDE_GUILE.
 GUILE=${MINDE_GUILE:-guile}
 
-# Single derivation of every runtime path; the Scheme clients below receive
-# them as arguments instead of re-deriving them. Mirrors src/runtime_dir.rs
-# (sockets) and scheme/minde/status.scm (status.json).
-runtime_dir=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}/minde-$(id -u)}
-socket_path=$runtime_dir/minde-ipc.sock
-events_socket_path=$runtime_dir/minde-events.sock
-if [ -n "${MINDE_STATUS_PATH:-}" ]; then
-    status_path=$MINDE_STATUS_PATH
-elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-    status_path=$XDG_RUNTIME_DIR/minde/status.json
-else
-    status_path=$runtime_dir/status.json
-fi
-
 usage() {
     cat <<'EOF'
 usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
@@ -99,7 +88,7 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
-       mindectl batch
+       mindectl batch [--framed]
        mindectl mcp
        mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
        mindectl browser OP WINDOW-ID [OPTIONS]
@@ -111,13 +100,21 @@ usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
        mindectl subscribe --events
        mindectl doctor screencast
        mindectl report --output DIRECTORY
+       mindectl -h|--help
+       mindectl -V|--version
+
+Use mindectl COMMAND --help for local usage without connecting to a session.
 
 Start with mindectl surfaces [WINDOW-ID] (routes browser, a11y, or visual), mindectl help, or mindectl a11y --help.
 
---scheme/--machine preserve the complete IPC envelope; --json projects typed
-control data and tags arbitrary Scheme values as {"$scheme":"..."}.
+For control commands, --scheme/--machine preserve the IPC envelope.
+--json projects typed data and tags arbitrary Scheme values as {"$scheme":"..."}.
+Batch reads a JSON argument array per line. Use --framed for binary input/output.
 Exit codes: 0 success, 1 operation error, 2 usage error, 3 transport/observation
-failure. A timeout never cancels an action; inspect its receipt before retrying.
+failure. A timeout never cancels an action. Inspect its receipt before retrying.
+
+Minde home page: https://github.com/9s-l-s9/minde
+Report bugs at https://github.com/9s-l-s9/minde/issues
 EOF
 }
 
@@ -143,6 +140,194 @@ client_modules() {
         fi
     done
 }
+
+a11y_help() {
+    cat <<'A11Y_HELP'
+usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]
+
+tree                   List widget roles and names (--depth N, --interactive, --bounds).
+find                   Return the unique widget and its window-relative bounds.
+locate                 Also map verified widget bounds to global logical pixels.
+inspect                Read widget state, text, value and advertised actions.
+focus                  Ask the widget to take keyboard focus.
+invoke --action NAME   Perform an advertised action by its exact name.
+click                  Activate a button or another clickable widget.
+set-text --value TEXT  Replace an editable field's contents.
+select --value NAME    Choose a named entry in a selection widget.
+batch                  Run multiple operations against one window.
+
+Match --role ROLE and/or --name NAME exactly. Eligible unnamed widgets can
+match their labelled-by text. Narrow the search with --within-role ROLE
+and/or --within-name NAME. Attach values starting with -- as --value=--foo.
+Use --depth N to search N levels below each root. Tree defaults to depth 6.
+Each traversal has a 4096-node cap. Tree --interactive lists visible, enabled
+input widgets. Add --bounds for focus, editability and window-relative bounds
+(up to 256 rows). Bounds can be null. Output is JSON (--json accepted).
+
+Batch reads a JSON array from stdin. Earlier steps may already have run on error.
+  [{"op": "tree", "interactive": true, "bounds": true}]
+The local helper passes --permit ID for a single authorized click or text edit.
+List window IDs with mindectl query desktop --json.
+A11Y_HELP
+}
+
+version() {
+    # Installed launchers carry the same revision as the native executable.
+    # In a checkout mirror build_revision.rs without refreshing the index.
+    revision=${MINDE_BUILD_REVISION:-}
+    if [ -z "$revision" ] && [ -e "$script_dir/../.git" ]; then
+        revision=$(git --no-optional-locks -C "$script_dir/.." describe --always --abbrev=12 2>/dev/null || :)
+        if [ -n "$revision" ]; then
+            git --no-optional-locks -C "$script_dir/.." diff --no-ext-diff --no-textconv --quiet HEAD -- 2>/dev/null ||
+                case $? in 1) revision=$revision-dirty ;; *) revision=unknown ;; esac
+        fi
+    fi
+    printf 'mindectl (minde) 1.0.0-rc1 (%s)\n' "${revision:-unknown}"
+    cat <<'EOF'
+Copyright (C) 2026 Samuel Schmidt
+License GPL-3.0-or-later (GNU GPL version 3 or later).
+This is free software. You may change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.
+Minde home page: https://github.com/9s-l-s9/minde
+Report bugs at https://github.com/9s-l-s9/minde/issues
+EOF
+}
+
+# These pages are also embedded in the native client. Do not start Guile,
+# source user configuration, validate a file or connect just to show usage.
+control_help() {
+    topic=$1
+    action=${2:-ACTION}
+    case "$topic" in
+        call)
+            case "$action" in
+                ''|[!a-zA-Z]*|*[!a-zA-Z0-9_!?-]*) action=ACTION ;;
+            esac
+            if [ "${#action}" -gt 64 ]; then action=ACTION; fi ;;
+        query|eval|help|search|wait|watch|events-since|request|capabilities|guide|repl|check-config|subscribe|doctor|report)
+            action=ACTION ;;
+        *) return ;;
+    esac
+    client_modules
+    printing=false
+    while IFS= read -r line; do
+        case "$line" in
+            "usage: mindectl $topic"|"usage: mindectl $topic "*) printing=true ;;
+            '') if "$printing"; then break; fi ;;
+        esac
+        if "$printing"; then
+            case "$line" in
+                *ACTION*) printf '%s%s%s\n' "${line%%ACTION*}" "$action" "${line#*ACTION}" ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        fi
+    done < "$modules/minde/control-help.txt"
+    exit 0
+}
+
+browser_help() {
+    # A checkout can print help even before the native helper is built.
+    case $1 in
+        surfaces) page=surfaces-help.txt; set -- surfaces --help ;;
+        broker) page=broker-help.txt; set -- broker --help ;;
+        *) page=help.txt; set -- --help ;;
+    esac
+    if [ -f "$script_dir/../src/mindectl_ipc/browser/$page" ]; then
+        cat "$script_dir/../src/mindectl_ipc/browser/$page"
+        exit 0
+    fi
+    exec "$script_dir/minde-browser" "$@"
+}
+
+# Match control-client.scm and cli.rs. In particular -h can be an expression,
+# action argument, file name, search term, topic, receipt ID or option value.
+local_info() {
+    case ${1:-} in
+        -h|--help) usage; exit 0 ;;
+        -V|--version) version; exit 0 ;;
+        batch|mcp)
+            stream=$1
+            shift
+            if [ "$stream" = batch ] && [ "${1:-}" = --framed ]; then shift; fi
+            [ "$#" -eq 1 ] || return 0
+            case $1 in
+                -h|--help)
+                    if [ "$stream" = batch ]; then echo 'usage: mindectl batch [--framed]'
+                    else echo 'usage: mindectl mcp'; fi
+                    exit 0 ;;
+            esac
+            return 0 ;;
+    esac
+    topic='' first='' operands=0 help_flag=''
+    while [ "$#" -gt 0 ]; do
+        word=$1
+        shift
+        if [ "$topic" = browser ] && [ "$first" = broker ]; then
+            case "$word" in
+                -h|--help) browser_help broker ;;
+                --chromium|--user-data-dir=*) continue ;;
+                --user-data-dir) [ "$#" -gt 0 ] || return 0; shift; continue ;;
+                *) return 0 ;;
+            esac
+        fi
+        case "$word" in
+            --) break ;;
+            --session|--revision|--request-id|--timeout-ms|--count|--output|--window|--pid|--title|--ipc-socket|--permit|--role|--name|--within-role|--within-name|--depth|--action|--value|--selector|--expression|--file)
+                [ "$#" -gt 0 ] || return 0
+                shift; continue ;;
+            --machine|--scheme|--json|--backtrace|--live|--wait|--events|--interactive|--bounds|--all)
+                continue ;;
+            --help) help_flag=long; break ;;
+            -h) help_flag=short ;;
+            --*=*) case "$topic" in a11y|browser|surfaces) continue ;; *) return 0 ;; esac ;;
+            --*) return 0 ;;
+        esac
+        if [ -z "$topic" ]; then
+            if [ "$word" = -h ]; then usage; exit 0; fi
+            topic=$word
+        else
+            operands=$((operands + 1))
+            if [ "$operands" -eq 1 ]; then
+                first=$word
+            elif [ "$topic" = browser ] && [ "$operands" -eq 2 ] && [ "$word" = surfaces ]; then
+                case $first in ''|*[!0-9]*) ;; *) first=surfaces ;; esac
+            fi
+        fi
+    done
+    [ -n "$help_flag" ] || return 0
+    case "$topic" in
+        '') usage; exit 0 ;;
+        a11y) a11y_help; exit 0 ;;
+        browser) browser_help "$first" ;;
+        surfaces) browser_help surfaces ;;
+    esac
+    if [ "$help_flag" = short ]; then
+        case "$topic/$operands" in
+            eval/1|help/1|search/1|wait/1|check-config/1|call/2|guide/2) return 0 ;;
+        esac
+    fi
+    control_help "$topic" "$first"
+}
+
+local_info "$@"
+if [ -n "$duplicate_target" ]; then
+    echo "mindectl: provide $duplicate_target only once" >&2
+    exit 2
+fi
+
+# Single derivation of every runtime path; the Scheme clients below receive
+# them as arguments instead of re-deriving them. Mirrors src/runtime_dir.rs
+# (sockets) and scheme/minde/status.scm (status.json).
+runtime_dir=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}/minde-$(id -u)}
+socket_path=$runtime_dir/minde-ipc.sock
+events_socket_path=$runtime_dir/minde-events.sock
+if [ -n "${MINDE_STATUS_PATH:-}" ]; then
+    status_path=$MINDE_STATUS_PATH
+elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    status_path=$XDG_RUNTIME_DIR/minde/status.json
+else
+    status_path=$runtime_dir/status.json
+fi
 
 control_client() {
     client_modules
@@ -318,33 +503,6 @@ case "$command" in
     a11y)
         shift
         helper=$script_dir/minde-a11y
-        case ${1:-} in
-            -h|--help)
-                cat <<'A11Y_HELP'
-usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]
-
-tree                   List widget roles and names (--depth N, --interactive, --bounds).
-find                   Return the unique widget and its window-relative bounds.
-locate                 Also map verified widget bounds to global logical pixels.
-inspect                Read widget state, text, value and advertised actions.
-focus                  Ask the widget to take keyboard focus.
-invoke --action NAME   Perform an advertised action by its exact name.
-click                  Activate a button or another clickable widget.
-set-text --value TEXT  Replace an editable field's contents.
-select --value NAME    Choose a named entry in a selection widget.
-batch                  Run multiple operations against one window.
-
-Use --role ROLE and/or --name NAME to identify a widget. Limit the search to
-a subtree with --within-role ROLE and/or --within-name NAME. Use --depth N
-to limit each lookup to N levels below its root. Output is JSON (--json accepted).
-With tree, --interactive lists only visible, enabled widgets that accept input,
-and --bounds adds focused, editable and window-relative bounds (up to 256 rows).
-In a batch, use {"op": "tree", "interactive": true, "bounds": true}.
-The local helper passes --permit ID for a single authorized click or text edit.
-List window IDs with: mindectl query desktop --json
-A11Y_HELP
-                exit 0 ;;
-        esac
         [ "$#" -ge 2 ] || { usage >&2; exit 2; }
         op=$1
         id=$2
@@ -518,9 +676,6 @@ A11Y_HELP
             exit 2
         fi
         write_report "$3"
-        ;;
-    -h|--help)
-        usage
         ;;
     *)
         usage >&2

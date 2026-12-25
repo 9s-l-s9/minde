@@ -1777,3 +1777,49 @@ fn wave6_a11y_labelled_by_resolves_unnamed_input_and_ignores_controlled_by() {
     );
     assert!(stale.state.lock().unwrap().mutations.is_empty());
 }
+
+#[test]
+fn operation_help_precedes_target_checks_but_never_consumes_option_values() {
+    let f = Fixture::new("interactive");
+    let help = include_str!("../src/mindectl_ipc/a11y/help.txt");
+    for phrase in [
+        r#"[{"op": "tree", "interactive": true, "bounds": true}]"#,
+        "depth 6",
+        "4096",
+        "labelled-by",
+        "--value=--foo",
+    ] {
+        assert!(help.contains(phrase), "{help}");
+    }
+    for op in [
+        "tree", "find", "locate", "inspect", "focus", "invoke", "click", "set-text", "select",
+        "batch",
+    ] {
+        for flag in ["-h", "--help"] {
+            for args in [&[op, flag][..], &[op, "42", flag]] {
+                let output = f.call(args, "");
+                assert!(output.stderr.is_empty());
+                assert_eq!(status(output, 0), help);
+            }
+        }
+    }
+    let missing = f.call(&["set-text", "42", "--value", "--help"], "");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--value requires a value"));
+    assert_eq!(status(missing, 2), "");
+    assert!(f.state.lock().unwrap().queries.is_empty());
+    let example = help
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("[{"))
+        .unwrap();
+    let result = status(f.call(&["batch", "42"], example), 0);
+    assert!(result.contains(r#""bounds":"#), "{result}");
+    err(&f, &["find", "42", "--name", "-h"], "not-found");
+    for value in ["--value=--help", "--value=-h"] {
+        status(f.call(&["set-text", "42", "--role", "text", value], ""), 0);
+    }
+    let state = f.state.lock().unwrap();
+    assert_eq!(state.mutations.len(), 2);
+    assert!(state.mutations[0].contains("--help"));
+    assert!(state.mutations[1].contains("-h"));
+}

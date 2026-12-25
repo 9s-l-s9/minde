@@ -1427,3 +1427,194 @@ fn eval_is_fast_against_a_mock() {
     assert!(per_run < Duration::from_millis(200));
     assert_eq!(mock.finish().len(), 20);
 }
+
+/// One private socket and an enabled trace catch both kinds of unwanted
+/// work. Neither launcher should need a working Guile interpreter for help.
+fn offline(args: &[&str]) -> String {
+    let mock = Mock::start(&Script::default());
+    let state = mock.dir.join("minde");
+    std::fs::create_dir(&state).unwrap();
+    let trace = state.join("trace.jsonl");
+    std::fs::write(&trace, "").unwrap();
+    let mut baseline = None;
+    for (program, forced) in [
+        (env!("CARGO_BIN_EXE_mindectl-ipc"), false),
+        ("scripts/mindectl", false),
+        ("scripts/mindectl", true),
+    ] {
+        let mut cmd = Command::new(program);
+        native_env(&mut cmd, &mock.dir, Guile::Absent);
+        cmd.args(args)
+            .current_dir(repo())
+            .env_remove("MINDE_ENTRYPOINT")
+            .env("XDG_STATE_HOME", &mock.dir);
+        if forced {
+            cmd.env("MINDE_NO_NATIVE_CTL", "1")
+                .env("MINDE_GUILE", mock.dir.join("missing"));
+        }
+        let (status, stdout, stderr) = run_with_timeout(cmd, Duration::from_secs(5));
+        assert_eq!(status, 0, "{program} {args:?}: {}", lossy(&stderr));
+        assert!(stderr.is_empty(), "{program} {args:?}: {}", lossy(&stderr));
+        assert!(!stdout.is_empty());
+        if let Some(expected) = &baseline {
+            assert_eq!(
+                expected,
+                &lossy(&stdout),
+                "{program} {args:?}, forced={forced}"
+            );
+        } else {
+            baseline = Some(lossy(&stdout));
+        }
+    }
+    assert!(std::fs::read(trace).unwrap().is_empty(), "{args:?}");
+    assert!(mock.finish().is_empty(), "{args:?}");
+    baseline.unwrap()
+}
+
+#[test]
+fn offline_help_and_version_match_both_launchers() {
+    let version = offline(&["--version"]);
+    assert_eq!(version, offline(&["-V"]));
+    assert!(version.starts_with(concat!(
+        "mindectl (minde) ",
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("MINDE_BUILD_REVISION"),
+        ")\n"
+    )));
+    for phrase in [
+        env!("CARGO_PKG_LICENSE"),
+        env!("CARGO_PKG_REPOSITORY"),
+        "Copyright",
+        "NO WARRANTY",
+    ] {
+        assert!(version.contains(phrase), "{version}");
+    }
+    let global = offline(&["--help"]);
+    assert_eq!(global, offline(&["-h"]));
+    assert!(global.contains("batch [--framed]") && global.contains("--version"));
+    for prefix in [
+        &["mcp"][..],
+        &["batch"],
+        &["batch", "--framed"],
+        &["a11y"],
+        &["a11y", "batch"],
+        &["a11y", "tree", "7", "--interactive"],
+        &["browser"],
+        &["browser", "fill"],
+        &["browser", "7", "fill"],
+        &["browser", "broker", "--chromium"],
+        &["browser", "surfaces"],
+        &["browser", "7", "surfaces"],
+        &["browser", "surfaces", "--json", "--window", "7"],
+        &["browser", "--json", "surfaces", "--window=7"],
+        &["browser", "eval", "7", "surfaces"],
+        &["surfaces"],
+        &["surfaces", "--window", "17"],
+    ] {
+        let help = offline(&[prefix, &["--help"]].concat());
+        assert_eq!(help, offline(&[prefix, &["-h"]].concat()));
+        assert!(help.starts_with("usage: "), "{prefix:?} {help}");
+    }
+}
+
+#[test]
+fn offline_control_help_matches_direct_guile_without_a_request() {
+    let mut driver = guile_available().then(GuileDriver::start);
+    for prefix in [
+        &["call"][..],
+        &["call", "send-input!"],
+        &["call", "custom-action!"],
+        &["call", "screenshot", "()"],
+        &["--json", "call", "--session", "s", "screenshot"],
+        &["query"],
+        &["query", "desktop"],
+        &["query", "windows"],
+        &["query", "state", "--json"],
+        &["eval"],
+        &["eval", "(error)"],
+        &["help"],
+        &["search"],
+        &["wait"],
+        &["watch"],
+        &["events-since"],
+        &["request"],
+        &["capabilities"],
+        &["guide"],
+        &["repl"],
+        &["check-config"],
+        &["subscribe"],
+        &["subscribe", "--events"],
+        &["doctor"],
+        &["doctor", "screencast"],
+        &["report"],
+        &["report", "--output", "/dev/null"],
+    ] {
+        for flag in ["--help", "-h"] {
+            if flag == "-h"
+                && matches!(
+                    prefix,
+                    ["eval" | "search" | "wait" | "help" | "check-config"]
+                        | ["call", _]
+                        | ["--json", "call", ..]
+                )
+            {
+                continue;
+            }
+            let args = [prefix, &[flag]].concat();
+            let text = offline(&args);
+            let topic = prefix.iter().find(|word| !word.starts_with('-')).unwrap();
+            assert!(
+                text.starts_with(&format!("usage: mindectl {topic}")),
+                "{args:?} {text}"
+            );
+            if let ["call", action, ..] = prefix {
+                assert!(text.contains(&format!("mindectl help {action}")), "{text}");
+            }
+            if let Some(driver) = &mut driver {
+                let guile = driver.run(&args, &Script::default());
+                assert_eq!(guile.status, 0, "{args:?} {guile:?}");
+                assert!(
+                    guile.requests.is_empty() && guile.stderr.is_empty(),
+                    "{guile:?}"
+                );
+                assert_eq!(text, guile.stdout, "{args:?}");
+            }
+        }
+    }
+    assert!(!offline(&["call", "untrusted\nname", "--help"]).contains("untrusted"));
+}
+
+#[test]
+fn help_shaped_operands_and_option_values_still_reach_the_compositor() {
+    let mut driver = guile_available().then(GuileDriver::start);
+    for (args, request) in [
+        (&["eval", "-h"][..], "-h"),
+        (&["help", "-h"], "(describe-action (quote -h))"),
+        (&["search", "-h"], r#"(search-actions "-h")"#),
+        (&["wait", "-h"], r#"(action-status "-h")"#),
+        (
+            &["wait", "s:1", "--session", "--help"],
+            r#"(action-status "s:1" #:session "--help")"#,
+        ),
+        (
+            &["call", "windows", "-h", "--request-id", "s:1"],
+            r#"(perform-action! (quote windows) (quote -h) #:request-id "s:1")"#,
+        ),
+        (
+            &["call", "windows", "()", "--request-id", "--help"],
+            r#"(perform-action! (quote windows) (quote ()) #:request-id "--help")"#,
+        ),
+    ] {
+        let script = Script {
+            steps: vec![r(DONE)],
+            ..Script::default()
+        };
+        let response = run_native(args, &script, Guile::Absent);
+        assert_eq!(response.requests, [request], "{args:?} {response:?}");
+        if let Some(driver) = &mut driver {
+            assert_eq!(response, driver.run(args, &script), "{args:?}");
+            assert_eq!(response, run_shell(args, &script), "{args:?}");
+        }
+    }
+}

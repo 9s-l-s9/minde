@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const MAX_BODY: usize = 16 << 20;
 const USAGE: &str = "usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]\n";
 const STANDALONE: &str = "usage: minde-a11y OPERATION (--window ID [--ipc-socket PATH] | --pid PID --title TITLE) [OPTIONS]\n";
-const OPS: &[&str] = &[
+pub(crate) const OPS: &[&str] = &[
     "tree", "find", "locate", "inspect", "focus", "invoke", "click", "set-text", "select", "batch",
 ];
 type Res<T> = Result<T, Failure>;
@@ -396,12 +396,33 @@ impl Args {
     }
 }
 
+/// A value belongs to the preceding option even when it looks like help.
+/// Let the parser diagnose a missing value such as --value --help.
+pub fn help(args: &[OsString], standalone: bool) -> Option<&'static str> {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.to_str()? {
+            "--help" | "-h" => {
+                return Some(if standalone {
+                    STANDALONE
+                } else {
+                    include_str!("help.txt")
+                });
+            }
+            "--" => break,
+            "--interactive" | "--bounds" | "--json" => {}
+            option if option.starts_with("--") && !option.contains('=') => {
+                rest.next()?;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn run(args: &[OsString], out: &mut Output) -> i32 {
-    if args
-        .first()
-        .is_some_and(|arg| arg == "-h" || arg == "--help")
-    {
-        out.stdout.extend_from_slice(include_bytes!("help.txt"));
+    if let Some(text) = help(args, false) {
+        out.stdout.extend_from_slice(text.as_bytes());
         return 0;
     }
     let usage = |out: &mut Output| {
@@ -665,8 +686,8 @@ fn partial(header: &str, index: usize, completed: &str) -> String {
     format!(r#"{{{header}, "failed_index": {index}, "completed": [{completed}]}}"#)
 }
 pub fn run_standalone(args: &[OsString], out: &mut Output) -> i32 {
-    if args.iter().any(|s| s == "--help" || s == "-h") {
-        out.stdout.extend_from_slice(STANDALONE.as_bytes());
+    if let Some(text) = help(args, true) {
+        out.stdout.extend_from_slice(text.as_bytes());
         return 0;
     }
     let args = match Args::parse(args) {

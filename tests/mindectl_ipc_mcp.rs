@@ -127,6 +127,21 @@ fn mcp_inlines_authorized_png_and_respects_lock_and_rejects_nested() {
     let tools = send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, true);
     assert!(tools.contains(r#""name":"minde""#), "{tools}");
 
+    for phrase in [
+        "one-shot",
+        "256 arguments",
+        "1 MiB",
+        "watch, subscribe, repl, batch, mcp",
+        "browser broker",
+        r#"[\"call\",\"screenshot\",\"((window . 0))\",\"--wait\",\"--json\"]"#,
+        "applied",
+        "authorized PNG",
+        "8 MiB",
+        "best-effort",
+    ] {
+        assert!(tools.contains(phrase), "missing {phrase:?} in {tools}");
+    }
+
     // 2. Query works and returns text only.
     let q = send(
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"minde","arguments":{"args":["query","windows","--json"]}}}"#,
@@ -160,8 +175,22 @@ fn mcp_inlines_authorized_png_and_respects_lock_and_rejects_nested() {
     assert!(nested.contains(r#""isError":true"#), "{nested}");
     assert!(nested.contains("nested mcp"), "{nested}");
 
-    drop(send);
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn mcp_help_is_plain_stdout_before_the_protocol_starts() {
+    for flag in ["-h", "--help"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mindectl-ipc"))
+            .args(["mcp", flag])
+            .env("MINDE_GUILE_CLIENT", "/dev/null")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"usage: mindectl mcp\n");
+        assert!(out.stderr.is_empty());
+    }
 }

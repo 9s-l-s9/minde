@@ -42,6 +42,14 @@ fn main() {
         .filter(|name| matches!(*name, "minde-a11y" | "minde-browser"))
         .or_else(|| entrypoint.as_deref().and_then(|name| name.to_str()));
     let tool = standalone.and_then(|name| name.strip_prefix("minde-"));
+    let mut out = output::Output::direct();
+    if let Some(text) = cli::local_info(tool, &arguments) {
+        out.stdout.extend_from_slice(text.as_bytes());
+        if let Err(error) = out.flush() {
+            std::process::exit(output::write_error(error));
+        }
+        return;
+    }
     let is_mcp = standalone.is_none() && arguments.first().is_some_and(|a| a == "mcp");
     if !is_mcp {
         trace::begin(
@@ -49,7 +57,6 @@ fn main() {
             &arguments,
         );
     }
-    let mut out = output::Output::direct();
     let code = match standalone {
         Some("minde-a11y") => a11y::run_standalone(&arguments, &mut out),
         Some("minde-browser") => browser::run_standalone(&arguments, &mut out),

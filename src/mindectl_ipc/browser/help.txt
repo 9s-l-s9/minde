@@ -4,28 +4,28 @@ usage: minde-browser [-h] [--window WINDOW] [--json] [--ipc-socket IPC_SOCKET]
                      {status,tabs,text,eval,find,click,fill,upload,screenshot,batch,surfaces}
                      [WINDOW-ID]
 
-Control an explicitly debug-enabled browser belonging to a minde window.
+Control a debug-enabled browser belonging to a Minde window.
+Use mindectl browser OP WINDOW-ID [OPTIONS] or mindectl browser WINDOW-ID OP.
+Standalone minde-browser also accepts --ipc-socket PATH and --window ID.
+For surfaces the window ID is optional. Omit it to list all windows.
 
-positional arguments:
-  {status,tabs,text,eval,find,click,fill,upload,screenshot,batch,surfaces}
-  WINDOW-ID             target window ID (omit for surfaces to list all
-                        windows)
+status                        Probe the debugger. Success can mean ready=false.
+tabs                          List browser tabs.
+text [--selector CSS]         Read the page or a single element.
+eval --expression JS          Evaluate JavaScript (or pass JS positionally).
+find --selector CSS [--all]   Return metadata and window-relative visible bounds.
+click --selector CSS          Activate an element.
+fill --selector CSS --value VALUE
+                              Replace text or choose an option.
+upload --selector CSS --file PATH
+                              Set a file input to a local file.
+screenshot                    Return the page PNG in JSON.
+batch                         Read a JSON array from stdin, e.g. [{"op":"text"}].
+surfaces [WINDOW-ID]          List control methods for one window or all windows.
 
-options:
-  -h, --help            show this help message and exit
-  --window WINDOW       alternative to the positional window ID
-  --json                emit JSON output (the default for all operations)
-  --ipc-socket IPC_SOCKET
-  --selector SELECTOR   CSS selector, unique within the selected page (or
-                        multi-match when paired with find --all)
-  --all                 for find only: return up to 50 matching elements in
-                        DOM order (metadata and visible bounds, no field values)
-  --expression EXPRESSION
-                        JavaScript expression for eval (or pass positionally)
-  --value VALUE         replacement text or option for fill
-  --file PATH           local file path for upload on a file input
-
-batch reads a JSON array from stdin, e.g. [{"op":"text"}]. find returns
-window-relative visible bounds. Chromium estimates the viewport origin from
-frame dimensions. Docked panes can shift that origin. Use broker --help for
-pipe mode.
+Selectors must be unique unless find --all is used (up to 50 in DOM order).
+Bounds can be null. Chromium estimates the viewport origin from frame dimensions.
+Docked panes can shift that origin. Attach dash-leading text as --value=--foo.
+Page operations require a focused window and an active page matching its title.
+Batch checks this even for status and tabs. Earlier operations may have run on error.
+Output is JSON by default (--json accepted). Use broker --help for pipe mode.

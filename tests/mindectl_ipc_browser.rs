@@ -1800,3 +1800,53 @@ fn javascript_can_return_and_accept_unpaired_utf16_code_units() {
         assert!(source.compact().contains(r"'\ud800'"));
     }
 }
+
+#[test]
+fn browser_help_precedes_the_window_and_respects_option_values_and_passthrough() {
+    let page = include_str!("../src/mindectl_ipc/browser/help.txt");
+    let surfaces = include_str!("../src/mindectl_ipc/browser/surfaces-help.txt");
+    for flag in ["--help", "-h"] {
+        for op in browser::OPS {
+            let expected = if *op == "surfaces" { surfaces } else { page };
+            for raw in [vec![*op, flag], vec![*op, "7", flag], vec!["7", *op, flag]] {
+                let mut out = output::Output::captured();
+                let args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+                assert_eq!(browser::run_mindectl_browser(&args, &mut out), 0, "{raw:?}");
+                assert!(out.stderr.is_empty());
+                assert_eq!(out.stdout, expected.as_bytes());
+            }
+        }
+        let eval = ["eval".into(), "7".into(), "surfaces".into(), flag.into()];
+        assert_eq!(browser::help(&eval), Some(page));
+        let mut out = output::Output::captured();
+        assert_eq!(browser::run_mindectl_surfaces(&[flag.into()], &mut out), 0);
+        assert!(out.stderr.is_empty());
+        assert_eq!(out.stdout, surfaces.as_bytes());
+        assert!(surfaces.starts_with("usage: mindectl surfaces [WINDOW-ID]"));
+        let mut out = output::Output::captured();
+        assert_eq!(
+            browser::run_mindectl_browser(&["broker".into(), flag.into()], &mut out),
+            0
+        );
+        assert!(out.stdout.starts_with(b"usage: minde-browser broker "));
+        for raw in [
+            &["eval", "7", "--", flag][..],
+            &["fill", "7", "--value", flag],
+            &["broker", "--chromium", "--", flag],
+            &["broker", "--chromium", "about:blank", flag],
+            &["broker", "--user-data-dir", flag],
+        ] {
+            let args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            assert!(browser::help(&args).is_none(), "{raw:?}");
+        }
+    }
+    for phrase in [
+        "ready=false",
+        "find --selector",
+        "click --selector",
+        "fill --selector CSS --value",
+        "upload --selector CSS --file",
+    ] {
+        assert!(page.contains(phrase), "{page}");
+    }
+}

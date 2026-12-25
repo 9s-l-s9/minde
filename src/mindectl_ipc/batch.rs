@@ -35,7 +35,16 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 
+const USAGE: &str = "usage: mindectl batch [--framed]\n";
 const MAX_REQUEST: usize = 1024 * 1024;
+
+pub fn help(arguments: &[OsString]) -> Option<&'static str> {
+    match arguments {
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE),
+        [framed, flag] if framed == "--framed" && (flag == "--help" || flag == "-h") => Some(USAGE),
+        _ => None,
+    }
+}
 
 /// ARGUMENTS follow the word `batch`. Reads stdin, writes stdout.
 pub fn run(arguments: &[OsString]) -> i32 {
@@ -43,7 +52,7 @@ pub fn run(arguments: &[OsString]) -> i32 {
         [] => false,
         [flag] if flag == "--framed" => true,
         _ => {
-            eprintln!("usage: mindectl batch [--framed]");
+            eprint!("{USAGE}");
             return 2;
         }
     };

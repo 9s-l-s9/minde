@@ -1,0 +1,12 @@
+usage: mindectl surfaces [WINDOW-ID] [--json]
+       mindectl browser surfaces [WINDOW-ID] [--json]
+       minde-browser surfaces [WINDOW-ID] [--ipc-socket PATH] [--json]
+
+List control methods for one window or omit WINDOW-ID to inspect all windows.
+You can also specify --window ID. Output is JSON. A single window returns
+surface rows in result. With no ID, each window has surfaces or its own error.
+
+Check ready before using a command. A failed probe can include a reason.
+The recommended ready method prefers CDP or Marionette, then a11y, then
+visual capture. The visual row includes a typed_command for a screenshot.
+Readiness does not guarantee focus or authorization. No command is run for you.

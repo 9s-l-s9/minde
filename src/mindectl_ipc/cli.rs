@@ -30,7 +30,7 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
        mindectl events-since SEQUENCE [--session S] [--scheme|--json]
        mindectl watch [--scheme|--json] [--count N]
-       mindectl batch
+       mindectl batch [--framed]
        mindectl mcp
        mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
        mindectl browser OP WINDOW-ID [OPTIONS]
@@ -42,14 +42,134 @@ const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--
        mindectl subscribe --events
        mindectl doctor screencast
        mindectl report --output DIRECTORY
+       mindectl -h|--help
+       mindectl -V|--version
+
+Use mindectl COMMAND --help for local usage without connecting to a session.
 
 Start with mindectl surfaces [WINDOW-ID] (routes browser, a11y, or visual), mindectl help, or mindectl a11y --help.
 
---scheme/--machine preserve the complete IPC envelope; --json projects typed
-control data and tags arbitrary Scheme values as {"$scheme":"..."}.
+For control commands, --scheme/--machine preserve the IPC envelope.
+--json projects typed data and tags arbitrary Scheme values as {"$scheme":"..."}.
+Batch reads a JSON argument array per line. Use --framed for binary input/output.
 Exit codes: 0 success, 1 operation error, 2 usage error, 3 transport/observation
-failure. A timeout never cancels an action; inspect its receipt before retrying.
+failure. A timeout never cancels an action. Inspect its receipt before retrying.
+
+Minde home page: https://github.com/9s-l-s9/minde
+Report bugs at https://github.com/9s-l-s9/minde/issues
 "#;
+
+/// Shared with the launcher and (minde control-client). Each paragraph
+/// starts with "usage: mindectl COMMAND".
+const COMMAND_HELP: &str = include_str!("../../scheme/minde/control-help.txt");
+
+fn version(program: &str) -> String {
+    format!(
+        "{program} ({}) {} ({})\n\
+         Copyright (C) 2026 Samuel Schmidt\n\
+         License {} (GNU GPL version 3 or later).\n\
+         This is free software. You may change and redistribute it.\n\
+         There is NO WARRANTY, to the extent permitted by law.\n\
+         Minde home page: {}\n\
+         Report bugs at {}/issues\n",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        env!("MINDE_BUILD_REVISION"),
+        env!("CARGO_PKG_LICENSE"),
+        env!("CARGO_PKG_REPOSITORY"),
+        env!("CARGO_PKG_REPOSITORY"),
+    )
+}
+
+/// Resolve local information before tracing, delegation, IPC or reading
+/// stdin. Bridge parsers own their option arities and broker passthrough.
+pub fn local_info(tool: Option<&str>, args: &[OsString]) -> Option<String> {
+    let first = args.first()?.to_str()?;
+    if matches!(first, "--version" | "-V") {
+        return Some(version(match tool {
+            Some("a11y") => "minde-a11y",
+            Some("browser") => "minde-browser",
+            _ => "mindectl",
+        }));
+    }
+    let help = match tool {
+        Some("a11y") => super::a11y::help(args, true),
+        Some("browser") => super::browser::help(args),
+        _ => match first {
+            "a11y" => super::a11y::help(&args[1..], false),
+            "browser" => super::browser::help(&args[1..]),
+            "surfaces" => super::browser::help(args),
+            "batch" => super::batch::help(&args[1..]),
+            "mcp" => super::mcp::help(&args[1..]),
+            _ => return control_help(args),
+        },
+    };
+    help.map(str::to_owned)
+}
+
+fn control_help(args: &[OsString]) -> Option<String> {
+    let mut command = None;
+    let mut action = None;
+    let mut operands = 0;
+    let mut short = false;
+    let mut long = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let word = arg.to_str().unwrap_or_default();
+        match word {
+            "--" => break,
+            "--session" | "--revision" | "--request-id" | "--timeout-ms" | "--count"
+            | "--output" => {
+                rest.next()?;
+            }
+            "--machine" | "--scheme" | "--json" | "--backtrace" | "--live" | "--wait"
+            | "--events" => {}
+            "--help" => {
+                long = true;
+                break;
+            }
+            "-h" if command.is_none() => return Some(USAGE.to_owned()),
+            _ if word.starts_with("--") => return None,
+            _ if command.is_none() => command = Some(word),
+            _ => {
+                operands += 1;
+                short |= word == "-h";
+                if operands == 1 && command == Some("call") {
+                    action = Some(word);
+                }
+            }
+        }
+    }
+    if !long && !short {
+        return None;
+    }
+    let Some(command) = command else {
+        return Some(USAGE.to_owned());
+    };
+    // These are already legal argument lists with a literal "-h".
+    if !long
+        && matches!(
+            (command, operands),
+            ("eval" | "help" | "search" | "wait" | "check-config", 1) | ("call" | "guide", 2)
+        )
+    {
+        return None;
+    }
+    let page = COMMAND_HELP
+        .split("\n\n")
+        .find(|page| page.split_ascii_whitespace().nth(2) == Some(command))?;
+    let mut text = format!("{}\n", page.trim_end());
+    if let Some(name) = action
+        && name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_!?".contains(&b))
+    {
+        text = text.replace("ACTION", name);
+    }
+    Some(text)
+}
 
 /// `windows-snapshot` with the fallback for an older compositor.
 const WINDOWS_EXPRESSION: &str = "(let ((project (module-ref (resolve-module '(minde control)) 'windows-snapshot #f)))\n        (if project (project) (list (cons 'windows (assq-ref (desktop-snapshot) 'windows)))))";
@@ -530,7 +650,7 @@ impl Client<'_> {
     fn dispatch(&mut self) -> i32 {
         let arguments = self.arguments;
         let Some(first) = arguments.first() else {
-            return self.usage(false);
+            return self.usage_error();
         };
         match first.to_str() {
             Some("a11y") => return super::a11y::run(&arguments[1..], self.out),
@@ -564,6 +684,13 @@ impl Client<'_> {
             }
             _ => {}
         }
+        // Batch and MCP dispatch directly, after their nesting guards.
+        if self.out.is_captured()
+            && let Some(text) = local_info(None, arguments)
+        {
+            self.out.stdout.extend_from_slice(text.as_bytes());
+            return 0;
+        }
         let words: Option<Vec<&str>> = arguments.iter().map(|word| word.to_str()).collect();
         let Some(words) = words else {
             return self.delegate_all();
@@ -578,12 +705,12 @@ impl Client<'_> {
             "query" => match words.get(1) {
                 Some(&("desktop" | "windows")) => self.control(&words),
                 _ if words == ["query", "state", "--json"] => self.state_query(),
-                _ => self.usage(false),
+                _ => self.usage_error(),
             },
             "subscribe" => match words.as_slice() {
                 [_, "--events"] => self.subscribe_events(),
                 [_, "--json"] => self.delegate_all(),
-                _ => self.usage(false),
+                _ => self.usage_error(),
             },
             "guide" => self.delegate_all(),
             "doctor" if words == ["doctor", "screencast"] => self.delegate_all(),
@@ -591,26 +718,20 @@ impl Client<'_> {
                 if words.len() == 3 && words[1] == "--output" {
                     self.delegate_all()
                 } else {
-                    self.usage(false)
+                    self.usage_error()
                 }
             }
-            "-h" | "--help" => self.usage(true),
-            _ => self.usage(false),
+            _ => self.usage_error(),
         }
     }
 
-    /// The usage text has one source, the script; the copy is the fallback.
-    fn usage(&mut self, help: bool) -> i32 {
+    /// Only usage errors can require the fallback script.
+    fn usage_error(&mut self) -> i32 {
         if fallback::available() {
             return fallback::delegate(self.arguments, self.out);
         }
-        if help {
-            self.out.stdout.extend_from_slice(USAGE.as_bytes());
-            0
-        } else {
-            self.out.stderr.extend_from_slice(USAGE.as_bytes());
-            2
-        }
+        self.out.stderr.extend_from_slice(USAGE.as_bytes());
+        2
     }
 
     /// Nothing was sent: the Guile client runs the whole command.

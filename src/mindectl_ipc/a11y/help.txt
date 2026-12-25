@@ -11,11 +11,15 @@ set-text --value TEXT  Replace an editable field's contents.
 select --value NAME    Choose a named entry in a selection widget.
 batch                  Run multiple operations against one window.
 
-Use --role ROLE and/or --name NAME to identify a widget. Limit the search to
-a subtree with --within-role ROLE and/or --within-name NAME. Use --depth N
-to limit each lookup to N levels below its root. Output is JSON (--json accepted).
-With tree, --interactive lists only visible, enabled widgets that accept input,
-and --bounds adds focused, editable and window-relative bounds (up to 256 rows).
-In a batch, use {"op": "tree", "interactive": true, "bounds": true}.
+Match --role ROLE and/or --name NAME exactly. Eligible unnamed widgets can
+match their labelled-by text. Narrow the search with --within-role ROLE
+and/or --within-name NAME. Attach values starting with -- as --value=--foo.
+Use --depth N to search N levels below each root. Tree defaults to depth 6.
+Each traversal has a 4096-node cap. Tree --interactive lists visible, enabled
+input widgets. Add --bounds for focus, editability and window-relative bounds
+(up to 256 rows). Bounds can be null. Output is JSON (--json accepted).
+
+Batch reads a JSON array from stdin. Earlier steps may already have run on error.
+  [{"op": "tree", "interactive": true, "bounds": true}]
 The local helper passes --permit ID for a single authorized click or text edit.
-List window IDs with: mindectl query desktop --json
+List window IDs with mindectl query desktop --json.

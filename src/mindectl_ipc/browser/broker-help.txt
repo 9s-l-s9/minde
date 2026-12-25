@@ -1,6 +1,7 @@
-usage: minde-browser [-h] --chromium [--user-data-dir USER_DATA_DIR] ...
+usage: minde-browser broker [-h] --chromium [--user-data-dir USER_DATA_DIR] ...
 
-Launch Chromium with a private debugging pipe
+Launch Chromium with a private debugging pipe.
+Use mindectl browser broker --chromium [OPTIONS] -- [CHROMIUM-ARGS...]
 
 positional arguments:
   args

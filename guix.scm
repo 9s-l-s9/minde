@@ -206,6 +206,10 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                 (copy-file "scripts/mindectl" dest)
                 (substitute* dest
                   (("^set -eu") "set -eu\nexport MINDE_NO_NATIVE_CTL=1")
+                  (("^    revision=.*")
+                   (string-append "    revision='"
+                                  (string-join (string-split #$%build-revision #\') "'\\''")
+                                  "'\n"))
                   (("^GUILE=\\$\\{MINDE_GUILE:-guile\\}")
                    (string-append "GUILE=${MINDE_GUILE:-" #$(this-package-input "guile")
                                   "/bin/guile}")))

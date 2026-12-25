@@ -120,7 +120,7 @@ fn mindectl_routes_native_commands_before_fallback() {
     for (command, expected) in [
         ("a11y", "usage: mindectl a11y "),
         ("browser", "usage: minde-browser "),
-        ("surfaces", "usage: minde-browser "),
+        ("surfaces", "usage: mindectl surfaces "),
     ] {
         let output = mctl(&dir)
             .env("MINDE_GUILE_CLIENT", dir.path("missing"))
@@ -911,4 +911,30 @@ fn a_trace_is_written_only_while_its_file_exists() {
         trace.contains(&format!(":{}\"", std::process::id())),
         "{trace}"
     );
+}
+
+#[test]
+fn batch_help_and_standalone_versions_are_local() {
+    let dir = Dir::new();
+    for flag in ["-h", "--help"] {
+        for args in [&["batch", flag][..], &["batch", "--framed", flag]] {
+            let out = mctl(&dir).args(args).output().unwrap();
+            assert_eq!(code(&out), 0);
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.stdout, b"usage: mindectl batch [--framed]\n");
+        }
+    }
+    for entry in ["minde-a11y", "minde-browser"] {
+        for flag in ["-V", "--version"] {
+            let out = mctl(&dir)
+                .env("MINDE_ENTRYPOINT", entry)
+                .arg(flag)
+                .output()
+                .unwrap();
+            assert_eq!(code(&out), 0);
+            assert!(out.stderr.is_empty());
+            let version = format!("{entry} (minde) {} (", env!("CARGO_PKG_VERSION"));
+            assert!(out.stdout.starts_with(version.as_bytes()));
+        }
+    }
 }

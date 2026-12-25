@@ -6,6 +6,7 @@
   #:use-module (rnrs bytevectors)
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
+  #:use-module (srfi srfi-14)
   #:autoload (system foreign) (int long pointer->procedure make-c-struct parse-c-struct)
   #:export (control-client-main ipc-request read-one-datum build-control-expression
             emit-reply wait-for-action watch-desktop))
@@ -634,11 +635,66 @@ reconnection always obtains a fresh snapshot, never retries an action."
               ((invalid) (format (current-error-port) "mindectl: invalid Scheme input~%") (loop ""))
               (else (remember source) (emit-reply (ipc-request path source) 'raw) (loop ""))))))))))
 
+;; Inspect option arity without reading datums, files named by the user or
+;; the socket. A literal -h in a valid operand position keeps its v1 meaning.
+(define (local-help-topic arguments)
+  (define (topic words long?)
+    (match (reverse words)
+      ((command . args)
+       (and (or long?
+                (and (member "-h" args)
+                     (not (or (and (member command '("eval" "help" "search" "wait" "check-config"))
+                                   (= (length args) 1))
+                              (and (member command '("call" "guide"))
+                                   (= (length args) 2))))))
+            (cons command args)))
+      (_ #f)))
+  (let loop ((remaining arguments) (words '()))
+    (match remaining
+      (() (topic words #f))
+      (("--help" . _) (topic words #t))
+      (((or "--machine" "--scheme" "--json" "--backtrace" "--live" "--wait" "--events") . rest)
+       (loop rest words))
+      (((or "--session" "--revision" "--request-id" "--timeout-ms" "--count" "--output") _ . rest)
+       (loop rest words))
+      ((word . rest)
+       (and (not (string-prefix? "--" word)) (loop rest (cons word words)))))))
+
+(define (show-local-help topic)
+  ;; Only a short action identifier is interpolated, never a datum or an
+  ;; arbitrary terminal escape sequence. Each line contains at most one ACTION.
+  (let* ((command (car topic))
+         (prefix (string-append "usage: mindectl " command))
+         (name (and (string=? command "call") (pair? (cdr topic)) (cadr topic)))
+         (action (and name (<= 1 (string-length name) 64)
+                      (char-alphabetic? (string-ref name 0))
+                      (string-every (lambda (c)
+                                      (and (char-set-contains? char-set:ascii c)
+                                           (or (char-alphabetic? c) (char-numeric? c)
+                                               (string-index "-_!?" c))))
+                                    name)
+                      name)))
+    (call-with-input-file (search-path %load-path "minde/control-help.txt")
+      (lambda (port)
+        (let loop ((printing? #f))
+          (let ((line (read-line port)))
+            (cond
+             ((or (eof-object? line) (and printing? (string-null? line))) printing?)
+             ((or printing? (string=? prefix line)
+                  (string-prefix? (string-append prefix " ") line))
+              (let ((index (and action (string-contains line "ACTION"))))
+                (display (if index (string-replace line action index (+ index 6)) line))
+                (newline))
+              (loop #t))
+             (else (loop #f)))))))))
+
 (define (control-client-main arguments)
   "Entry point: PATH followed by the CLI arguments. Returns an exit status."
   (let ((count (string->number (or (getenv "MINDE_REPLAY_EXCHANGES") "") 10)))
     (parameterize ((%replay-remaining (if (and (exact-integer? count) (positive? count)) count 0)))
-      (run-control-client arguments))))
+      (let ((topic (and (pair? arguments) (local-help-topic (cdr arguments)))))
+        (if (and topic (show-local-help topic)) 0
+            (run-control-client arguments))))))
 
 (define (run-control-client arguments)
   (catch #t
