@@ -44,6 +44,7 @@ for file in \
     share/xdg-desktop-portal/minde-portals.conf \
     share/minde/default-config.scm \
     share/minde/scheme/init.scm \
+    share/minde/skills/minde-control/SKILL.md \
     share/guile/site/3.0/minde/foundation/geometry.scm \
     share/guile/site/3.0/minde/ui/prompt.scm \
     share/guile/site/3.0/minde/control.scm \

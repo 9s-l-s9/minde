@@ -10,6 +10,44 @@ location and ownership rules are described in [IPC and Eww](ipc-eww.md).
 The implementation decisions and validation milestones live in the
 [agent API plan](agent-api-plan.md).
 
+## Agent skill and MCP setup
+
+Minde ships an installable agent skill at
+[`skills/minde-control/SKILL.md`](../skills/minde-control/SKILL.md) (installed
+by GNU Guix to `$PROFILE/share/minde/skills/minde-control/SKILL.md`).
+
+Link or copy it into your harness's skill directory:
+
+```sh
+# From a checkout (adjust destination for Claude Code: ~/.claude/skills)
+mkdir -p ~/.agents/skills
+ln -s /path/to/minde/skills/minde-control ~/.agents/skills/minde-control
+
+# From a GNU Guix profile
+ln -s ~/.guix-home/profile/share/minde/skills/minde-control \
+  ~/.agents/skills/minde-control
+```
+
+To expose Minde over the Model Context Protocol (MCP) stdio transport so
+authorized screenshots arrive inline as PNG image blocks alongside receipts,
+register `mindectl mcp` as a stdio MCP server in your agent harness:
+
+```json
+{
+  "mcpServers": {
+    "minde": {
+      "command": "mindectl",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+`mindectl mcp` runs one-shot commands (`query`, `help`, `call`, `eval`,
+`surfaces`, `a11y`, `browser`) through the same native dispatcher as the CLI
+and rejects streaming or nested commands (`watch`, `subscribe`, `repl`,
+`batch`, `mcp`, `browser broker`).
+
 ## Discover and inspect
 
 ```sh

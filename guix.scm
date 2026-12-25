@@ -218,6 +218,7 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
               (copy-recursively "scheme/minde"
                                 (string-append guile-site "/minde"))
               (install-file "scheme/default-config.scm" share)
+              (copy-recursively "skills" (string-append share "/skills"))
               ;; Bytecode cache: mirrors `make compile-scheme` (Makefile) so
               ;; a packaged login loads compiled .go files instead of
               ;; autocompiling the module tree into ~/.cache/guile/ccache
