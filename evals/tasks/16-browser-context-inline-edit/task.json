@@ -1,0 +1,8 @@
+{
+  "id": "16-browser-context-inline-edit",
+  "batch": "browser",
+  "category": "browser-visual",
+  "split": "holdout",
+  "timeout_sec": 210,
+  "requires": ["chromium"]
+}

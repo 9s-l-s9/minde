@@ -1,0 +1,8 @@
+{
+  "id": "14-gui-gimp-rename-overwrite",
+  "batch": "gui",
+  "category": "gui-app",
+  "split": "holdout",
+  "timeout_sec": 240,
+  "requires": ["gimp", "convert", "identify"]
+}

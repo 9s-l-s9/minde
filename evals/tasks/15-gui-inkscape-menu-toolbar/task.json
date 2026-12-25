@@ -1,0 +1,8 @@
+{
+  "id": "15-gui-inkscape-menu-toolbar",
+  "batch": "gui",
+  "category": "gui-app",
+  "split": "holdout",
+  "timeout_sec": 240,
+  "requires": ["inkscape", "convert", "identify"]
+}
