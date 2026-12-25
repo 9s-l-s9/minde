@@ -4,8 +4,8 @@
 //!
 //! Every harness and model goes through this client, so this is the one place
 //! that sees them all. Tracing is on while `$XDG_STATE_HOME/minde/trace.jsonl`
-//! exists. Text in string literals is dropped before anything is written, and
-//! no failure here may change the outcome of a command.
+//! exists. Only recognized command syntax is recorded. Tracing must never
+//! change the outcome of a command.
 
 use super::output::Output;
 use super::paths;
@@ -52,12 +52,15 @@ pub fn begin(tool: Option<&str>, arguments: &[OsString]) {
     if !usable {
         return;
     }
-    let mut words: Vec<String> = tool.map(str::to_owned).into_iter().collect();
-    words.extend(
-        arguments
-            .iter()
-            .map(|word| word.to_string_lossy().into_owned()),
-    );
+    let words: Vec<_> = tool
+        .into_iter()
+        .chain(
+            arguments
+                .iter()
+                .map(|word| word.to_str().unwrap_or_default()),
+        )
+        .collect();
+    let (command, arguments) = redacted_call(&words);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_millis());
@@ -65,8 +68,8 @@ pub fn begin(tool: Option<&str>, arguments: &[OsString]) {
     let head = format!(
         "{{\"ts_ms\":{now},\"callers\":[{}],\"command\":{},\"arguments\":{}",
         callers.join(","),
-        quoted(words.first().map_or("", String::as_str)),
-        quoted(&clipped(&redacted_arguments(&words)))
+        quoted(command),
+        quoted(&clipped(&arguments))
     );
     if let Ok(mut pending) = PENDING.lock() {
         *pending = Some(Pending {
@@ -89,7 +92,7 @@ pub fn end(code: Option<i32>, out: &Output) {
         Some(_) => "error",
     };
     let error = if result == "error" {
-        quoted(&clipped(&complaint(out)))
+        quoted(complaint(out))
     } else {
         "null".to_owned()
     };
@@ -102,198 +105,239 @@ pub fn end(code: Option<i32>, out: &Output) {
     let _ = call.file.write_all(line.as_bytes());
 }
 
-/// The error code of a structured reply, else the first line of the message.
-fn complaint(out: &Output) -> String {
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let is_code = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+/// Never copy a diagnostic line. Even a code-shaped string can come from
+/// user input (for example an exception thrown by eval).
+fn complaint(out: &Output) -> &str {
+    let stdout = std::str::from_utf8(&out.stdout).unwrap_or_default();
     for key in ["\"error\":", "\"code\":", "(code . "] {
-        for (index, _) in stdout.match_indices(key) {
-            let rest = stdout[index + key.len()..].trim_start();
-            let rest = rest.strip_prefix('"').unwrap_or(rest);
-            let code: String = rest.chars().take_while(|c| is_code(*c)).collect();
-            if code.starts_with(|c: char| c.is_ascii_lowercase()) {
+        for rest in stdout.split(key).skip(1) {
+            let code = rest
+                .trim_start()
+                .trim_start_matches('"')
+                .split(['"', ')', ' ', ','])
+                .next()
+                .unwrap_or_default();
+            if matches!(
+                code,
+                "invalid-argument"
+                    | "invalid-path"
+                    | "invalid-step"
+                    | "invalid-request-id"
+                    | "invalid-result"
+                    | "request-id-conflict"
+                    | "session-mismatch"
+                    | "stale-state"
+                    | "unknown-command"
+                    | "unknown-window"
+                    | "unknown-group"
+                    | "unknown-layout"
+                    | "unknown-frame"
+                    | "dynamic-layout"
+                    | "locked"
+                    | "destination-exists"
+                    | "target-unavailable"
+                    | "target-changed"
+                    | "operation-failed"
+                    | "execution-failed"
+                    | "postcondition-failed"
+                    | "request-rejected"
+                    | "outcome-unknown"
+                    | "timeout"
+                    | "transport"
+                    | "connection-failed"
+                    | "invalid-reply"
+                    | "client-error"
+                    | "not-found"
+                    | "ambiguous"
+                    | "disabled"
+                    | "unsupported-action"
+                    | "tree-limit"
+                    | "invalid-selector"
+                    | "invalid-target"
+                    | "invalid-operation"
+                    | "invalid-option"
+                    | "invalid-batch"
+                    | "missing-value"
+                    | "missing-action"
+                    | "response-too-large"
+                    | "unverified-target"
+                    | "debug-unavailable"
+                    | "denied-app"
+                    | "browser-error"
+                    | "javascript-error"
+                    | "stale-target"
+                    | "stale-snapshot"
+            ) {
                 return code;
             }
         }
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let first = [&stderr, &stdout]
-        .iter()
-        .flat_map(|text| text.lines())
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default()
-        .to_owned();
-    without_strings(&first)
-}
-
-fn is_a11y_option(name: &str) -> bool {
-    matches!(
-        name,
-        "--window"
-            | "--pid"
-            | "--title"
-            | "--role"
-            | "--name"
-            | "--within-role"
-            | "--within-name"
-            | "--depth"
-            | "--value"
-            | "--permit"
-            | "--ipc-socket"
-            | "--interactive"
-            | "--bounds"
-            | "--json"
-    )
-}
-
-fn is_browser_fill_option(name: &str) -> bool {
-    matches!(
-        name,
-        "--window"
-            | "--selector"
-            | "--name"
-            | "--role"
-            | "--value"
-            | "--permit"
-            | "--ipc-socket"
-            | "--json"
-    )
-}
-
-/// Scheme source keeps its structure; elsewhere only options, numbers and
-/// names of operations stay readable.  `call send-input!`, `a11y set-text`,
-/// and `browser fill` redact all values and unknown flags so typed or numeric
-/// secrets can never enter the trace.
-fn redacted_arguments(words: &[String]) -> String {
-    let command = words.first().map_or("", String::as_str);
-    let sensitive_call =
-        command == "call" && words.get(1).map(String::as_str) == Some("send-input!");
-    let sensitive_set_text =
-        command == "a11y" && words.get(1).map(String::as_str) == Some("set-text");
-    let sensitive_browser_fill =
-        command == "browser" && words.get(1).map(String::as_str) == Some("fill");
-    if sensitive_set_text || sensitive_browser_fill {
-        let is_known_opt = |w: &str| {
-            if sensitive_set_text {
-                is_a11y_option(w)
-            } else {
-                is_browser_fill_option(w)
-            }
-        };
-        let mut kept = Vec::with_capacity(words.len().saturating_sub(1));
-        let mut expect_value_for: Option<&str> = None;
-        for (index, word) in words.iter().enumerate().skip(1) {
-            if index == 1 {
-                kept.push(word.clone());
-                continue;
-            }
-            if let Some(opt) = expect_value_for.take() {
-                if matches!(opt, "--window" | "--pid" | "--depth") && word.parse::<i64>().is_ok() {
-                    kept.push(word.clone());
-                } else {
-                    kept.push("…".to_owned());
-                }
-                continue;
-            }
-            if index == 2 && word.bytes().all(|b| b.is_ascii_digit()) && !word.is_empty() {
-                kept.push(word.clone());
-            } else if let Some((option, _)) =
-                word.split_once('=').filter(|_| word.starts_with("--"))
-            {
-                if is_known_opt(option) {
-                    kept.push(format!("{option}=…"));
-                } else {
-                    kept.push("…".to_owned());
-                }
-            } else if is_known_opt(word) {
-                kept.push(word.clone());
-                if !matches!(word.as_str(), "--interactive" | "--bounds" | "--json") {
-                    expect_value_for = Some(word.as_str());
-                }
-            } else {
-                kept.push("…".to_owned());
-            }
-        }
-        return kept.join(" ");
+    if out.stderr.trim_ascii().is_empty() && out.stdout.trim_ascii().is_empty() {
+        "no-diagnostic"
+    } else {
+        "unclassified"
     }
-    let scheme =
-        !sensitive_call && matches!(command, "eval" | "call" | "guide" | "request" | "wait");
-    let named = matches!(
-        command,
-        "call" | "guide" | "a11y" | "browser" | "help" | "search" | "query" | "doctor"
-    );
-    let kept: Vec<String> = words
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(index, word)| {
-            if scheme || (named && index == 1) {
-                without_strings(word)
-            } else if let Some((option, _)) =
-                word.split_once('=').filter(|_| word.starts_with("--"))
-            {
-                format!("{option}=…")
-            } else if word.starts_with('-') || word.parse::<f64>().is_ok() {
-                word.clone()
-            } else {
-                "…".to_owned()
-            }
-        })
-        .collect();
-    kept.join(" ")
 }
 
-/// TEXT with the contents of every string literal replaced by an ellipsis.
-/// Respects Scheme `;...\n` line comments and `#|...|#` block comments so an
-/// unmatched quote inside a comment cannot invert string scanning.
-fn without_strings(text: &str) -> String {
-    let mut kept = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == ';' {
-            kept.push(';');
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    kept.push('\n');
-                    break;
+fn known_command(word: &str) -> bool {
+    matches!(
+        word,
+        "eval"
+            | "capabilities"
+            | "help"
+            | "search"
+            | "query"
+            | "request"
+            | "guide"
+            | "call"
+            | "wait"
+            | "events-since"
+            | "watch"
+            | "batch"
+            | "mcp"
+            | "a11y"
+            | "browser"
+            | "surfaces"
+            | "repl"
+            | "check-config"
+            | "subscribe"
+            | "doctor"
+            | "report"
+    )
+}
+
+fn known_operation(command: &str, word: &str) -> bool {
+    match command {
+        "browser" => word == "broker" || super::browser::OPS.contains(&word),
+        "a11y" => super::a11y::OPS.contains(&word),
+        "query" => matches!(word, "desktop" | "windows" | "state"),
+        "doctor" => word == "screencast",
+        "call" | "help" => matches!(
+            word,
+            "desktop-snapshot"
+                | "windows"
+                | "focus-window!"
+                | "switch-group!"
+                | "move-window-to-group!"
+                | "set-window-floating!"
+                | "set-window-fullscreen!"
+                | "split-frame!"
+                | "apply-layout!"
+                | "resize-frame-width!"
+                | "arrange-pair!"
+                | "close-window!"
+                | "screenshot"
+                | "send-input!"
+        ),
+        _ => false,
+    }
+}
+
+/// Keep only syntax whose role we can establish. In particular, Scheme
+/// source is opaque: a symbol, a number or a comment can contain input just
+/// as easily as a quoted string. Unknown options make later roles ambiguous.
+fn redacted_call<'a>(words: &[&'a str]) -> (&'a str, String) {
+    let mut command = "";
+    let mut operation = None;
+    // With a named target, even a preceding numeric positional argument
+    // can be an eval expression (minde-browser eval 123 --window 42).
+    let mut target = words.iter().any(|w| {
+        matches!(*w, "--window" | "--pid") || w.starts_with("--window=") || w.starts_with("--pid=")
+    });
+    let mut kept = Vec::new();
+    let mut rest = words.iter();
+    while let Some(&word) = rest.next() {
+        if matches!(
+            word,
+            "--machine"
+                | "--scheme"
+                | "--json"
+                | "--backtrace"
+                | "--live"
+                | "--wait"
+                | "--framed"
+                | "--events"
+                | "--all"
+                | "--interactive"
+                | "--bounds"
+                | "--chromium"
+        ) {
+            kept.push(word.to_owned());
+            continue;
+        }
+        let (name, joined) = word
+            .split_once('=')
+            .map_or((word, false), |(name, _)| (name, true));
+        if matches!(
+            name,
+            "--session"
+                | "--revision"
+                | "--request-id"
+                | "--timeout-ms"
+                | "--count"
+                | "--output"
+                | "--window"
+                | "--pid"
+                | "--title"
+                | "--ipc-socket"
+                | "--permit"
+                | "--name"
+                | "--role"
+                | "--within-name"
+                | "--within-role"
+                | "--depth"
+                | "--action"
+                | "--value"
+                | "--selector"
+                | "--expression"
+                | "--file"
+                | "--user-data-dir"
+        ) {
+            if joined {
+                kept.push(format!("{name}=…"));
+            } else {
+                kept.push(name.to_owned());
+                if rest.next().is_some() {
+                    kept.push("…".to_owned());
                 }
             }
             continue;
         }
-        if c == '#' && chars.peek() == Some(&'|') {
-            chars.next();
-            kept.push_str("#|…|#");
-            let mut depth = 1usize;
-            while let Some(next) = chars.next() {
-                if next == '#' && chars.peek() == Some(&'|') {
-                    chars.next();
-                    depth += 1;
-                } else if next == '|' && chars.peek() == Some(&'#') {
-                    chars.next();
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
+        if command.is_empty() {
+            if !known_command(word) {
+                return ("…", "…".into());
             }
-            continue;
-        }
-        kept.push(c);
-        if c == '"' && !kept.ends_with("#\\\"") {
-            kept.push('…');
-            while let Some(c) = chars.next() {
-                match c {
-                    '\\' => drop(chars.next()),
-                    '"' => {
-                        kept.push('"');
-                        break;
-                    }
-                    _ => {}
+            command = word;
+        } else if word.starts_with('-') || operation == Some("broker") {
+            kept.push("…".to_owned());
+            break;
+        } else if operation.is_none() && known_operation(command, word) {
+            operation = Some(word);
+            kept.push(word.to_owned());
+        } else if !target && !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+            // Keep an ID only in an unambiguous target slot. In particular,
+            // a stray PIN after a selector is not a trusted window ID.
+            let is_id = match command {
+                "surfaces" => true,
+                "browser" if operation.is_none() => rest
+                    .as_slice()
+                    .first()
+                    .is_some_and(|op| super::browser::OPS.contains(op)),
+                "a11y" | "browser" => {
+                    operation.is_some() && kept.last().map(String::as_str) == operation
                 }
-            }
+                _ => false,
+            };
+            target = true;
+            kept.push(if is_id { word } else { "…" }.to_owned());
+        } else {
+            // No later positional word can be trusted as an operation or ID.
+            target = true;
+            operation = Some("");
+            kept.push("…".to_owned());
         }
     }
-    kept
+    (command, kept.join(" "))
 }
 
 fn clipped(text: &str) -> String {
@@ -359,28 +403,11 @@ mod tests {
     use super::*;
 
     fn arguments(words: &[&str]) -> String {
-        redacted_arguments(
-            &words
-                .iter()
-                .map(|word| (*word).to_owned())
-                .collect::<Vec<_>>(),
-        )
+        redacted_call(words).1
     }
 
     #[test]
     fn typed_text_never_reaches_the_trace() {
-        assert_eq!(
-            arguments(&["eval", r#"(begin (wm-type "pass\"word") (wm-click 'left))"#]),
-            r#"(begin (wm-type "…") (wm-click 'left))"#
-        );
-        assert_eq!(
-            arguments(&["eval", r#"(wm-type "open end"#]),
-            r#"(wm-type "…"#
-        );
-        assert_eq!(
-            arguments(&["eval", r##"(list #\" "x" 1)"##]),
-            r##"(list #\" "…" 1)"##
-        );
         assert_eq!(
             arguments(&[
                 "a11y",
@@ -416,14 +443,6 @@ mod tests {
         assert_eq!(browser_pin, "fill 0 --selector … --value …");
         assert!(!browser_pin.contains("123456"));
         assert_eq!(arguments(&["check-config", "/home/me/x.scm"]), "…");
-        assert_eq!(
-            arguments(&["eval", "; comment with \"\n(wm-type \"secret\")"]),
-            ";\n(wm-type \"…\")"
-        );
-        assert_eq!(
-            arguments(&["eval", "#| block \" |#(wm-type \"secret\")"]),
-            "#|…|#(wm-type \"…\")"
-        );
         let send_input_trace = arguments(&[
             "call",
             "send-input!",
@@ -435,10 +454,108 @@ mod tests {
     }
 
     #[test]
-    fn a_complaint_is_the_code_or_the_first_line() {
+    fn reordered_and_attached_options_never_expose_values() {
+        for (words, expected) in [
+            (
+                &[
+                    "browser",
+                    "42",
+                    "fill",
+                    "--selector=#pin",
+                    "--value",
+                    "123456",
+                ][..],
+                "42 fill --selector=… --value …",
+            ),
+            (
+                &["browser", "--json", "eval", "--window", "42", "123456"],
+                "--json eval --window … …",
+            ),
+            (
+                &["browser", "eval", "42", "--expression=secret"],
+                "eval 42 --expression=…",
+            ),
+            (
+                &[
+                    "a11y",
+                    "--role",
+                    "entry",
+                    "set-text",
+                    "--window=42",
+                    "--value",
+                    "--json",
+                ],
+                "--role … set-text --window=… --value …",
+            ),
+            (
+                &[
+                    "call",
+                    "--session",
+                    "secret",
+                    "--wait",
+                    "send-input!",
+                    "123456",
+                ],
+                "--session … --wait send-input! …",
+            ),
+            (
+                &["browser", "42", "--json", "fill", "--value=123456"],
+                "… --json fill --value=…",
+            ),
+            (
+                &["browser", "eval", "42", "--json", "123456"],
+                "eval 42 --json …",
+            ),
+            (&["eval", "-h"], "…"),
+            (&["eval", "--json", "(wm-type secret)"], "--json …"),
+            (&["search", "secret"], "…"),
+        ] {
+            assert_eq!(arguments(words), expected, "{words:?}");
+        }
+        assert_eq!(
+            redacted_call(&[
+                "--json",
+                "call",
+                "--request-id=secret",
+                "send-input!",
+                "123456"
+            ]),
+            ("call", "--json --request-id=… send-input! …".into())
+        );
+        for words in [
+            &["--secret", "123456"][..],
+            &["secret", "--json", "123456"],
+            &["a11y", "set-text", "42", "--secret=123456"],
+            &["browser", "42", "eval", "--", "--secret", "123456"],
+            &["browser", "--window=42", "eval", "123456"],
+            &["browser", "eval", "123456", "--window", "42"],
+            &["a11y", "set-text", "--name", "PIN", "123456"],
+            &["browser", "fill", "--unknown", "123456", "--value=secret"],
+            &["browser", "fill", "--selector", "#pin", "123456"],
+            &["browser", "eval", "--expression=secret", "123456"],
+            &["call", "send-input!", "--secret", "123456"],
+            &["--scheme", "eval", "; \"\n(wm-type \"secret\")"],
+            &["--machine", "eval", "#| block \" |#(wm-type \"secret\")"],
+            &["eval", "123456"],
+        ] {
+            let (command, args) = redacted_call(words);
+            for secret in ["secret", "123456"] {
+                assert!(
+                    !command.contains(secret) && !args.contains(secret),
+                    "{words:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_complaint_only_reports_known_codes() {
         let mut out = Output::captured();
-        out.stderr = b"\nUnbound variable: wm-clik \"title\"\nmore".to_vec();
-        assert_eq!(complaint(&out), "Unbound variable: wm-clik \"…\"");
+        assert_eq!(complaint(&out), "no-diagnostic");
+        out.stderr = b"unrecognized arguments: secret 123456\nmore".to_vec();
+        assert_eq!(complaint(&out), "unclassified");
+        out.stdout = br#"{"error":"secret","message":"(code . secret)"}"#.to_vec();
+        assert_eq!(complaint(&out), "unclassified");
         out.stdout = br#"{"ok": false, "error": "not-found", "message": "m"}"#.to_vec();
         assert_eq!(complaint(&out), "not-found");
         out.stdout = br#"{"status":"error","error":{"code":"invalid-path"}}"#.to_vec();

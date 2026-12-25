@@ -914,6 +914,65 @@ fn a_trace_is_written_only_while_its_file_exists() {
 }
 
 #[test]
+fn trace_masks_failed_delegated_and_mcp_arguments() {
+    let dir = Dir::new();
+    fs::create_dir(dir.path("minde")).unwrap();
+    fs::write(dir.path("minde/trace.jsonl"), "").unwrap();
+    let client = dir.script("client", "exit 1");
+    let run = || {
+        let mut cmd = mctl(&dir);
+        cmd.env("XDG_STATE_HOME", &dir.0)
+            .env("MINDE_GUILE_CLIENT", &client);
+        cmd
+    };
+    for args in [
+        &[
+            "browser",
+            "17",
+            "fill",
+            "--selector=#private",
+            "--value",
+            "218764",
+            "private",
+        ][..],
+        &["browser", "eval", "17", "private", "private"],
+        &[
+            "--json",
+            "call",
+            "--session",
+            "private",
+            "send-input!",
+            "((type . private))",
+        ],
+        &["check-config", "private"],
+        &["private", "--private"],
+    ] {
+        assert!(!run().args(args).output().unwrap().status.success());
+    }
+    let mut mcp = run().arg("mcp").stdin(Stdio::piped()).spawn().unwrap();
+    mcp.stdin.take().unwrap().write_all(
+        br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"minde","arguments":{"args":["search","private"]}}}
+"#,
+    ).unwrap();
+    assert!(mcp.wait_with_output().unwrap().status.success());
+    let trace = dir.text("minde/trace.jsonl");
+    assert_eq!(trace.lines().count(), 6, "{trace}");
+    for expected in [
+        r#""result":"delegated""#,
+        r#""command":"search""#,
+        "send-input!",
+        "17 fill",
+    ] {
+        assert!(trace.contains(expected), "{trace}");
+    }
+    assert!(
+        !trace.contains("private") && !trace.contains("218764"),
+        "{trace}"
+    );
+}
+
+#[test]
 fn batch_help_and_standalone_versions_are_local() {
     let dir = Dir::new();
     for flag in ["-h", "--help"] {

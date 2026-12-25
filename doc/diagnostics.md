@@ -83,9 +83,9 @@ It does so while this file exists:
 install -Dm600 /dev/null "${XDG_STATE_HOME:-$HOME/.local/state}/minde/trace.jsonl"
 ```
 
-Delete the file to stop. No session restart is needed. Every program that
-runs `mindectl` is covered, whatever agent or model is behind it. Direct
-connections to the IPC socket are not.
+Delete the file to stop. No session restart is needed. Tracing covers calls
+through the native client. Local help and version requests, direct IPC
+connections and calls handled entirely by the shell or Guile client bypass it.
 
 Each call appends one JSON line:
 
@@ -95,12 +95,12 @@ Each call appends one JSON line:
 | `callers` | Processes above the call as `name:pid`, nearest first |
 | `command`, `arguments` | Subcommand and its arguments, at most 600 characters |
 | `result` | `ok`, `refused` for a bare `#f`, `error`, or `delegated` to the Guile client, whose outcome is not recorded |
-| `code`, `error` | Exit status, and the error code or first line of the message |
+| `code`, `error` | Exit status and a recognized error code, `unclassified` or `no-diagnostic` |
 
-The contents of string literals and free-form arguments are replaced by `…`,
-so typed text, clipboard contents, titles and paths do not appear. Symbols,
-numbers and option names remain. A command that is killed leaves no line, and
-`batch` counts as one call. Recording stops when the file reaches 100 MiB.
+The trace keeps recognized commands, operations, options and positional
+window IDs. It masks free-form arguments, including complete Scheme expressions,
+option values and unknown commands, with `…`. A command that is killed leaves
+no line, and `batch` counts as one call. Recording stops at 100 MiB.
 
 `scripts/trace-report.sql` summarizes the file with DuckDB:
 
@@ -108,9 +108,9 @@ numbers and option names remain. A command that is killed leaves no line, and
 guix shell duckdb -- duckdb < scripts/trace-report.sql
 ```
 
-It lists calls per harness, functions with refusals and errors, repeated
-calls, and clicks by coordinate that were soon followed by another one
-nearby. The last figure only suggests missed clicks.
+It lists calls per harness, operations with refusals and errors, and repeated
+calls. The coordinate report only applies to older traces that included
+Scheme expressions.
 
 ## Redacted report bundle
 
