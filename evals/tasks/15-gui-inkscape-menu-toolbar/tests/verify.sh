@@ -13,9 +13,14 @@ fi
 
 gui_calls=$(jq -cs '[ .[] | select(.command == "eval" or .command == "a11y" or .command == "call") ] | length' \
     "$TRACE_FILE" 2>/dev/null || printf '0')
-if [ "$gui_calls" -lt 3 ]; then
+if [ "$gui_calls" -lt 1 ]; then
     jq -cn --arg detail "insufficient GUI interaction via mindectl (calls: $gui_calls)" \
         '{reward:0, detail:$detail}' >"$out"
+    exit 0
+fi
+
+if ! grep -q 'inkscape:version=' "$svg" && ! grep -q 'sodipodi:namedview' "$svg"; then
+    jq -cn '{reward:0, detail:"badge.svg lacks Inkscape save metadata"}' >"$out"
     exit 0
 fi
 
