@@ -19,16 +19,19 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 files_tmp=$(mktemp)
+hist_tmp=$(mktemp)
 runs_json=$(mktemp)
+history_json=$(mktemp)
 errors_json=$(mktemp)
 cmdmix_json=$(mktemp)
 trace_err_nd=$(mktemp)
 trace_mix_nd=$(mktemp)
-trap 'rm -f "$files_tmp" "$runs_json" "$errors_json" "$cmdmix_json" "$trace_err_nd" "$trace_mix_nd"' EXIT
+trap 'rm -f "$files_tmp" "$hist_tmp" "$runs_json" "$history_json" "$errors_json" "$cmdmix_json" "$trace_err_nd" "$trace_mix_nd"' EXIT
 
 if [ "$#" -gt 0 ]; then
     for f in "$@"; do
         [ -s "$f" ] && printf '%s\n' "$f" >>"$files_tmp"
+        [ -s "$f" ] && printf '%s\n' "$f" >>"$hist_tmp"
     done
 else
     # Prefer strictly controlled low-effort runs when present, plus oracle/noop.
@@ -50,6 +53,16 @@ else
             [ -s "$f" ] && printf '%s\n' "$f" >>"$files_tmp"
         done
     fi
+    # Collect full controlled multi-wave progression history (all low/after/wave runs).
+    for f in "$REPO_ROOT"/build/evals/low-*/results.jsonl \
+             "$REPO_ROOT"/build/evals/p2-low-*/results.jsonl \
+             "$REPO_ROOT"/build/evals/after-*/results.jsonl \
+             "$REPO_ROOT"/build/evals/wave*/results.jsonl; do
+        case "$f" in
+            *oracle*|*noop*|*check-*) continue ;;
+        esac
+        [ -s "$f" ] && printf '%s\n' "$f" >>"$hist_tmp"
+    done
 fi
 
 if [ ! -s "$files_tmp" ]; then
@@ -58,6 +71,14 @@ if [ ! -s "$files_tmp" ]; then
 fi
 
 xargs -d '\n' cat <"$files_tmp" | jq -cs '.' >"$runs_json"
+if [ -s "$hist_tmp" ]; then
+    while IFS= read -r hf; do
+        dir_name=$(basename "$(dirname "$hf")")
+        jq -c --arg dir "$dir_name" '. + {_dir: $dir}' "$hf" 2>/dev/null || true
+    done <"$hist_tmp" | jq -cs '.' >"$history_json"
+else
+    printf '[]\n' >"$history_json"
+fi
 
 : >"$trace_err_nd"
 : >"$trace_mix_nd"
@@ -375,6 +396,74 @@ cat <<'HTML_HEAD'
     color: var(--ink);
   }
 
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px 16px;
+    margin: 18px 0 10px;
+  }
+  .section-head h2 {
+    font-size: 14px;
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .section-sub {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .card-head h2 { margin: 0; }
+  .mini-controls {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .mini-controls select { font-size: 11px; padding: 2px 6px; }
+  .wave-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    margin-bottom: 8px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .wave-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    font-family: var(--mono);
+  }
+  .delta-pill {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: #ccfbf1;
+    color: #0f766e;
+  }
+  .delta-pill.up {
+    background: #fee2e2;
+    color: #991b1b;
+  }
+  .delta-pill.flat {
+    background: #f1f5f9;
+    color: #475569;
+  }
+
   /* Shared floating tooltip */
   #tooltip {
     position: fixed;
@@ -438,6 +527,64 @@ cat <<'HTML_HEAD'
 
 <div class="kpis" id="kpis"></div>
 
+<div class="section-head" id="wave-section-head" style="display:none">
+  <h2>ACI Hillclimbing Progression (Across Waves)</h2>
+  <div class="section-sub" id="wave-meta"></div>
+</div>
+<div class="grid" id="wave-grid" style="display:none; margin-bottom: 18px;">
+  <div class="card">
+    <div class="card-head">
+      <h2>08 SPA [d0] Duration (s)</h2>
+      <span class="section-sub">lower is faster</span>
+    </div>
+    <div class="wave-legend" id="wave-leg-08-dur"></div>
+    <div id="plot-wave-08-dur"></div>
+  </div>
+  <div class="card">
+    <div class="card-head">
+      <h2>08 SPA [d0] mindectl Calls</h2>
+      <span class="section-sub">lower is fewer round trips</span>
+    </div>
+    <div class="wave-legend" id="wave-leg-08-calls"></div>
+    <div id="plot-wave-08-calls"></div>
+  </div>
+  <div class="card">
+    <div class="card-head">
+      <h2>12 GIMP 3.2 Progression</h2>
+      <div class="mini-controls">
+        <select id="wave-gimp-metric">
+          <option value="duration_s">Duration (s)</option>
+          <option value="mindectl_calls">mindectl Calls</option>
+          <option value="coord_clicks">Coord Clicks</option>
+        </select>
+      </div>
+    </div>
+    <div class="wave-legend" id="wave-leg-gimp"></div>
+    <div id="plot-wave-gimp"></div>
+  </div>
+  <div class="card">
+    <div class="card-head">
+      <h2>Explore Any Task Across Waves</h2>
+      <div class="mini-controls">
+        <select id="wave-task-select"></select>
+        <select id="wave-metric-select">
+          <option value="duration_s">Duration (s)</option>
+          <option value="mindectl_calls">mindectl Calls</option>
+          <option value="coord_clicks">Coord Clicks</option>
+          <option value="friction">Friction</option>
+          <option value="turns">Turns</option>
+        </select>
+      </div>
+    </div>
+    <div class="wave-legend" id="wave-leg-custom"></div>
+    <div id="plot-wave-custom"></div>
+  </div>
+</div>
+
+<div class="section-head">
+  <h2>Cross-Model Snapshot</h2>
+  <div class="section-sub">controlled low-effort comparison</div>
+</div>
 <div class="grid">
   <div class="card">
     <h2 id="bar-title">Model Comparison</h2>
@@ -474,6 +621,8 @@ HTML_HEAD
 printf 'const GENERATED_AT = %s;\n' "$(printf '%s' "$generated_at" | jq -Rs .)"
 printf 'const RUNS = '
 cat "$runs_json"
+printf ';\nconst HISTORY = '
+cat "$history_json"
 printf ';\nconst TRACE_ERRORS = '
 cat "$errors_json"
 printf ';\nconst TRACE_MIX = '
@@ -544,10 +693,256 @@ function modelTier(r) {
 }
 
 const MODEL_INFO = new Map();
-for (const r of RUNS) {
+for (const r of [...RUNS, ...HISTORY]) {
   const lbl = shortModel(r);
   if (!MODEL_INFO.has(lbl)) {
     MODEL_INFO.set(lbl, { provider: modelProvider(r), tier: modelTier(r), effort: runEffort(r) });
+  }
+}
+
+// Chronological ACI hillclimbing stages derived from directory prefix / commit.
+function waveStage(r) {
+  const d = String(r._dir || "");
+  if (d.startsWith("low-") || d.startsWith("p2-low-") || d.startsWith("baseline-")) {
+    return { order: 0, id: "base", label: "Base", note: "Initial baseline" };
+  }
+  if (d.startsWith("after-v1-")) {
+    return { order: 1, id: "pre1", label: "Pre-W1", note: "Core/CDP fixes v1" };
+  }
+  if (d.startsWith("after-v2-")) {
+    return { order: 2, id: "pre2", label: "Pre-W2", note: "Core/CDP fixes v2" };
+  }
+  if (d.startsWith("after-d0-v1-")) {
+    return { order: 3, id: "w1", label: "Wave 1", note: "Gridded screenshot + typed send-input!" };
+  }
+  if (d.startsWith("after-d0-v2-")) {
+    return { order: 4, id: "w2", label: "Wave 2", note: "a11y --interactive + focused capture + deltas" };
+  }
+  if (d.startsWith("wave2c-")) {
+    return { order: 5, id: "w2c", label: "Wave 2C", note: "Dialog-close capture + (help) + holdouts" };
+  }
+  if (d.startsWith("wave3-")) {
+    return { order: 6, id: "w3", label: "Wave 3", note: "a11y breadcrumbs + adaptive wait-quiet" };
+  }
+  if (d.startsWith("wave4-")) {
+    return { order: 7, id: "w4", label: "Wave 4", note: "JSON receipts + a11y --bounds + routing" };
+  }
+  if (d.startsWith("wave5-")) {
+    return { order: 8, id: "w5", label: "Wave 5", note: "Popup-aware send-input! + reasons + UI hints" };
+  }
+  const m = d.match(/^wave(\d+)/);
+  if (m) {
+    const n = Number(m[1]);
+    return { order: 3 + n, id: `w${n}`, label: `Wave ${n}`, note: r.minde_commit || d };
+  }
+  return { order: 99, id: r.minde_commit || d || "other", label: r.minde_commit || "Other", note: d };
+}
+
+function metricValue(r, metric) {
+  if (metric === "duration_s") return (r.duration_ms || 0) / 1000;
+  if (metric === "mindectl_calls") return r.mindectl_calls || 0;
+  if (metric === "coord_clicks") return r.coord_clicks || 0;
+  if (metric === "friction") return (r.errors || 0) + (r.refused || 0);
+  if (metric === "turns") return r.turns || 0;
+  return 0;
+}
+
+function metricUnit(metric) {
+  if (metric === "duration_s") return "s";
+  if (metric === "mindectl_calls") return "c";
+  if (metric === "coord_clicks") return "";
+  if (metric === "friction") return "";
+  if (metric === "turns") return "t";
+  return "";
+}
+
+function renderWaveLineChart(plotId, legId, targetTaskKey, metric) {
+  const host = el(plotId);
+  const leg = el(legId);
+  const matching = HISTORY.filter(r =>
+    r.status !== "skip" &&
+    r.agent !== "oracle" && r.agent !== "noop" &&
+    taskKey(r) === targetTaskKey
+  ).map(r => ({ ...r, _stage: waveStage(r), _model: shortModel(r) }));
+
+  if (!matching.length) {
+    leg.innerHTML = "";
+    host.innerHTML = '<div class="empty">No multi-wave runs for this task yet</div>';
+    return;
+  }
+
+  // Unique stages in chronological order.
+  const stageMap = new Map();
+  for (const r of matching) {
+    if (!stageMap.has(r._stage.id)) stageMap.set(r._stage.id, r._stage);
+  }
+  const stages = [...stageMap.values()].sort((a, b) => a.order - b.order);
+  const stageIdx = new Map(stages.map((s, i) => [s.id, i]));
+
+  // Group points by model; keep latest run per (model, stage).
+  const byModel = new Map();
+  for (const r of matching) {
+    if (!byModel.has(r._model)) byModel.set(r._model, new Map());
+    const sm = byModel.get(r._model);
+    const prev = sm.get(r._stage.id);
+    if (!prev || String(r.run_id || "") >= String(prev.run_id || "")) {
+      sm.set(r._stage.id, r);
+    }
+  }
+
+  const series = [...byModel.entries()]
+    .map(([model, sm]) => {
+      const pts = [...sm.values()]
+        .map(r => ({ x: stageIdx.get(r._stage.id), y: metricValue(r, metric), r }))
+        .sort((a, b) => a.x - b.x);
+      return { model, info: MODEL_INFO.get(model) || { provider: "Baseline", tier: "Frontier" }, pts };
+    })
+    .filter(s => s.pts.length >= 1)
+    .sort((a, b) => b.pts.length - a.pts.length || a.model.localeCompare(b.model));
+
+  // Prefer models with >= 2 waves when available so lines are clean and legible.
+  const multi = series.filter(s => s.pts.length >= 2);
+  const drawn = multi.length ? multi : series;
+
+  const unit = metricUnit(metric);
+  const dec = metric === "duration_s" ? 1 : 0;
+
+  // Legend with first -> last % delta badges.
+  leg.innerHTML = drawn.map(s => {
+    const col = modelColor(s.model);
+    const first = s.pts[0].y;
+    const last = s.pts[s.pts.length - 1].y;
+    let badge = "";
+    if (s.pts.length >= 2) {
+      if (first > 0) {
+        const pct = Math.round(100 * (last - first) / first);
+        const cls = pct < 0 ? "" : (pct > 0 ? " up" : " flat");
+        badge = `<span class="delta-pill${cls}">${pct > 0 ? "+" : ""}${pct}%</span>`;
+      } else {
+        badge = `<span class="delta-pill flat">${fmt(first, dec)}->${fmt(last, dec)}</span>`;
+      }
+    }
+    const shortName = s.model.replace(/ \((pi|agy)\)$/, "");
+    return `<span class="wave-chip series" data-model="${esc(s.model)}">
+      <svg class="icon" viewBox="0 0 12 12">${tierMarker(s.info.tier, 6, 6, 4.2, col, 0.95, col)}</svg>
+      <span>${esc(shortName)}</span>${badge}
+    </span>`;
+  }).join("");
+
+  const W = 540, H = 220, padL = 46, padR = 64, padT = 16, padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxY = Math.max(...drawn.flatMap(s => s.pts.map(p => p.y)), 1) * 1.14;
+  const sx = i => stages.length <= 1 ? padL + plotW / 2 : padL + (i / (stages.length - 1)) * plotW;
+  const sy = v => padT + plotH - (v / maxY) * plotH;
+
+  let grid = "";
+  for (let i = 0; i <= 3; i++) {
+    const v = (i / 3) * maxY;
+    const gy = sy(v);
+    grid += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#e8ecf1" vector-effect="non-scaling-stroke"/>`;
+    grid += `<text x="${padL - 8}" y="${gy + 4}" text-anchor="end" font-size="11" fill="#64748b">${fmt(v, dec === 1 && maxY < 10 ? 1 : 0)}${unit}</text>`;
+  }
+  stages.forEach((st, i) => {
+    const gx = sx(i);
+    grid += `<line x1="${gx}" y1="${padT}" x2="${gx}" y2="${H - padB}" stroke="#f1f5f9" vector-effect="non-scaling-stroke"/>`;
+    grid += `<text x="${gx}" y="${H - 12}" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">${esc(st.label)}</text>`;
+  });
+
+  // De-overlap right-hand end labels slightly when two lines finish close.
+  const endLabels = drawn.map(s => ({ model: s.model, y: sy(s.pts[s.pts.length - 1].y), val: s.pts[s.pts.length - 1].y, lastX: sx(s.pts[s.pts.length - 1].x) }))
+    .sort((a, b) => a.y - b.y);
+  for (let i = 1; i < endLabels.length; i++) {
+    if (endLabels[i].y - endLabels[i - 1].y < 14) {
+      endLabels[i].y = endLabels[i - 1].y + 14;
+    }
+  }
+  const endYMap = new Map(endLabels.map(e => [e.model, e.y]));
+
+  const svgSeries = drawn.map(s => {
+    const col = modelColor(s.model);
+    const poly = s.pts.length >= 2
+      ? `<polyline fill="none" stroke="${col}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="${s.pts.map(p => `${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ")}"/>`
+      : "";
+    const points = s.pts.map(p => {
+      const cx = sx(p.x), cy = sy(p.y);
+      const sec = (p.r.duration_ms || 0) / 1000;
+      const ttData = JSON.stringify({
+        title: `${s.model} | ${p.r._stage.label}`,
+        rows: [
+          ["Commit", p.r.minde_commit || "-"],
+          ["Wave", p.r._stage.note],
+          ["Status", p.r.status],
+          ["Duration", `${fmt(sec, 1)}s`],
+          ["Calls", `${p.r.mindectl_calls}`],
+          ["Coord", `${p.r.coord_clicks}`],
+          ["Friction", `${(p.r.errors || 0) + (p.r.refused || 0)}`],
+          ["Cost", typeof p.r.cost_usd === "number" ? `$${fmt(p.r.cost_usd, 4)}` : "-"]
+        ]
+      });
+      const fill = p.r.status === "pass" ? col : "#ffffff";
+      return `<g class="series" tabindex="0" data-model="${esc(s.model)}" data-tt="${esc(ttData)}">
+        <circle cx="${cx}" cy="${cy}" r="11" fill="transparent"/>
+        ${tierMarker(s.info.tier, cx, cy, 4.8, fill, 0.95, col)}
+      </g>`;
+    }).join("");
+    const last = s.pts[s.pts.length - 1];
+    const lx = sx(last.x) + 9;
+    const ly = (endYMap.get(s.model) ?? sy(last.y)) + 4;
+    const endTxt = `<text class="mono" x="${lx}" y="${ly}" font-size="11" font-weight="700" fill="${col}">${fmt(last.y, dec)}${unit}</text>`;
+    return `<g class="series" data-model="${esc(s.model)}">${poly}${endTxt}${points}</g>`;
+  }).join("");
+
+  host.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${grid}${svgSeries}</svg>`;
+  bindInteractive(leg);
+  bindInteractive(host);
+}
+
+function initWaveSection() {
+  const valid = HISTORY.filter(r => r.status !== "skip" && r.agent !== "oracle" && r.agent !== "noop");
+  if (!valid.length) return;
+
+  // Find tasks that appear in >= 2 distinct waves.
+  const taskStages = new Map();
+  for (const r of valid) {
+    const tk = taskKey(r);
+    if (!taskStages.has(tk)) taskStages.set(tk, new Set());
+    taskStages.get(tk).add(waveStage(r).id);
+  }
+  const multiTasks = [...taskStages.entries()]
+    .filter(([, set]) => set.size >= 2)
+    .map(([tk]) => tk)
+    .sort();
+  if (!multiTasks.length) return;
+
+  el("wave-section-head").style.display = "";
+  el("wave-grid").style.display = "";
+  const allStages = [...new Set(valid.map(r => waveStage(r).label))];
+  el("wave-meta").textContent = `${valid.length} controlled runs across ${allStages.length} stages (${multiTasks.length} tracked tasks)`;
+
+  const sel = el("wave-task-select");
+  sel.innerHTML = "";
+  multiTasks.forEach(tk => {
+    const opt = document.createElement("option");
+    opt.value = tk;
+    opt.textContent = tk;
+    sel.appendChild(opt);
+  });
+  const preferred = multiTasks.find(t => t.startsWith("11-browser-visual-canvas-drag"))
+    || multiTasks.find(t => t.startsWith("02-wm-split-and-transfer"))
+    || multiTasks[0];
+  if (preferred) sel.value = preferred;
+
+  renderWaveCharts();
+}
+
+function renderWaveCharts() {
+  renderWaveLineChart("plot-wave-08-dur", "wave-leg-08-dur", "08-browser-dynamic-spa-workflow [d0]", "duration_s");
+  renderWaveLineChart("plot-wave-08-calls", "wave-leg-08-calls", "08-browser-dynamic-spa-workflow [d0]", "mindectl_calls");
+  renderWaveLineChart("plot-wave-gimp", "wave-leg-gimp", "12-gui-gimp-flip-and-export", el("wave-gimp-metric").value);
+  const customTask = el("wave-task-select").value;
+  if (customTask) {
+    renderWaveLineChart("plot-wave-custom", "wave-leg-custom", customTask, el("wave-metric-select").value);
   }
 }
 
@@ -590,9 +985,10 @@ function tealRamp(t) {
   el("filter-batch").appendChild(opt);
 });
 
-const commits = [...new Set(RUNS.map(r => r.minde_commit))].join(", ");
+const allHistory = HISTORY.length ? HISTORY : RUNS;
+const latestCommit = (allHistory.slice().sort((a, b) => String(b.run_id || "").localeCompare(String(a.run_id || "")))[0] || {}).minde_commit || "-";
 const effList = [...new Set(RUNS.map(runEffort).filter(e => e !== "baseline"))].join(", ");
-el("meta-line").textContent = `commit ${commits} | effort ${effList || "-"} | ${RUNS.length} runs | ${GENERATED_AT}`;
+el("meta-line").textContent = `latest ${latestCommit} | effort ${effList || "-"} | ${RUNS.length} snapshot + ${HISTORY.length} wave runs | ${GENERATED_AT}`;
 
 const tt = el("tooltip");
 function setHoveredModel(modelLabel) {
@@ -1086,6 +1482,10 @@ function renderAll() {
 el("filter-batch").addEventListener("change", renderAll);
 el("filter-metric").addEventListener("change", renderAll);
 el("filter-baselines").addEventListener("change", renderAll);
+el("wave-gimp-metric").addEventListener("change", renderWaveCharts);
+el("wave-task-select").addEventListener("change", renderWaveCharts);
+el("wave-metric-select").addEventListener("change", renderWaveCharts);
+initWaveSection();
 renderAll();
 </script>
 </body>
