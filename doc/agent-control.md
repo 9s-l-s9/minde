@@ -57,9 +57,47 @@ register `mindectl mcp` as a stdio MCP server in your agent harness:
 `mindectl mcp` runs one-shot commands (`query`, `help`, `call`, `eval`,
 `surfaces`, `a11y`, `browser`) through the same native dispatcher as the CLI
 and rejects streaming or nested commands (`watch`, `subscribe`, `repl`,
-`batch`, `mcp`, `browser broker`).
+`batch`, `mcp`, `browser broker`). MCP child commands have no stdin, so
+`a11y batch` and `browser batch` are also rejected. Failed calls set
+`isError` and include diagnostic text. If both output streams are empty,
+the text gives the exit status.
+
+The native helper handles both `batch` and `mcp`. Set `MINDE_NO_NATIVE_CTL=1`
+to run the individual control commands through Guile. The stream format,
+local help and bridge commands stay the same.
+
+An applied receipt from `call screenshot`, `call send-input!` or `wait` can
+include an inline PNG of up to 8 MiB from the authorized screenshot
+directory. Delivery is best effort and requires an unlocked session.
+Check the receipt even when no image arrives.
 
 ## Discover and inspect
+
+Use `mindectl COMMAND -h` or `--help` for local usage without connecting.
+`mindectl help` queries the running compositor. The default output of
+`eval`, `query desktop`, `query windows` and `help` is intended for people.
+
+An option that requires a value accepts either `--option VALUE` or
+`--option=VALUE`. The next word is the value even if it is `-h` or `--help`.
+Switches such as `--json`, `--wait` and `--live` take no value. Use `--` to
+end option processing. Every word after it is an operand, including help
+flags. This also applies to `a11y` and `browser`.
+
+```sh
+mindectl eval -- -h
+mindectl search -- --help
+mindectl call ACTION -- -h
+mindectl browser eval 42 -- '-1'
+```
+
+The separator affects parsing only. The expression, action arguments or
+selector still have to make sense to the command.
+
+Start with `mindectl surfaces 42` to inspect one window, or omit the ID to
+inspect all windows. Each row has one `command` argument array. When `ready`
+is false, read `reason`. The first ready method after native has
+`recommended: true`. The visual command focuses the window and captures a
+PNG with a 100-pixel grid. Check the target before running the command.
 
 ```sh
 mindectl capabilities --scheme
@@ -81,10 +119,9 @@ Use `mindectl call` for typed entries in `actions`.
 Capabilities and search return concise summaries. Help returns a complete
 contract: named parameters, types, required flags, defaults, constraints,
 target scope, result schema, effects, completion, retry behavior, and Scheme
-examples. Legacy commands have `typed?` false, `parameters` false, and
-`unknown` for undeclared behavior. They remain available through their
-existing procedures and `invoke-command`; controlled dispatch requires typed
-metadata.
+examples. Untyped commands have `typed?` false, `parameters` false, and
+`unknown` for undeclared behavior. Call them through their procedures or
+`invoke-command`. Controlled dispatch requires typed metadata.
 
 The equivalent Scheme calls are:
 
@@ -147,12 +184,18 @@ are read as data. The CLI constructs the invocation, and the registry checks
 all arguments before calling the action procedure.
 
 Without `--request-id`, `mindectl call` first allocates a receipt and fills
-in any omitted session and revision from that allocation. For decisions
-based on an earlier snapshot, pass that snapshot's session and revision:
+in any omitted session and revision from that allocation. The client checks
+for unique fields, a nonempty session, a nonnegative integer revision and a
+canonical `SESSION:COUNTER` request ID. The counter is a positive decimal
+integer without leading zeros. A malformed allocation returns `invalid-reply`
+and the client sends no action.
+
+For a decision based on an earlier snapshot, pass its session and revision
+to guard against changes.
 
 ```sh
 mindectl call focus-window! '((window . 42))' \
-  --session SESSION --revision REVISION --json
+  --session=SESSION --revision=REVISION --json
 ```
 
 Replace `SESSION` and `REVISION` with the observed values. A changed
@@ -174,12 +217,15 @@ The initial typed actions are:
 | `apply-layout!` | `group`, `head`, `layout` | Named layout applied to a manual group head |
 | `arrange-pair!` | `group`, `head`, `left`, `right`, `larger` | Tile the chosen pair in the current group, with two thirds for the larger side or equal widths |
 | `close-window!` | `window` | Pending until the window disappears |
-| `screenshot` | `path`, optional `window` | Pending until capture succeeds or fails |
+| `screenshot` | Optional `path`, `window`, `focus`, `grid`, `rect`, `zoom` | Pending until capture succeeds or fails |
+| `send-input!` | `window`, `steps`, optional `focus`, `settle-ms`, `wait-quiet`, `screenshot`, `grid` | Pending until the steps and any trailing capture finish |
 
 Use help for exact enums and constraints. Frame indices come from the
-snapshot and must be used with its revision. Operations also recheck their
-targets after user hooks; an execution failure can therefore follow earlier
-effects such as a group switch.
+snapshot and must be used with its revision. `resize-frame-width!` checks
+the group, head, frame and manual layout before making changes. A validation
+error has `effects-may-have-occurred` set to false. Operations also recheck
+targets after user hooks, so an execution failure can follow earlier effects
+such as a group switch.
 
 Group arguments ignore surrounding whitespace: `"II"` selects the stored
 `" II "` group. Responses return the stored name used by snapshots. Matching
@@ -198,7 +244,7 @@ For example, the payload can look like:
 ```scheme
 ((schema-version . 1)
  (session . "session-from-snapshot")
- (request-id . "server-issued-id")
+ (request-id . "session-from-snapshot:1")
  (status . applied)
  (revision . 82)
  (value . ((focused-window . 42))))
@@ -210,9 +256,16 @@ satisfied. `pending` means completion still needs observation. `error`
 carries `code`, `stage`, `effects-may-have-occurred`, and structured details.
 An allocated but unsubmitted receipt has status `ready`.
 
+`call` and `wait` check each receipt against the original request ID and
+session. A validation error such as `session-mismatch` can identify the
+rejecting compositor's new session. An unreadable or inconsistent receipt
+returns `invalid-reply` and exit 3. A pending reply cannot redirect
+observation to another ID.
+
 Built-in control and argument-validation errors use a flat association list
 for `details`, such as `((window . 999))` or `((expected . 3) (actual . 4))`.
-JSON preserves these compound details in the usual `$scheme` tag.
+JSON exposes the named fields and also preserves the Scheme datum in
+`$scheme`.
 
 Failures such as `unknown-window`, `unknown-group`, `invalid-argument`, and
 `stale-state` are useful recovery signals. Check the failure stage before
@@ -266,11 +319,18 @@ make the outcome unknown. Receipts are not durable across restarts and do
 not provide exactly-once semantics for arbitrary `eval`.
 
 ```sh
-# eval prints the path as a quoted Scheme string, ready for the call arguments.
-path=$(mindectl eval '(string-append (wm-screenshot-directory) "/window.png")')
-mindectl call screenshot "((path . $path) (window . 42))" --json
-mindectl wait REQUEST-ID --session SESSION --timeout-ms 10000 --json
+mindectl call screenshot '((window . 42) (focus . #t) (grid . 100))' --wait --json
+mindectl call send-input! '((window . 42) (steps . ((key "Return")))
+  (wait-quiet . #t) (screenshot . focused) (grid . 100))' --wait --json
 ```
+
+Omit the screenshot path to let Minde choose a new file name. Copy
+`value.path` from the applied receipt for either operation. With
+`send-input!`, `screenshot` set to `#t` captures the original target.
+`focused` requests the eligible window focused after the steps settle.
+A grid requires a screenshot. Set `grid` to `#t` for a 100-pixel interval
+or to an integer from 25 through 400. A grid with `screenshot` set to `#f`
+is an `invalid-argument` validation error.
 
 Screenshot paths must be below `MINDE_SCREENSHOT_DIR`, which defaults to
 `minde/screenshots` inside the private runtime directory. The default directory
@@ -281,14 +341,21 @@ only after the complete PNG is written. Concurrent captures cannot overwrite
 one another. An unavailable destination rejects the request; a write or
 capture failure after queuing is reported by the receipt.
 
-Use the receipt returned by the call in the wait command. Waiting blocks on
-the event socket in the client, then rechecks the receipt; it never blocks
-the compositor. A two-second safety check covers missed notifications.
-Without an event socket, polling backs off from 50 ms to one second.
-The default observation
-deadline is 10 seconds, and ordinary command transport defaults to a total
-2-second deadline, including implicit receipt allocation before a call.
-`--timeout-ms` can override that transport deadline or the wait deadline.
+When you specify a path, use an absolute path. A `destination-exists`
+error identifies the conflicting file in `error.details.path`.
+
+Without `--wait`, use the original receipt to observe a pending action.
+
+```sh
+mindectl wait REQUEST-ID --session=SESSION --timeout-ms=10000 --json
+```
+
+The client rechecks the receipt immediately and uses event notifications
+to wake early. Polling backs off from 50 ms to one second to cover missed
+notifications or an unavailable event socket. The compositor stays free to
+process other requests. The default deadline for `wait` and `call --wait`
+is 10 seconds. An ordinary call has a two-second deadline. `--timeout-ms`
+overrides the deadline and covers allocation, submission and any observation.
 Temporary socket errors, interrupted waits and a full connection queue are
 handled within that same deadline. An error before any request bytes are sent
 has outcome `not-started`; a failure after a partial write has outcome `unknown`.
@@ -298,7 +365,7 @@ and report uncertainty if observation cannot establish the outcome. Never
 automatically repeat raw `eval` or allocate a replacement mutation merely
 because the reply was lost.
 
-Screenshots require an absolute path. An untargeted capture uses the output
+An untargeted capture uses the output
 under the pointer. A window capture uses the output with greatest overlap
 and the window rectangle at that output's scale; it does not stitch multiple
 outputs. Controlled calls reject known offscreen targets before queueing;
@@ -333,32 +400,34 @@ startup.
 A journal gap, future cursor, or different session requires a fresh
 snapshot. `watch` does this automatically and also reconnects with a new
 snapshot after transport failures. Treat events as notifications to refresh
-relevant facts; a journal page is not a complete desktop snapshot. Legacy
-`subscribe --events` remains an unsequenced push stream with its original
-hook payloads. It does not provide journal recovery.
+relevant facts. A journal page covers changes since its cursor.
+`mindectl subscribe --events` streams unsequenced hook payloads without
+journal recovery. `mindectl subscribe --json` streams status updates for
+bars and scripts.
 
 ## Scheme, JSON, and exit codes
 
 `--scheme` and `--machine` preserve the entire `(ok ...)` or `(error ...)`
-envelope on stdout. Default human output unwraps success and sends readable
-IPC errors to stderr; `--backtrace` includes their backtrace.
+envelope on stdout. Default human output unwraps success on stdout and
+writes IPC errors and typed action receipts with `status` equal to `error`
+to stderr. `--backtrace` includes the IPC backtrace when available.
 
 `--json` projects a known schema and emits the successful payload directly.
 Snapshots and action descriptions have explicit object and array mappings;
 schema symbols such as an action status become strings, known `null` becomes
 JSON `null`, and booleans remain booleans. Unknown or arbitrary Scheme data
-uses `{"$scheme":"canonical Scheme datum"}`. In particular, compound action
-`value` data is tagged, even for built-in actions. Objects are never guessed
-from the accidental shape of a list. Read tagged data if needed; do not
-evaluate it.
+uses `{"$scheme":"canonical Scheme datum"}`. Action `value` and
+`error.details` association lists expose unique named fields alongside that
+tag. Read tagged data if needed. Never evaluate it.
 
 A controlled action failure is a successful IPC exchange whose payload has
 `"status":"error"`. An outer IPC failure instead has
 `{"error":{"code":...,"arguments":...,"message":...,"metadata":...}}`.
 Machine output keeps both forms on stdout. Exit codes are `0` for success,
 `1` for an operation error, `2` for invalid CLI usage, and `3` for transport
-failure or an observation timeout. Machine modes also report usage errors
-as structured stdout data.
+failure, an invalid reply or an observation timeout. A switch with an
+attached value, such as `--json=true`, is a usage error on stderr. Other
+control argument errors use the selected output mode.
 
 Raw evaluation normalizes unspecified values to `(unspecified)`, accepts
 readable strings containing `#<`, and rejects unsupported objects, cycles,

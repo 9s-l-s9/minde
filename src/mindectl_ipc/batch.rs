@@ -39,18 +39,16 @@ const USAGE: &str = "usage: mindectl batch [--framed]\n";
 const MAX_REQUEST: usize = 1024 * 1024;
 
 pub fn help(arguments: &[OsString]) -> Option<&'static str> {
-    match arguments {
-        [flag] if flag == "--help" || flag == "-h" => Some(USAGE),
-        [framed, flag] if framed == "--framed" && (flag == "--help" || flag == "-h") => Some(USAGE),
-        _ => None,
-    }
+    cli::stream_help(arguments).then_some(USAGE)
 }
 
 /// ARGUMENTS follow the word `batch`. Reads stdin, writes stdout.
 pub fn run(arguments: &[OsString]) -> i32 {
     let framed = match arguments {
         [] => false,
+        [flag] if flag == "--" => false,
         [flag] if flag == "--framed" => true,
+        [flag, end] if flag == "--framed" && end == "--" => true,
         _ => {
             eprint!("{USAGE}");
             return 2;
@@ -86,29 +84,12 @@ fn execute(arguments: Vec<OsString>) -> (i32, Output) {
             .extend_from_slice(b"mindectl batch: nested batch is not supported\n");
         return (2, out);
     }
-    // Identify the command before UTF-8 conversion, option validation or
-    // Guile delegation. Options with an operand may precede the command.
-    let mut words = arguments.iter();
-    while let Some(word) = words.next() {
-        if matches!(
-            word.to_str(),
-            Some("--count" | "--revision" | "--request-id" | "--session" | "--timeout-ms")
-        ) {
-            words.next();
-            continue;
-        }
-        if word.as_encoded_bytes().starts_with(b"--") {
-            continue;
-        }
-        if matches!(word.to_str(), Some("subscribe" | "watch" | "repl")) {
-            out.stderr = format!(
-                "mindectl batch: {} is not available in batch mode\n",
-                word.display()
-            )
-            .into_bytes();
-            return (2, out);
-        }
-        break;
+    if let Some(command @ ("subscribe" | "watch" | "repl")) =
+        cli::control_operands(&arguments).next()
+    {
+        out.stderr =
+            format!("mindectl batch: {command} is not available in batch mode\n").into_bytes();
+        return (2, out);
     }
     let code = cli::run(&arguments, &mut out);
     (code, out)

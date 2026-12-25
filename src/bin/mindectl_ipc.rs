@@ -60,12 +60,6 @@ fn main() {
     let code = match standalone {
         Some("minde-a11y") => a11y::run_standalone(&arguments, &mut out),
         Some("minde-browser") => browser::run_standalone(&arguments, &mut out),
-        _ if ["MINDE_NO_NATIVE_CTL", "MINDE_GUILE"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some()) =>
-        {
-            fallback::delegate(&arguments, &mut out)
-        }
         _ => cli::run(&arguments, &mut out),
     };
     if !is_mcp {

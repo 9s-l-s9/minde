@@ -1,14 +1,17 @@
 usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
-Evaluate one Scheme expression in the running compositor.
+Evaluate one Scheme expression in the running compositor. The default prints
+the value. Use -- to end options, for example mindectl eval -- -h.
 
 usage: mindectl capabilities [--scheme|--json]
 List available actions, tools and their control schema version.
 
 usage: mindectl help [ACTION-OR-TOOL] [--scheme|--json]
 Ask the compositor for an overview or the live description of a named action or tool.
+Use -h or --help for local usage. Use -- before a name that starts with a dash.
 
 usage: mindectl search QUERY [--scheme|--json]
 Find registered actions and tools by name or summary.
+To search for the literal text --help, run mindectl search -- --help.
 
 usage: mindectl query desktop|windows [--scheme|--json]
        mindectl query state --json
@@ -19,27 +22,32 @@ Allocate a request ID and return its session and revision for a guarded call.
 
 usage: mindectl guide OPERATION ARGS-DATUM [--scheme|--json]
 Run a guidance operation with one quoted Scheme datum.
+Use -- before a dash-leading operand.
 
-usage: mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID]
+usage: mindectl call ACTION ARGS-DATUM [--session=S] [--revision=N] [--request-id=ID]
                      [--wait] [--timeout-ms N] [--scheme|--json]
 Pass one Scheme association list of named arguments, or '()' for no arguments.
 Use --wait to observe completion. A timeout does not cancel the action.
+Option values can follow a space or '='. A switch such as --wait takes no value.
+Use -- to end options, for example mindectl call ACTION -- -h.
 Run mindectl help ACTION for live parameters and examples.
 
 usage: mindectl wait ID [--session S] [--timeout-ms N] [--scheme|--json]
 Observe an existing action by request ID. The default timeout is 10000 ms.
+Use --session=S or --session S, and --timeout-ms=N or --timeout-ms N.
 
 usage: mindectl events-since SEQUENCE [--session S] [--scheme|--json]
 Read events after a nonnegative sequence number. Refresh the desktop on a gap.
 
 usage: mindectl watch [--scheme|--json] [--count N]
-Stream a desktop snapshot and event pages. Use --count to stop after N records.
+Stream a desktop snapshot and event pages. Use --count=N to stop after N records.
 
 usage: mindectl repl
 Read and evaluate Scheme expressions interactively until end of input.
 
 usage: mindectl check-config FILE [--live] [--scheme|--json]
 Validate a configuration file. Use --live to check it against the running session.
+Use -- before a file name that starts with a dash.
 
 usage: mindectl subscribe --json|--events
 Stream status changes as JSON or receive Scheme events from the event socket.
@@ -48,4 +56,4 @@ usage: mindectl doctor screencast
 Check Wayland protocols, PipeWire and the desktop portal for screen sharing.
 
 usage: mindectl report --output DIRECTORY
-Write a redacted diagnostic report to a new directory.
+Write a redacted diagnostic report to a new directory. You can also use --output=DIRECTORY.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Browser control for explicitly opted-in, compositor-identified windows.
-mod arguments;
+pub(crate) mod arguments;
 pub(crate) use arguments::help;
 pub(crate) mod broker;
 mod client;
@@ -108,23 +108,34 @@ impl From<io::Error> for Failure {
 }
 /// Arguments following `mindectl browser`, including help and broker mode.
 pub fn run_mindectl_browser(args: &[OsString], out: &mut Output) -> i32 {
-    arguments::mindectl(args, out, false)
+    run_command(args, out, false)
 }
 /// Arguments following `mindectl surfaces`. The compositor socket comes from
 /// the calling mindectl instance's runtime directory.
 pub fn run_mindectl_surfaces(args: &[OsString], out: &mut Output) -> i32 {
-    arguments::mindectl(args, out, true)
+    let mut argv = vec!["surfaces".into()];
+    argv.extend_from_slice(args);
+    run_command(&argv, out, false)
 }
 /// Standalone helper argv without argv[0]. Only a direct batch reads stdin.
 pub fn run_standalone(args: &[OsString], out: &mut Output) -> i32 {
+    run_command(args, out, true)
+}
+
+fn run_command(args: &[OsString], out: &mut Output, standalone: bool) -> i32 {
     if out.is_captured() {
-        run_with_input(args, out, &mut io::empty())
+        run_with_input(args, out, &mut io::empty(), standalone)
     } else {
-        run_with_input(args, out, &mut io::stdin().lock())
+        run_with_input(args, out, &mut io::stdin().lock(), standalone)
     }
 }
-pub(crate) fn run_with_input(args: &[OsString], out: &mut Output, input: &mut dyn Read) -> i32 {
-    let config = match arguments::parse(args, out) {
+pub(crate) fn run_with_input(
+    args: &[OsString],
+    out: &mut Output,
+    input: &mut dyn Read,
+    standalone: bool,
+) -> i32 {
+    let config = match arguments::parse(args, out, standalone) {
         Ok(c) => c,
         Err(status) => return status,
     };
@@ -396,7 +407,7 @@ fn run(item: &Json, wid: &str, socket: &Path, input: &mut dyn Read) -> Result<(J
                         .with_reason("no-debug-endpoint")
                         .with_next(format!("mindectl surfaces {wid}"));
                     err.message.push_str(&format!(
-                        "; inspect available surfaces with mindectl surfaces {wid} or drive visually with mindectl call screenshot '((window . {wid}) (grid . #t))' --wait and mindectl help send-input!"
+                        ". Run mindectl surfaces {wid} to find a ready control method."
                     ));
                 }
                 err

@@ -1,7 +1,9 @@
 ;;; SPDX-License-Identifier: GPL-3.0-or-later
 (use-modules (minde control-client) (ice-9 textual-ports) (srfi srfi-1) (srfi srfi-13))
+(define checks 0)
 (define failures 0)
 (define (check name value)
+  (set! checks (1+ checks))
   (unless value (set! failures (+ failures 1)) (format #t "FAIL: ~a~%" name)))
 (define (throws? thunk) (catch #t (lambda () (thunk) #f) (lambda _ #t)))
 
@@ -30,16 +32,9 @@
   (check "named arguments are quoted data" (equal? (caddr code) `(quote ((text . ,value)))))
   (check "session is a literal string" (equal? (list-ref code 4) "s\"quoted")))
 (check "raw eval retains source" (equal? (build-control-expression "eval" '("(+ 1 2)") '()) "(+ 1 2)"))
-(let* ((expression (read-one-datum (build-control-expression "query" '("windows") '())))
-       (compositor (make-fresh-user-module))
-       (control (make-module)))
-  (module-define! compositor 'resolve-module (lambda (name) control))
-  (module-define! compositor 'desktop-snapshot (lambda () '((windows . #(old)) (groups . #()))))
-  (check "windows query works on an older compositor"
-         (equal? (eval expression compositor) '((windows . #(old)))))
-  (module-define! control 'windows-snapshot (lambda () '((windows . #(new)))))
-  (check "windows query uses the narrow projection when available"
-         (equal? (eval expression compositor) '((windows . #(new))))))
+(check "windows query calls the window projection"
+       (equal? (read-one-datum (build-control-expression "query" '("windows") '()))
+               '((@@ (minde control) windows-snapshot))))
 (check "unknown command rejected" (throws? (lambda () (build-control-expression "unknown" '() '()))))
 (check "invalid cursor rejected" (throws? (lambda () (build-control-expression "events-since" '("-1") '()))))
 (check "raw list is tagged, never guessed to be an object"
@@ -55,7 +50,7 @@
 (check "known object and vector schemas become JSON objects and arrays"
        (string=? (control-json '((windows . #()) (focused-window . null)) 'desktop)
                  "{\"windows\":[],\"focused-window\":null}"))
-(check "legacy effect metadata remains unknown"
+(check "undeclared effects remain unknown"
        (string=? (control-json '((actions . (((effects . unknown))))) 'capabilities)
                  "{\"actions\":[{\"effects\":\"unknown\"}]}"))
 (check "action missing value is JSON null"
@@ -63,12 +58,12 @@
                  "{\"status\":\"pending\",\"value\":null}"))
 (check "action alist value projects typed JSON fields while keeping $scheme"
        (string=? (control-json '((status . applied)
-                                 (value . ((screenshot . "/tmp/a.png")
+                                 (value . ((path . "/tmp/a.png")
                                            (new-windows . #(1 2))
                                            (settled . quiet)
                                            (visual-changed . #t))))
                                'action)
-                 "{\"status\":\"applied\",\"value\":{\"$scheme\":\"((screenshot . \\\"/tmp/a.png\\\") (new-windows . #(1 2)) (settled . quiet) (visual-changed . #t))\",\"screenshot\":\"/tmp/a.png\",\"new-windows\":[1,2],\"settled\":\"quiet\",\"visual-changed\":true}}"))
+                 "{\"status\":\"applied\",\"value\":{\"$scheme\":\"((path . \\\"/tmp/a.png\\\") (new-windows . #(1 2)) (settled . quiet) (visual-changed . #t))\",\"path\":\"/tmp/a.png\",\"new-windows\":[1,2],\"settled\":\"quiet\",\"visual-changed\":true}}"))
 (check "action-error alist details project typed JSON fields while keeping $scheme"
        (string=? (control-json '((status . error)
                                  (error . ((code . invalid-step)
@@ -146,12 +141,12 @@
                     (with-error-to-port stderr
                       (lambda ()
                         (control-client-main
-                         (append (list path) command (list "--timeout-ms" timeout-ms) options)))))))
+                         (append (list path (string-append "--timeout-ms=" timeout-ms)) command options)))))))
                (server-status (cdr (waitpid server))))
           (set! server #f)
           (check "expected call exchanges arrived" (equal? 0 (status:exit-val server-status)))
-          (when (null? exchanges)
-            (check "no call submitted after the deadline" (null? (car (select (list listener) '() '() 0)))))
+          (check "no unexpected submission or observation"
+                 (null? (car (select (list listener) '() '() 0))))
           (list status (get-output-string stdout) (get-output-string stderr))))
       (lambda ()
         (when server (kill server SIGKILL) (waitpid server))
@@ -202,4 +197,50 @@
   (check "human transport diagnostics retain the receipt session"
          (string-contains (caddr result) "session \"test\"")))
 
-(if (zero? failures) (display "control-client-test: all checks passed\n") (exit 1))
+(let ((result (run-waited-call '() '() #:command '("call" "focus-window!" "-h"))))
+  (check "short help does not require the other operands"
+         (and (zero? (car result)) (string-prefix? "usage: mindectl call focus-window!" (cadr result))
+              (string-null? (caddr result)))))
+(let ((result (run-waited-call '() '((-h . "(ok 42)")) #:command '("eval" "--" "-h"))))
+  (check "separator makes help literal" (equal? result '(0 "42\n" ""))))
+(let ((result (run-waited-call '("--wait=no" "--json") '())))
+  (check "switch with a value always diagnoses usage on stderr"
+         (and (= (car result) 2) (string-null? (cadr result))
+              (string-contains (caddr result) "--wait takes no value"))))
+(for-each
+ (lambda (reply)
+   (let ((result (run-waited-call '("--scheme") (list (cons '(new-action-request) reply))
+                                  #:command '("call" "focus-window!" "((window . 42))"))))
+     (check "invalid allocations cannot submit an action"
+            (and (= (car result) 3)
+                 (string-contains (cadr result) "(error invalid-reply ")
+                 (string-contains (cadr result) "(outcome . not-started)")))))
+ '("(ok ((request-id . \"test:17\") (session . \"test\") (revision . -1)))"
+   "(ok ((request-id . \"test:017\") (session . \"test\") (revision . 0)))"
+   "(ok ((request-id . \"other:17\") (session . \"test\") (revision . 1)))"
+   "(ok ((request-id . \"test:17\") (session . \"test\") (revision . 1) (revision . 2)))"))
+(for-each
+ (lambda (reply)
+   (let ((result (run-waited-call '("--scheme") (list (cons submission reply)))))
+     (check "unrecognized receipt retains the original ID"
+            (and (= (car result) 3) (string-contains (cadr result) "(error invalid-reply ")
+                 (string-contains (cadr result) "(request-id . \"test:17\")")))))
+ '("(ok ((session . \"test\") (request-id . \"test:18\") (status . pending)))"
+   "(ok ((session . \"other\") (request-id . \"test:17\") (status . applied)))"
+   "(ok ((session . \"test\") (request-id . \"test:17\") (status . ready) (status . applied)))"
+   "(ok ((session . \"test\") (request-id . \"test:17\") (status . error)))"
+   "(ok #<opaque>)"))
+(let ((error-reply "(ok ((session . \"next\") (request-id . \"test:17\") (status . error) (error . ((code . session-mismatch) (stage . validation)))))"))
+  (for-each
+   (lambda (options)
+     (let* ((result (run-waited-call options (list (cons status-query error-reply))
+                                     #:command '("wait" "test:17" "--session=test")))
+            (human? (null? options)))
+       (check "session rejection is an operation error, on the selected stream"
+              (and (= (car result) 1)
+                   (string-contains ((if human? caddr cadr) result) "session-mismatch")
+                   (string-null? ((if human? cadr caddr) result))))))
+   '(() ("--json") ("--machine") ("--scheme"))))
+
+(format #t "control-client-test: ~a checks, ~a failures~%" checks failures)
+(unless (zero? failures) (exit 1))

@@ -18,7 +18,6 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 const MAX_BODY: usize = 16 << 20;
-const USAGE: &str = "usage: mindectl a11y OPERATION WINDOW-ID [OPTIONS]\n";
 const STANDALONE: &str = "usage: minde-a11y OPERATION (--window ID [--ipc-socket PATH] | --pid PID --title TITLE) [OPTIONS]\n";
 pub(crate) const OPS: &[&str] = &[
     "tree", "find", "locate", "inspect", "focus", "invoke", "click", "set-text", "select", "batch",
@@ -265,14 +264,34 @@ struct Args {
     title: Option<String>,
 }
 impl Args {
-    fn parse(args: &[OsString]) -> Res<Self> {
+    fn parse(args: &[OsString], standalone: bool) -> Res<Self> {
         let mut parsed = Self::default();
+        let mut operands_only = false;
         let mut it = args.iter();
         while let Some(arg) = it.next() {
             let arg = arg
                 .to_str()
                 .ok_or_else(|| Failure::usage("expected UTF-8 argument"))?;
-            let Some(option) = arg.strip_prefix("--") else {
+            if !operands_only && arg == "--" {
+                operands_only = true;
+                continue;
+            }
+            let Some(option) = arg.strip_prefix("--").filter(|_| !operands_only) else {
+                if !standalone
+                    && !parsed.options.op.is_empty()
+                    && parsed.window.is_none()
+                    && parsed.pid.is_none()
+                {
+                    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(Failure::usage("expected a numeric window ID"));
+                    }
+                    if parsed.socket.is_some() {
+                        return Err(Failure::usage("provide --ipc-socket only once"));
+                    }
+                    parsed.window = Some(arg.to_string());
+                    parsed.socket = Some(paths::ipc_socket());
+                    continue;
+                }
                 if !parsed.options.op.is_empty() || !OPS.contains(&arg) {
                     if parsed.options.op == "set-text" {
                         return Err(Failure::usage(
@@ -329,13 +348,12 @@ impl Args {
                     let v = it
                         .next()
                         .ok_or_else(|| Failure::usage(format!("--{key} requires a value")))?;
-                    if key == "ipc-socket" && !v.as_encoded_bytes().starts_with(b"--") {
+                    if key == "ipc-socket" {
                         parsed.socket = Some(v.into());
                         continue;
                     }
                     v.to_str()
-                        .filter(|v| !v.starts_with("--"))
-                        .ok_or_else(|| Failure::usage(format!("--{key} requires a value")))?
+                        .ok_or_else(|| Failure::usage("expected UTF-8 argument"))?
                 }
             };
             let integer = || {
@@ -396,8 +414,25 @@ impl Args {
     }
 }
 
+pub(crate) fn takes_value(name: &str) -> bool {
+    matches!(
+        name,
+        "--window"
+            | "--permit"
+            | "--ipc-socket"
+            | "--pid"
+            | "--title"
+            | "--depth"
+            | "--role"
+            | "--name"
+            | "--within-role"
+            | "--within-name"
+            | "--value"
+            | "--action"
+    )
+}
+
 /// A value belongs to the preceding option even when it looks like help.
-/// Let the parser diagnose a missing value such as --value --help.
 pub fn help(args: &[OsString], standalone: bool) -> Option<&'static str> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -410,8 +445,7 @@ pub fn help(args: &[OsString], standalone: bool) -> Option<&'static str> {
                 });
             }
             "--" => break,
-            "--interactive" | "--bounds" | "--json" => {}
-            option if option.starts_with("--") && !option.contains('=') => {
+            name if takes_value(name) => {
                 rest.next()?;
             }
             _ => {}
@@ -421,39 +455,9 @@ pub fn help(args: &[OsString], standalone: bool) -> Option<&'static str> {
 }
 
 pub fn run(args: &[OsString], out: &mut Output) -> i32 {
-    if let Some(text) = help(args, false) {
-        out.stdout.extend_from_slice(text.as_bytes());
-        return 0;
-    }
-    let usage = |out: &mut Output| {
-        out.stderr.extend_from_slice(USAGE.as_bytes());
-        2
-    };
-    let [op, id, rest @ ..] = args else {
-        return usage(out);
-    };
-    if !op.to_str().is_some_and(|s| OPS.contains(&s)) {
-        return usage(out);
-    }
-    // Standalone flags are also accepted after "a11y" for direct PID/title use.
-    if id.as_encoded_bytes().starts_with(b"--") {
-        return run_standalone(args, out);
-    }
-    if id.is_empty() || !id.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-        out.stderr
-            .extend_from_slice(b"mindectl: expected a numeric window ID\n");
-        return 2;
-    }
-    let mut argv = vec![
-        op.clone(),
-        "--window".into(),
-        id.clone(),
-        "--ipc-socket".into(),
-        paths::ipc_socket().into_os_string(),
-    ];
-    argv.extend_from_slice(rest);
-    run_standalone(&argv, out)
+    run_command(args, out, false)
 }
+
 fn invalid_batch() -> Failure {
     Failure::new(
         "invalid-batch",
@@ -686,14 +690,19 @@ fn partial(header: &str, index: usize, completed: &str) -> String {
     format!(r#"{{{header}, "failed_index": {index}, "completed": [{completed}]}}"#)
 }
 pub fn run_standalone(args: &[OsString], out: &mut Output) -> i32 {
-    if let Some(text) = help(args, true) {
+    run_command(args, out, true)
+}
+
+fn run_command(args: &[OsString], out: &mut Output, standalone: bool) -> i32 {
+    if let Some(text) = help(args, standalone) {
         out.stdout.extend_from_slice(text.as_bytes());
         return 0;
     }
-    let args = match Args::parse(args) {
+    let args = match Args::parse(args, standalone) {
         Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(out.stderr, "minde-a11y: {}", e.message);
+            let program = if standalone { "minde-a11y" } else { "mindectl" };
+            let _ = writeln!(out.stderr, "{program}: {}", e.message);
             return e.status;
         }
     };

@@ -14,8 +14,14 @@ const HELP: &str = include_str!("help.txt");
 const BROKER_HELP: &str = include_str!("broker-help.txt");
 const SURFACES_HELP: &str = include_str!("surfaces-help.txt");
 
-/// Inspect only options owned by this program. Chromium arguments after a
-/// broker operand or -- must pass through unchanged, including --help.
+pub(crate) fn takes_value(name: &str) -> bool {
+    matches!(
+        name,
+        "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" | "--file"
+    )
+}
+
+/// Only arguments before -- belong to the helper's help scanner.
 pub(crate) fn help(raw: &[OsString]) -> Option<&'static str> {
     let broker = raw.first().is_some_and(|v| v == "broker");
     let mut operation = None;
@@ -32,15 +38,15 @@ pub(crate) fn help(raw: &[OsString]) -> Option<&'static str> {
                     HELP
                 });
             }
-            "--" => break,
+            "--" if inline.is_none() => break,
             "--chromium" if broker => {}
             "--user-data-dir" if broker => {
                 if inline.is_none() {
                     args.next()?;
                 }
             }
-            _ if broker => break,
-            "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" | "--file" => {
+            _ if broker => {}
+            name if takes_value(name) => {
                 if inline.is_none() {
                     args.next()?;
                 }
@@ -86,11 +92,7 @@ fn value<'a>(
     broker: bool,
 ) -> Result<&'a OsStr, i32> {
     inline
-        .or_else(|| {
-            args.next()
-                .map(OsString::as_os_str)
-                .filter(|v| !v.as_bytes().starts_with(b"-") || *v == "-" || negative(v))
-        })
+        .or_else(|| args.next().map(OsString::as_os_str))
         .ok_or_else(|| {
             usage(
                 out,
@@ -159,7 +161,7 @@ fn numeric(v: &OsStr, label: &str, out: &mut Output) -> Result<String, i32> {
         d.into()
     })
 }
-pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
+pub(super) fn parse(raw: &[OsString], out: &mut Output, standalone: bool) -> Result<Config, i32> {
     if let Some(text) = help(raw) {
         out.stdout.extend_from_slice(text.as_bytes());
         return Err(0);
@@ -168,7 +170,7 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
         return Err(broker_args(&raw[1..], out));
     }
     let mut window = None;
-    let mut socket = None;
+    let mut socket = (!standalone).then(paths::ipc_socket);
     let mut position = Vec::new();
     let mut item = obj!();
     let mut args = raw.iter();
@@ -184,11 +186,14 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
                 position.extend(args);
                 break;
             }
-            "--json" if inline.is_none() => {}
-            "--all" if inline.is_none() => {
+            "--json" | "--all" if inline.is_some() => {
+                return Err(usage(out, &format!("{name} takes no value"), false));
+            }
+            "--json" => {}
+            "--all" => {
                 item.set("all", Json::Bool(true)).unwrap();
             }
-            "--window" | "--ipc-socket" | "--selector" | "--expression" | "--value" | "--file" => {
+            name if takes_value(name) => {
                 let v = value(name, inline, &mut args, out, false)?;
                 match name {
                     "--window" if window.is_none() => window = Some(numeric(v, name, out)?),
@@ -210,6 +215,13 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
             }
         }
     }
+    if !standalone
+        && position.len() >= 2
+        && position[0].as_bytes().iter().all(u8::is_ascii_digit)
+        && OPS.contains(&position[1].to_string_lossy().as_ref())
+    {
+        position.swap(0, 1);
+    }
     let Some(op) = position.first() else {
         return Err(usage(
             out,
@@ -230,6 +242,10 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
             ),
             false,
         ));
+    }
+    if !standalone && op != "surfaces" && window.is_some() {
+        out.stderr.extend(b"mindectl: provide --window only once\n");
+        return Err(2);
     }
     if op == "eval"
         && ((window.is_some() && position.len() == 2) || (window.is_none() && position.len() == 3))
@@ -261,6 +277,11 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
         if window.is_some() {
             return Err(usage(out, "provide the window ID only once", false));
         }
+        if !standalone && (wid.is_empty() || !wid.as_bytes().iter().all(u8::is_ascii_digit)) {
+            out.stderr
+                .extend(b"mindectl: expected a numeric window ID\n");
+            return Err(2);
+        }
         window = Some(numeric(wid, "WINDOW-ID", out)?)
     }
     if op == "surfaces" {
@@ -285,60 +306,4 @@ pub(super) fn parse(raw: &[OsString], out: &mut Output) -> Result<Config, i32> {
         item,
         socket,
     })
-}
-pub(super) fn mindectl(args: &[OsString], out: &mut Output, surfaces: bool) -> i32 {
-    if let Some(text) = help(args) {
-        out.stdout
-            .extend_from_slice(if surfaces { SURFACES_HELP } else { text }.as_bytes());
-        return 0;
-    }
-    if !surfaces && args.first().is_some_and(|v| v == "broker") {
-        return super::run_standalone(args, out);
-    }
-    if !surfaces && args.first().is_some_and(|v| v == "surfaces") {
-        return mindectl(&args[1..], out, true);
-    }
-    let mut argv = Vec::new();
-    if surfaces {
-        argv.push("surfaces".into())
-    } else {
-        let [first, second, ..] = args else {
-            out.stderr
-                .extend(b"usage: mindectl browser OP WINDOW-ID [OPTIONS]\n");
-            return 2;
-        };
-        let (op, id) = if !first.is_empty()
-            && first.as_bytes().iter().all(u8::is_ascii_digit)
-            && OPS.contains(&second.to_string_lossy().as_ref())
-        {
-            (second, first)
-        } else {
-            (first, second)
-        };
-        if id.is_empty() || !id.as_bytes().iter().all(u8::is_ascii_digit) {
-            out.stderr
-                .extend(b"mindectl: expected a numeric window ID\n");
-            return 2;
-        }
-        argv.extend([op.clone(), "--window".into(), id.clone()]);
-    }
-    let rest = if surfaces { args } else { &args[2..] };
-    let mut seen_window = !surfaces;
-    for arg in rest {
-        let (name, _) = option(arg);
-        if name == "--ipc-socket" || (name == "--window" && seen_window) {
-            let _ = writeln!(
-                out.stderr,
-                "mindectl: provide {} only once",
-                name.to_string_lossy()
-            );
-            return 2;
-        }
-        if name == "--window" {
-            seen_window = true
-        }
-    }
-    argv.extend(["--ipc-socket".into(), paths::ipc_socket().into_os_string()]);
-    argv.extend_from_slice(rest);
-    super::run_standalone(&argv, out)
 }

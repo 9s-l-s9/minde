@@ -1,0 +1,41 @@
+usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
+       mindectl capabilities [--scheme|--json]
+       mindectl help [ACTION-OR-TOOL] [--scheme|--json]
+       mindectl search QUERY [--scheme|--json]
+       mindectl query desktop|windows [--scheme|--json]
+       mindectl request [--scheme|--json]
+       mindectl guide OPERATION ARGS-DATUM [--scheme|--json]
+       mindectl call ACTION ARGS-DATUM [--session S] [--revision N] [--request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
+       mindectl wait ID [--session S] [--timeout-ms N] [--scheme|--json]
+       mindectl events-since SEQUENCE [--session S] [--scheme|--json]
+       mindectl watch [--scheme|--json] [--count N]
+       mindectl batch [--framed]
+       mindectl mcp
+       mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
+       mindectl browser OP WINDOW-ID [OPTIONS]
+       mindectl surfaces [WINDOW-ID] [--json]
+       mindectl repl
+       mindectl check-config FILE [--live] [--scheme|--json]
+       mindectl query state --json
+       mindectl subscribe --json
+       mindectl subscribe --events
+       mindectl doctor screencast
+       mindectl report --output DIRECTORY
+       mindectl -h|--help
+       mindectl -V|--version
+
+Use mindectl COMMAND -h or --help for local usage without a connection.
+Options with values accept --option VALUE or --option=VALUE. A required
+value can start with a dash. Switches such as --json take no value.
+Use -- before literal operands that start with a dash, e.g. mindectl eval -- -h.
+
+Start with mindectl surfaces [WINDOW-ID] (routes browser, a11y, or visual), mindectl help, or mindectl a11y --help.
+
+For control commands, --scheme/--machine preserve the IPC envelope.
+--json projects typed data and tags arbitrary Scheme values as {"$scheme":"..."}.
+Batch reads a JSON argument array per line. Use --framed for binary input/output.
+Exit codes: 0 success, 1 operation error, 2 usage error, 3 transport/observation
+failure. A timeout never cancels an action. Inspect its receipt before retrying.
+
+Minde home page: https://github.com/9s-l-s9/minde
+Report bugs at https://github.com/9s-l-s9/minde/issues

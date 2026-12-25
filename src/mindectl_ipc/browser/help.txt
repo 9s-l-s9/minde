@@ -25,7 +25,8 @@ surfaces [WINDOW-ID]          List control methods for one window or all windows
 
 Selectors must be unique unless find --all is used (up to 50 in DOM order).
 Bounds can be null. Chromium estimates the viewport origin from frame dimensions.
-Docked panes can shift that origin. Attach dash-leading text as --value=--foo.
+Docked panes can shift that origin. Use --value TEXT or --value=TEXT even
+when TEXT starts with a dash. Use -- before a dash-leading positional expression.
 Page operations require a focused window and an active page matching its title.
 Batch checks this even for status and tabs. Earlier operations may have run on error.
 Output is JSON by default (--json accepted). Use broker --help for pipe mode.

@@ -44,11 +44,15 @@ for file in \
     share/xdg-desktop-portal/minde-portals.conf \
     share/minde/default-config.scm \
     share/minde/scheme/init.scm \
+    share/minde/scheme/minde/control-help.txt \
+    share/minde/scheme/minde/control-usage.txt \
     share/minde/skills/minde-control/SKILL.md \
     share/guile/site/3.0/minde/foundation/geometry.scm \
     share/guile/site/3.0/minde/ui/prompt.scm \
     share/guile/site/3.0/minde/control.scm \
     share/guile/site/3.0/minde/control-client.scm \
+    share/guile/site/3.0/minde/control-help.txt \
+    share/guile/site/3.0/minde/control-usage.txt \
     share/guile/site/3.0/minde/control-json.scm \
     share/guile/site/3.0/minde/keysyms.scm \
     share/doc/minde/doc/agent-control.md \
@@ -90,12 +94,14 @@ EOF
     "$out/bin/minde-a11y" --help | grep -q 'usage: minde-a11y'
     "$out/bin/minde-browser" --help | grep -q 'usage: minde-browser'
     "$out/bin/mindectl" browser --help | grep -q 'usage: minde-browser'
+    for command in eval call wait; do
+        [ "$("$out/bin/mindectl" "$command" -h)" = "$("$out/bin/mindectl-guile" "$command" --help)" ] ||
+            fail "installed $command help differs between launchers"
+    done
     native=$(printf '["watch"]\n' | "$out/bin/mindectl" batch)
     case $native in *'not available in batch mode'*) ;; *) fail "native batch did not run" ;; esac
-    if MINDE_NO_NATIVE_CTL='' "$out/bin/mindectl" batch </dev/null >"$config_dir/forced" 2>&1; then
-        fail "forced Guile unexpectedly ran native batch"
-    fi
-    grep -q 'batch requires mindectl-ipc' "$config_dir/forced" || fail "forced Guile route missing"
+    forced=$(printf '["watch"]\n' | MINDE_NO_NATIVE_CTL=1 "$out/bin/mindectl" batch --)
+    [ "$forced" = "$native" ] || fail "batch dispatch differs between control clients"
     cat >"$config_dir/guile" <<'EOF'
 #!/bin/sh
 echo interpreter-override
@@ -103,7 +109,9 @@ EOF
     chmod 700 "$config_dir/guile"
     [ "$(MINDE_GUILE="$config_dir/guile" "$out/bin/mindectl" eval 1)" = interpreter-override ] ||
         fail "installed fallback ignored MINDE_GUILE"
-    MINDE_NO_NATIVE_CTL='' "$out/bin/mindectl" check-config "$config_dir/keys.scm"
+    forced=$(printf '["eval","--","-h"]\n' | MINDE_GUILE="$config_dir/guile" "$out/bin/mindectl" batch)
+    case $forced in *interpreter-override*) ;; *) fail "batch ignored MINDE_GUILE" ;; esac
+    MINDE_NO_NATIVE_CTL=1 "$out/bin/mindectl" check-config -- "$config_dir/keys.scm"
     env -i HOME="$config_dir" PATH="$PATH" "$out/bin/mindectl" check-config "$config_dir/keys.scm"
     printf '(minde-config (version 1) (prefix () "Pritn") (bindings))\n' >"$config_dir/invalid.scm"
     if "$out/bin/mindectl" check-config "$config_dir/invalid.scm" >"$config_dir/error" 2>&1; then

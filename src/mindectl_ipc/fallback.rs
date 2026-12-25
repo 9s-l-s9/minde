@@ -400,7 +400,7 @@ fn serve(
             return Err(io::Error::other("replay interrupted"));
         }
         if let Some(status) = child.try_wait()? {
-            if status.success() && index != history.len() {
+            if index != history.len() {
                 return Err(io::Error::other(
                     "client exited with replay history outstanding",
                 ));
@@ -442,33 +442,13 @@ pub fn delegate_with_replay(
     ipc_socket: &Path,
     deadline: Option<i64>,
     out: &mut Output,
-) -> i32 {
-    let client = if delegated() { None } else { find_client() };
-    let Some(client) = client else {
-        message(
-            out,
-            "mindectl: reply needs the Guile client, which was not found (set MINDE_GUILE_CLIENT)\n",
-        );
-        return 2;
-    };
-    let _signals = match ReplaySignals::install() {
-        Ok(guard) => guard,
-        Err(error) => return exec_failure(out, &client, &error),
-    };
-    let (directory, listener) = match open_replay_endpoint() {
-        Ok(endpoint) => endpoint,
-        Err(error) => {
-            message(
-                out,
-                &format!("mindectl: cannot create the replay socket: {error}\n"),
-            );
-            return 2;
-        }
-    };
-    if listener.set_nonblocking(true).is_err() {
-        message(out, "mindectl: cannot configure the replay socket\n");
-        return 2;
-    }
+) -> io::Result<i32> {
+    let client = if delegated() { None } else { find_client() }.ok_or_else(|| {
+        io::Error::other("reply requires the Guile client (set MINDE_GUILE_CLIENT)")
+    })?;
+    let _signals = ReplaySignals::install()?;
+    let (directory, listener) = open_replay_endpoint()?;
+    listener.set_nonblocking(true)?;
     // The event stream is read-only and never replayed.
     let _ = std::os::unix::fs::symlink(
         paths::events_socket(),
@@ -482,20 +462,12 @@ pub fn delegate_with_replay(
     }
     let capture = if out.is_captured() {
         command.stdin(Stdio::null());
-        match Capture::start(&mut command) {
-            Ok(capture) => Some(capture),
-            Err(error) => return exec_failure(out, &client, &error),
-        }
+        Some(Capture::start(&mut command)?)
     } else {
-        if let Err(e) = out.flush() {
-            return super::output::write_error(e);
-        }
+        out.flush()?;
         None
     };
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return exec_failure(out, &client, &error),
-    };
+    let mut child = command.spawn()?;
     drop(command);
     let result = serve(
         &mut child,
@@ -509,17 +481,12 @@ pub fn delegate_with_replay(
         let _ = child.kill();
         let _ = child.wait();
     }
-    if let Some(capture) = capture
-        && let Err(e) = capture.collect(out)
-    {
-        return exec_failure(out, &client, &e);
+    if let Some(capture) = capture {
+        capture.collect(out)?;
     }
     let signal = INTERRUPTED.load(Ordering::Relaxed);
     if signal != 0 {
-        return 128 + signal;
+        return Ok(128 + signal);
     }
-    result.unwrap_or_else(|e| {
-        message(out, &format!("mindectl: replay aborted: {e}\n"));
-        3
-    })
+    result
 }

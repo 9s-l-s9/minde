@@ -13,7 +13,8 @@ batch                  Run multiple operations against one window.
 
 Match --role ROLE and/or --name NAME exactly. Eligible unnamed widgets can
 match their labelled-by text. Narrow the search with --within-role ROLE
-and/or --within-name NAME. Attach values starting with -- as --value=--foo.
+and/or --within-name NAME. Use --value TEXT or --value=TEXT even when TEXT
+starts with a dash. Use -- to end option processing before positional arguments.
 Use --depth N to search N levels below each root. Tree defaults to depth 6.
 Each traversal has a 4096-node cap. Tree --interactive lists visible, enabled
 input widgets. Add --bounds for focus, editability and window-relative bounds

@@ -137,6 +137,58 @@ fn mindectl_routes_native_commands_before_fallback() {
     }
 }
 
+#[test]
+fn help_and_switch_errors_are_local_before_the_separator() {
+    let dir = Dir::new();
+    let socket = UnixListener::bind(dir.path("minde-ipc.sock")).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let run = |args: &[&str]| {
+        mctl(&dir)
+            .env("MINDE_GUILE_CLIENT", dir.path("missing"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["eval", "-h"][..],
+        &["call", "--session=-h", "screenshot", "-h"],
+        &["wait", "--session", "-h", "--help"],
+        &["browser", "fill", "7", "--value", "-h", "--help"],
+        &["a11y", "find", "--name", "--help", "7", "-h"],
+        &["batch", "--framed", "-h"],
+        &["mcp", "-h", "--"],
+    ] {
+        let output = run(args);
+        assert_eq!(code(&output), 0, "{args:?} {output:?}");
+        assert!(output.stdout.starts_with(b"usage: "), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+    for args in [
+        &["eval", "--json=yes", "x"][..],
+        &["call", "a", "()", "--wait=no", "--scheme"],
+        &["subscribe", "--events=1"],
+        &["browser", "text", "7", "--json="],
+        &["a11y", "tree", "7", "--json=false"],
+    ] {
+        let output = run(args);
+        assert_eq!(code(&output), 2, "{args:?} {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("takes no value"),
+            "{args:?}"
+        );
+    }
+    for args in [["batch", "--", "-h"], ["mcp", "--", "--help"]] {
+        let output = run(&args);
+        assert_eq!(code(&output), 2, "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 // ------------------------------------------------------------ fallback
 
 #[test]
@@ -411,6 +463,37 @@ fn replay_deadline_prevents_a_fresh_exchange() {
 }
 
 #[test]
+fn an_unreadable_action_reply_never_succeeds_or_sends_another_request() {
+    for (args, request) in [
+        (
+            &["call", "windows", "()", "--json"][..],
+            "(new-action-request)",
+        ),
+        (
+            &["call", "windows", "()", "--request-id=s:1", "--json"],
+            r#"(perform-action! (quote windows) (quote ()) #:request-id "s:1")"#,
+        ),
+        (
+            &["wait", "--session=s", "--json", "--", "s:1"],
+            r#"(action-status "s:1" #:session "s")"#,
+        ),
+    ] {
+        let dir = Dir::new();
+        let server = counting_server(&dir, b"(ok #\\a)", 1);
+        let output = mctl(&dir)
+            .env("MINDE_GUILE_CLIENT", dir.path("missing"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(server.join().unwrap(), [request.as_bytes()]);
+        assert_eq!(code(&output), 3, "{args:?} {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("invalid-reply"), "{text}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
 fn replay_without_a_client_fails_without_retrying() {
     let dir = Dir::new();
     let server = counting_server(&dir, b"(ok 1/2)", 1);
@@ -421,10 +504,6 @@ fn replay_without_a_client_fails_without_retrying() {
         .unwrap();
     assert_eq!(code(&result), 2);
     assert_eq!(server.join().unwrap(), [b"(one)"]);
-}
-
-fn cli_is_real() -> bool {
-    include_str!("../src/mindectl_ipc/cli.rs").contains("transport::")
 }
 
 /// Answers every connection with REPLY; returns the requests seen.
@@ -453,8 +532,8 @@ fn counting_server(dir: &Dir, reply: &'static [u8], seconds: u64) -> JoinHandle<
 #[test]
 fn exotic_datum_matches_guile_and_is_requested_once() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/mindectl");
-    if !cli_is_real() || Command::new("guile").arg("--version").output().is_err() {
-        eprintln!("skipping: cli.rs is still a stub or guile is missing");
+    if Command::new("guile").arg("--version").output().is_err() {
+        eprintln!("skipping: Guile is unavailable");
         return;
     }
     for datum in ["(ok #\\a)", "(ok #u8(1 2))"] {
@@ -507,6 +586,36 @@ fn batch_command(dir: &Dir, framed: bool) -> Command {
         command.arg("--framed");
     }
     command
+}
+
+#[test]
+fn forced_guile_handles_control_commands_inside_native_streams() {
+    let dir = Dir::new();
+    let client = dir.script("control", r#"printf 'delegated %s %s %s' "$1" "$2" "$3""#);
+    for (stream, input) in [
+        ("batch", r#"["eval","--","-h"]"#),
+        (
+            "mcp",
+            concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"minde","arguments":{"args":["eval","--","-h"]}}}"#
+            ),
+        ),
+    ] {
+        let mut child = mctl(&dir)
+            .args([stream, "--"])
+            .env("MINDE_NO_NATIVE_CTL", "1")
+            .env("MINDE_GUILE_CLIENT", &client)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(code(&output), 0, "{stream}: {output:?}");
+        assert!(output.stderr.is_empty(), "{stream}: {output:?}");
+        let reply = String::from_utf8(output.stdout).unwrap();
+        assert!(reply.contains("delegated eval -- -h"), "{stream}: {reply}");
+    }
 }
 
 #[test]
@@ -695,11 +804,7 @@ fn batch_unknown_option_is_a_usage_error() {
 }
 
 #[test]
-fn batch_runs_native_commands_when_the_cli_is_real() {
-    if !cli_is_real() {
-        eprintln!("skipping: cli.rs is still a stub");
-        return;
-    }
+fn batch_runs_native_commands() {
     let dir = Dir::new();
     let server = counting_server(&dir, b"(ok 3)\n", 2);
     let mut child = mctl(&dir)

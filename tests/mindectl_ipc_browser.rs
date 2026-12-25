@@ -512,6 +512,7 @@ impl Fixture {
             &self.args(op, rest, target),
             &mut out,
             &mut input.as_bytes(),
+            true,
         );
         (n, out)
     }
@@ -900,6 +901,29 @@ fn browser_cli_accepts_json_and_positional_eval() {
     let (n, _) = f.raw("eval", &["1+1", "2+2"], true, "");
     assert_eq!(n, 2);
 }
+#[test]
+fn browser_distinguishes_literal_operands_and_option_values_from_switches() {
+    let f = Fixture::setup(false);
+    f.state.lock().unwrap().value = obj!("value"=>true);
+    for flag in ["-h", "--help", "--json", "--"] {
+        for args in [["--", flag], ["--expression", flag]] {
+            let result = f.run("eval", &args);
+            assert_eq!(field(&result, "ok"), &true.into(), "{result:?}");
+            let calls = f.page_calls();
+            assert_eq!(field(calls.last().unwrap(), "expression"), &flag.into());
+        }
+        let result = f.run("fill", &["--selector=input", "--value", flag]);
+        assert_eq!(field(&result, "ok"), &true.into(), "{result:?}");
+        assert!(f.page_calls().last().unwrap().compact().contains(flag));
+    }
+    for flag in ["--json=1", "--all=true"] {
+        let (code, out) = f.raw("text", &[flag], true, "");
+        assert_eq!(code, 2);
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("takes no value"));
+    }
+}
+
 #[test]
 fn surfaces_rejects_page_options_with_or_without_window() {
     let f = Fixture::new();
@@ -1839,11 +1863,17 @@ fn browser_help_precedes_the_window_and_respects_option_values_and_passthrough()
             0
         );
         assert!(out.stdout.starts_with(b"usage: minde-browser broker "));
+        let before_separator = [
+            "broker".into(),
+            "--chromium".into(),
+            "about:blank".into(),
+            flag.into(),
+        ];
+        assert!(browser::help(&before_separator).is_some());
         for raw in [
             &["eval", "7", "--", flag][..],
             &["fill", "7", "--value", flag],
             &["broker", "--chromium", "--", flag],
-            &["broker", "--chromium", "about:blank", flag],
             &["broker", "--user-data-dir", flag],
         ] {
             let args: Vec<OsString> = raw.iter().map(OsString::from).collect();

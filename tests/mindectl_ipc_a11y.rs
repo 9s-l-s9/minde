@@ -179,7 +179,7 @@ impl State {
         .into()
     }
     fn cache(&self) -> V {
-        if self.case == "legacy-qt" {
+        if self.case == "qt-cache-signature" {
             return array("((so)(so)(so)a(so)assusau)", []);
         }
         if self.case == "empty" {
@@ -496,7 +496,7 @@ fn bus(mut stream: UnixStream, shared: &Mutex<State>) {
             return;
         }
         if (case == "peer-cache" && member == "GetItems" && !dest.is_empty())
-            || case == "legacy-indexed"
+            || case == "indexed-children"
                 && (member == "GetConnectionUnixProcessID"
                     || (path == "/panel" && member == "GetChildren"))
         {
@@ -902,7 +902,7 @@ fn complete_partial_empty_and_invalid_cache_lists() {
     for case in [
         "partial",
         "empty",
-        "legacy-qt",
+        "qt-cache-signature",
         "bad-index",
         "manages",
         "stale-state",
@@ -1157,22 +1157,14 @@ fn output_byte_limit_preserves_completed_mutations() {
     assert_eq!(f.state.lock().unwrap().mutations.len(), 1);
 }
 #[test]
-fn validate_entire_batch_and_separate_streams_without_legacy_daemon() {
+fn validate_entire_batch_and_separate_streams() {
     let f = Fixture::new("");
-    let legacy = f.dir.join("minde");
-    fs::create_dir(&legacy).unwrap();
-    for _ in 0..2 {
-        let output = f.call(&["batch", "42"], "[]");
-        assert!(output.stderr.is_empty());
-        assert_eq!(status(output, 0).trim(), r#"{"ok":true,"results":[]}"#);
-        let output = f.call(&["tree", "42", "--bad-option"], "");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--bad-option"));
-        assert!(status(output, 2).is_empty());
-        let path = legacy.join("a11y.sock");
-        if !path.exists() {
-            drop(UnixListener::bind(path).unwrap());
-        }
-    }
+    let output = f.call(&["batch", "42"], "[]");
+    assert!(output.stderr.is_empty());
+    assert_eq!(status(output, 0).trim(), r#"{"ok":true,"results":[]}"#);
+    let output = f.call(&["tree", "42", "--bad-option"], "");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--bad-option"));
+    assert!(status(output, 2).is_empty());
     for (input, code) in [
         ("[1]", "invalid-operation"),
         ("[{\"op\":\"tree\",\"what\":1}]", "invalid-option"),
@@ -1526,8 +1518,8 @@ fn stalled_partial_dbus_frame_times_out_before_dispatch() {
     assert!(f.state.lock().unwrap().mutations.is_empty());
 }
 #[test]
-fn legacy_indexed_children_and_pid_fallback() {
-    let f = Fixture::new("legacy-indexed");
+fn indexed_children_and_pid_fallback() {
+    let f = Fixture::new("indexed-children");
     status(f.run(&["find", "42", "--name", "OK"], "", false, false), 0);
     assert_eq!(f.count(ROOT, "GetProcessId"), 1);
     assert_eq!(f.count("/panel", "GetChildAtIndex"), 2);
@@ -1654,7 +1646,7 @@ fn wave4_a11y_json_flag_set_text_error_empty_title_role_mismatch_and_bounds() {
     let stderr_flag = String::from_utf8_lossy(&bad_flag.stderr).into_owned();
     assert_eq!(status(bad_flag, 2), "");
     assert!(!stderr_flag.contains("SECRET-TOKEN"), "{stderr_flag}");
-    let value_flag_missing = f.call(&["set-text", "42", "--name", "OK", "--value", "--json"], "");
+    let value_flag_missing = f.call(&["set-text", "42", "--name", "OK", "--value"], "");
     assert_eq!(status(value_flag_missing, 2), "");
     let value_attached_json = status(
         f.call(&["set-text", "42", "--role", "text", "--value=--json"], ""),
@@ -1793,7 +1785,7 @@ fn operation_help_precedes_target_checks_but_never_consumes_option_values() {
         "depth 6",
         "4096",
         "labelled-by",
-        "--value=--foo",
+        "--value=TEXT",
     ] {
         assert!(help.contains(phrase), "{help}");
     }
@@ -1809,7 +1801,12 @@ fn operation_help_precedes_target_checks_but_never_consumes_option_values() {
             }
         }
     }
-    let missing = f.call(&["set-text", "42", "--value", "--help"], "");
+    for flag in ["--json=1", "--interactive=false", "--bounds=true"] {
+        let output = f.call(&["tree", "42", flag], "");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("takes no value"));
+        assert_eq!(status(output, 2), "");
+    }
+    let missing = f.call(&["set-text", "42", "--value"], "");
     assert!(String::from_utf8_lossy(&missing.stderr).contains("--value requires a value"));
     assert_eq!(status(missing, 2), "");
     assert!(f.state.lock().unwrap().queries.is_empty());
@@ -1820,12 +1817,38 @@ fn operation_help_precedes_target_checks_but_never_consumes_option_values() {
         .unwrap();
     let result = status(f.call(&["batch", "42"], example), 0);
     assert!(result.contains(r#""bounds":"#), "{result}");
-    err(&f, &["find", "42", "--name", "-h"], "not-found");
+    for flag in ["-h", "--help"] {
+        err(&f, &["find", "42", "--name", flag], "not-found");
+        status(
+            f.call(&["set-text", "42", "--role", "text", "--value", flag], ""),
+            0,
+        );
+        let invalid = f.call(&["tree", "42", "--", flag], "");
+        assert!(!invalid.stderr.is_empty());
+        assert_eq!(status(invalid, 2), "");
+    }
     for value in ["--value=--help", "--value=-h"] {
         status(f.call(&["set-text", "42", "--role", "text", value], ""), 0);
     }
     let state = f.state.lock().unwrap();
-    assert_eq!(state.mutations.len(), 2);
-    assert!(state.mutations[0].contains("--help"));
-    assert!(state.mutations[1].contains("-h"));
+    assert_eq!(state.mutations.len(), 4);
+    assert!(state.mutations[0].contains("-h"));
+    assert!(state.mutations[1].contains("--help"));
+    assert!(state.mutations[2].contains("--help"));
+    assert!(state.mutations[3].contains("-h"));
+}
+
+#[test]
+fn separator_ends_a11y_options_before_or_after_target() {
+    let f = Fixture::new("");
+    let expected = tree(&f);
+    for args in [
+        &["tree", "42", "--"][..],
+        &["--", "tree", "42"],
+        &["tree", "--", "42"],
+        &["--json", "tree", "--", "42"],
+        &["tree", "--json", "--", "42"],
+    ] {
+        assert_eq!(status(f.call(args, ""), 0), expected, "{args:?}");
+    }
 }

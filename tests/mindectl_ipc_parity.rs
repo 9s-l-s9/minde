@@ -541,7 +541,7 @@ impl Case {
     }
 }
 
-const WINDOWS: &str = "(let ((project (module-ref (resolve-module '(minde control)) 'windows-snapshot #f)))\n        (if project (project) (list (cons 'windows (assq-ref (desktop-snapshot) 'windows)))))";
+const WINDOWS: &str = "((@@ (minde control) windows-snapshot))";
 
 /// The transport error datum text for `--scheme` output.
 fn transport(code: &str, message: &str, sent: bool) -> String {
@@ -565,8 +565,13 @@ fn validation(message: &str) -> String {
 const ALLOCATION: &str = "(ok ((session . \"s\") (revision . 7) (request-id . \"s:1\")))";
 const APPLIED: &str = "(ok ((schema-version . 1) (session . \"s\") (revision . 8) (request-id . \"s:1\") (status . applied) (value . ((focused-window . 42)))))";
 const APPLIED_OUT: &str = "(ok ((schema-version . 1) (session . \"s\") (revision . 8) (request-id . \"s:1\") (status . applied) (value (focused-window . 42))))";
-const PENDING: &str = "(ok ((status . pending) (value . null)))";
-const DONE: &str = "(ok ((status . applied) (value . null)))";
+const PENDING: &str =
+    r#"(ok ((session . "s") (request-id . "s:1") (status . pending) (value . null)))"#;
+const DONE: &str =
+    r#"(ok ((session . "s") (request-id . "s:1") (status . applied) (value . null)))"#;
+const REJECTED: &str = r#"(ok ((session . "s") (request-id . "s:1") (status . error) (error (code . stale-state) (stage . validation))))"#;
+const REJECTED_HUMAN: &str = "((session . \"s\") (request-id . \"s:1\") (status . error) (error (code . stale-state) (stage . validation)))\n";
+const MISMATCH: &str = r#"(ok ((session . "new") (request-id . "s:1") (status . error) (error (code . session-mismatch) (stage . validation) (effects-may-have-occurred . #f))))"#;
 const ERROR_WITH_TRACE: &str = "(error oops () \"failure\" \"TRACE\" ((stage . execution)))";
 const GUARDED_CALL: &str = "(perform-action! (quote focus-window!) (quote ((window . 42))) #:session \"s\" #:if-revision 7 #:request-id \"s:1\")";
 const DESKTOP: &str = "(ok ((schema-version . 1) (session . \"s\") (windows . #()) (groups . #()) (outputs . #()) (layouts . #(\"wide\")) (focused-window . null)))";
@@ -584,7 +589,7 @@ fn ca(extra: &[&'static str]) -> Vec<&'static str> {
 fn cases() -> Vec<Case> {
     let long = "x".repeat(70_000);
     let huge = 1024 * 1024 + 1;
-    let cases = vec![
+    let mut cases = vec![
         // ---- eval in every mode
         case("eval human", &["eval", "(+ 1 2)"], vec![r("(ok 3)")])
             .expect(0, "3\n", "")
@@ -651,7 +656,7 @@ fn cases() -> Vec<Case> {
         case("query desktop json", &["query", "desktop", "--json"], vec![r(DESKTOP)]),
         case("query desktop scheme", &["query", "desktop", "--scheme"], vec![r(DESKTOP)])
             .expect(0, &format!("{DESKTOP}\n"), ""),
-        case("query windows", &["query", "windows"], vec![r("(ok ((windows . #(old))))")])
+        case("query windows", &["query", "windows"], vec![r("(ok ((windows . #())))")])
             .requests(&[WINDOWS]),
         case("query windows json", &["query", "windows", "--json"], vec![r("(ok ((windows . #())))")]),
         case("request", &["request"], vec![r(ALLOCATION)]).requests(&["(new-action-request)"]),
@@ -678,8 +683,28 @@ fn cases() -> Vec<Case> {
             .expect(2, &validation("unknown or incomplete option: --bogus"), ""),
         case("dangling session", &["call", "--session"], vec![])
             .expect(2, "", "mindectl: invalid-argument: unknown or incomplete option: --session\n"),
-        case("bare double dash", &["eval", "1", "--"], vec![])
-            .expect(2, "", "mindectl: invalid-argument: unknown or incomplete option: --\n"),
+        case("trailing separator", &["eval", "1", "--"], vec![r("(ok 1)")])
+            .expect(0, "1\n", "").requests(&["1"]),
+        case("literal mode flag", &["eval", "--", "--json"], vec![r("(ok 42)")])
+            .expect(0, "42\n", "").requests(&["--json"]),
+        case("literal separator", &["search", "--", "--"], vec![r("(ok ())")])
+            .requests(&[r#"(search-actions "--")"#]),
+        case("literal flag after bad arity", &["eval", "1", "--", "--json"], vec![])
+            .expect(2, "", "mindectl: invalid-argument: invalid command or arguments; run mindectl --help\n"),
+        case("mode flag as session value", &["wait", "--session", "--json"], vec![])
+            .expect(2, "", "mindectl: invalid-argument: wait requires a receipt ID\n"),
+        case("joined values", &ca(&["--request-id=s:1", "--session=s", "--revision=007", "--timeout-ms=300", "--scheme"]), vec![r(APPLIED)])
+            .expect(0, &format!("{APPLIED_OUT}\n"), "").requests(&[GUARDED_CALL]),
+        case("joined session containing equals", &["events-since", "--session=a=b", "--", "7"], vec![r(PAGE)])
+            .requests(&[r#"(events-since 7 #:session "a=b")"#]),
+        case("separator is required value", &["events-since", "--session", "--", "7"], vec![r(PAGE)])
+            .requests(&[r#"(events-since 7 #:session "--")"#]),
+        case("query after separator", &["query", "--scheme", "--", "desktop"], vec![r(DESKTOP)])
+            .expect(0, &format!("{DESKTOP}\n"), "").requests(&["(desktop-snapshot)"]),
+        case("joined invalid revision", &ca(&["--revision="]), vec![])
+            .expect(2, "", "mindectl: invalid-argument: --revision requires a nonnegative integer\n"),
+        case("joined count", &["watch", "--count=1", "--"], vec![r(SNAPSHOT)])
+            .requests(&["(desktop-snapshot)"]),
         case("single dash is positional", &["eval", "-1"], vec![r("(ok -1)")]).requests(&["-1"]),
         case("timeout zero", &["eval", "1", "--timeout-ms", "0"], vec![])
             .expect(2, "", "mindectl: invalid-argument: --timeout-ms must be between 1 and 3600000\n"),
@@ -695,7 +720,7 @@ fn cases() -> Vec<Case> {
         case("timeout bignum", &["eval", "1", "--timeout-ms", "99999999999999999999999"], vec![]),
         case("revision negative", &["call", "a", "1", "--revision", "-1"], vec![])
             .expect(2, "", "mindectl: invalid-argument: --revision requires a nonnegative integer\n"),
-        case("revision negative zero", &["call", "a", "1", "--revision", "-0", "--request-id", "i"], vec![r(APPLIED)]),
+        case("revision negative zero", &["call", "a", "1", "--revision", "-0", "--request-id", "s:1"], vec![r(APPLIED)]),
         case("count zero", &["watch", "--count", "0"], vec![])
             .expect(2, "", "mindectl: invalid-argument: --count must be positive\n"),
         case("count word", &["watch", "--count", "many"], vec![])
@@ -786,15 +811,16 @@ fn cases() -> Vec<Case> {
         // ---- query state and the other shell-layer paths use run_shell below
         // ---- call
         case("call explicit receipt", &ca(&["--session", "s", "--revision", "7", "--request-id", "s:1", "--scheme"]),
-            vec![r("(ok ((status . error) (error . ((code . stale-state)))))")])
-            .expect(1, "(ok ((status . error) (error (code . stale-state))))\n", "")
+            vec![r(REJECTED)])
+            .expect(1, &format!("{REJECTED}\n"), "")
             .requests(&[GUARDED_CALL]),
         case("call implicit", &ca(&["--scheme"]), vec![r(ALLOCATION), r(APPLIED)])
             .expect(0, &format!("{APPLIED_OUT}\n"), "")
             .requests(&["(new-action-request)", GUARDED_CALL]),
         case("call implicit human", &ca(&[]), vec![r(ALLOCATION), r(APPLIED)]),
         case("call implicit json", &ca(&["--json"]), vec![r(ALLOCATION), r(APPLIED)]),
-        case("call keeps given session", &ca(&["--session", "mine", "--scheme"]), vec![r(ALLOCATION), r(APPLIED)])
+        case("call keeps given session", &ca(&["--session", "mine", "--scheme"]), vec![r(ALLOCATION), r(MISMATCH)])
+            .expect(1, &format!("{MISMATCH}\n"), "")
             .requests(&["(new-action-request)", "(perform-action! (quote focus-window!) (quote ((window . 42))) #:session \"mine\" #:if-revision 7 #:request-id \"s:1\")"]),
         case("call keeps given revision", &ca(&["--revision", "3", "--scheme"]), vec![r(ALLOCATION), r(APPLIED)])
             .requests(&["(new-action-request)", "(perform-action! (quote focus-window!) (quote ((window . 42))) #:session \"s\" #:if-revision 3 #:request-id \"s:1\")"]),
@@ -803,42 +829,44 @@ fn cases() -> Vec<Case> {
             .expect(1, &format!("{ERROR_WITH_TRACE}\n"), "")
             .requests(&["(new-action-request)"]),
         case("call allocation lost", &ca(&["--scheme"]), vec![close()])
+            .expect(3, &transport("invalid-reply", "invalid action request allocation", false), "")
             .requests(&["(new-action-request)"]),
         case("call lost reply", &ca(&["--json"]), vec![r(ALLOCATION), close()]),
         case("call lost reply scheme", &ca(&["--scheme"]), vec![r(ALLOCATION), close()])
             .expect(3, &format!("{}\n", transport("invalid-reply", "missing, incomplete, or invalid IPC reply", true).trim_end().replace("(effects-may-have-occurred? . #t)))", "(effects-may-have-occurred? . #t) (request-id . \"s:1\") (session . \"s\")))")), "")
             .requests(&["(new-action-request)", GUARDED_CALL]),
         case("call explicit lost reply", &ca(&["--request-id", "r:9", "--scheme"]), vec![close()]),
+        case("preserve original recovery fields", &ca(&["--request-id=s:1", "--machine"]),
+             vec![r(r#"(error oops () "failure" "" ((stage . transport) (request-id . "other:2") (session . "other")))"#)])
+            .expect(3, "(error oops () \"failure\" \"\" ((stage . transport) (request-id . \"s:1\") (session . \"s\")))\n", ""),
         case("call error reply gets metadata", &ca(&["--request-id", "r:9", "--scheme"]), vec![r(ERROR_WITH_TRACE)]),
         case("call error reply no metadata", &ca(&["--request-id", "r:9", "--scheme"]), vec![r("(error oops () \"failure\" \"\")")]),
-        case("call receipt without keys", &ca(&["--scheme"]), vec![r("(ok ((other . 1)))"), r(APPLIED)])
-            .requests(&["(new-action-request)", "(perform-action! (quote focus-window!) (quote ((window . 42))))"]),
-        case("call receipt not an alist", &ca(&["--scheme"]), vec![r("(ok 5)"), r(APPLIED)]),
-        case("call receipt strange values", &ca(&["--scheme"]), vec![r("(ok ((request-id a b) (session . 5) (revision . \"r\")))"), r(APPLIED)]),
-        case("call status error", &ca(&["--request-id", "r", "--scheme"]), vec![r("(ok ((status . error)))")])
-            .expect(1, "(ok ((status . error)))\n", ""),
-        case("call status error human", &ca(&["--request-id", "r"]), vec![r("(ok ((status . error) (error . 1)))")])
-            .expect(1, "((status . error) (error . 1))\n", ""),
-        case("call ok payload atom", &ca(&["--request-id", "r", "--scheme"]), vec![r("(ok 5)")])
-            .expect(0, "(ok 5)\n", ""),
-        case("call ok payload string", &ca(&["--request-id", "r", "--json"]), vec![r("(ok \"text\")")]),
-        case("call ok payload dotted", &ca(&["--request-id", "r", "--scheme"]), vec![r("(ok ((status . error) . 7))")])
-            .expect(1, "(ok ((status . error) . 7))\n", ""),
-        case("call unicode datum", &["call", "act", "((t . \"λ é\"))", "--request-id", "r", "--scheme"], vec![r(APPLIED)]),
+        case("call status error", &ca(&["--request-id=s:1", "--machine"]), vec![r(REJECTED)])
+            .expect(1, &format!("{REJECTED}\n"), ""),
+        case("call status error human", &ca(&["--request-id=s:1"]), vec![r(REJECTED)])
+            .expect(1, "", REJECTED_HUMAN),
+        case("call status error json", &ca(&["--request-id=s:1", "--json"]), vec![r(REJECTED)])
+            .expect(1, "{\"session\":\"s\",\"request-id\":\"s:1\",\"status\":\"error\",\"error\":{\"code\":\"stale-state\",\"stage\":\"validation\"}}\n", ""),
+        case("call unicode datum", &["call", "act", "((t . \"λ é\"))", "--request-id", "s:1", "--scheme"], vec![r(APPLIED)]),
         // ---- call --wait (requests, exit code and both byte streams vs Guile)
         case("call wait applied", &ca(&["--wait", "--scheme"]), vec![r(ALLOCATION), r(APPLIED)]),
         case("call wait bad allocation", &ca(&["--wait", "--json"]), vec![r("(ok ((request-id . 8)))")])
             .requests(&["(new-action-request)"]),
         case("call wait invalid submission", &ca(&["--wait", "--request-id", "s:1"]), vec![r("(ok 7)")])
             .expect(3, "", "mindectl: invalid-reply: invalid action receipt\nmindectl: request-id \"s:1\", session \"s\"\n"),
-        case("call wait invalid observation", &ca(&["--wait", "--request-id", "r", "--json"]),
+        case("call wait invalid observation", &ca(&["--wait", "--request-id", "s:1", "--json"]),
              vec![r(PENDING), r("(ok ((status . done) 7))")]),
-        case("call wait receipt overrides guards", &ca(&["--wait", "--scheme"]), vec![r(ALLOCATION),
-             r("(ok ((status . ready) (request-id . \"t:2\") (session . \"t\")))"), r(DONE)])
-            .requests(&["(new-action-request)", GUARDED_CALL, "(action-status \"t:2\" #:session \"t\")"]),
-        case("call wait infer session", &ca(&["--wait", "--request-id", "a:b:2"]), vec![r(PENDING), r(DONE)])
+        case("call wait rejects different receipt", &ca(&["--wait"]), vec![r(ALLOCATION),
+             r("(ok ((status . ready) (request-id . \"t:2\") (session . \"t\")))")])
+            .expect(3, "", "mindectl: invalid-reply: invalid action receipt\nmindectl: request-id \"s:1\", session \"s\"\n")
+            .requests(&["(new-action-request)", GUARDED_CALL]),
+        case("call wait infer session", &ca(&["--wait", "--request-id", "a:b:2"]), vec![
+            r(r#"(ok ((session . "a:b") (request-id . "a:b:2") (status . pending)))"#),
+            r(r#"(ok ((session . "a:b") (request-id . "a:b:2") (status . applied)))"#)])
             .requests(&["(perform-action! (quote focus-window!) (quote ((window . 42))) #:request-id \"a:b:2\")",
                         "(action-status \"a:b:2\" #:session \"a:b\")"]),
+        case("call wait returns session validation error", &ca(&["--wait", "--scheme"]), vec![r(ALLOCATION), r(PENDING), r(MISMATCH)])
+            .expect(1, &format!("{MISMATCH}\n"), "").requests(&["(new-action-request)", GUARDED_CALL, STATUS_QUERY]),
         case("call wait operation error", &ca(&["--wait", "--request-id", "s:1", "--scheme"]),
              vec![r(PENDING), r(ERROR_WITH_TRACE)]),
         case("call wait observation transport error", &ca(&["--wait", "--request-id", "s:1", "--backtrace"]),
@@ -857,8 +885,17 @@ fn cases() -> Vec<Case> {
             .requests(&["(action-status \"s:1\" #:session \"s\")"]),
         case("wait terminal json", &["wait", "s:1", "--json"], vec![r(DONE)])
             .requests(&["(action-status \"s:1\")"]),
-        case("wait error status", &["wait", "s:1", "--scheme"], vec![r("(ok ((status . error)))")])
-            .expect(1, "(ok ((status . error)))\n", ""),
+        case("wait error status", &["wait", "s:1", "--scheme"], vec![r(REJECTED)])
+            .expect(1, &format!("{REJECTED}\n"), ""),
+        case("wait error human", &["wait", "s:1"], vec![r(REJECTED)])
+            .expect(1, "", REJECTED_HUMAN),
+        case("wait session mismatch", &["wait", "s:1", "--session=s", "--machine"], vec![r(MISMATCH)])
+            .expect(1, &format!("{MISMATCH}\n"), ""),
+        case("wait rejects a conflicting session guard", &["wait", "s:1", "--session=other"], vec![r(DONE)])
+            .expect(3, "", "mindectl: invalid-reply: invalid action receipt\n"),
+        case("wait validation error on a literal ID", &["wait", "--", "-h"],
+             vec![r(r#"(ok ((session . "s") (request-id . "-h") (status . error) (error (code . invalid-request-id) (stage . validation))))"#)])
+            .expect(1, "", "((session . \"s\") (request-id . \"-h\") (status . error) (error (code . invalid-request-id) (stage . validation)))\n"),
         case("wait error reply", &["wait", "s:1"], vec![r(ERROR_WITH_TRACE)]).expect(1, "", "mindectl: oops: failure\n"),
         case("wait unknown status", &["wait", "s:1", "--scheme"], vec![r("(ok ((status . mystery)))")]),
         case("wait non alist", &["wait", "s:1", "--scheme"], vec![r("(ok (1 2))")]),
@@ -866,16 +903,16 @@ fn cases() -> Vec<Case> {
         case("wait polls with backoff", &["wait", "s:1", "--scheme"], vec![r(PENDING), r(PENDING), r(DONE)])
             .expect(0, &format!("{DONE}\n"), ""),
         case("wait pending timeout no events", &["wait", "s:1", "--timeout-ms", "250", "--scheme"], vec![r(PENDING), r(PENDING), r(PENDING), r(PENDING), r(PENDING), r(PENDING)]),
-        case("wait event wake", &["wait", "s:1", "--json"], vec![r("(ok ((status . pending)))").wake(250, Wake::Send(b"(automation-result 1 screenshot done)\n".to_vec())), r("(ok ((status . applied)))")])
+        case("wait event wake", &["wait", "s:1", "--json"], vec![r(PENDING).wake(250, Wake::Send(b"(automation-result 1 screenshot done)\n".to_vec())), r(DONE)])
             .events(),
-        case("wait partial event wake", &["wait", "s:1", "--scheme"], vec![r("(ok ((status . pending)))").wake(250, Wake::Send(b"partial".to_vec())), r(DONE)])
+        case("wait partial event wake", &["wait", "s:1", "--scheme"], vec![r(PENDING).wake(250, Wake::Send(b"partial".to_vec())), r(DONE)])
             .events(),
-        case("wait event close wake", &["wait", "s:1", "--scheme"], vec![r("(ok ((status . pending)))").wake(250, Wake::Close), r(DONE)])
+        case("wait event close wake", &["wait", "s:1", "--scheme"], vec![r(PENDING).wake(250, Wake::Close), r(DONE)])
             .events(),
         case("wait event deadline", &["wait", "s:1", "--timeout-ms", "200", "--json"], vec![r(PENDING).wake(10, Wake::Close), r(PENDING), r(PENDING), r(PENDING), r(PENDING)])
             .events(),
         // A budget shorter than the first safety poll expires on the quiet socket.
-        case("wait event deadline before first poll", &["wait", "s:1", "--timeout-ms", "40", "--scheme"], vec![r("(ok ((status . pending)))")])
+        case("wait event deadline before first poll", &["wait", "s:1", "--timeout-ms", "40", "--scheme"], vec![r(PENDING)])
             .events()
             .expect(3, &transport("observation-timeout", "wait deadline exceeded; action may still complete", true), ""),
         case("wait lost reply", &["wait", "s:1", "--scheme"], vec![close()]),
@@ -911,8 +948,139 @@ fn cases() -> Vec<Case> {
         case("exotic rational reply", &["eval", "x"], vec![r("(ok 1/3)")]).fallback(),
         case("exotic quote shorthand", &["eval", "x"], vec![r("(ok 'a)")]).fallback(),
         case("invalid utf8 reply", &["eval", "x"], vec![step(Behavior::Reply(b"(ok \"\xff\")".to_vec()))]).fallback(),
-        case("exotic after allocation", &ca(&["--scheme"]), vec![r(ALLOCATION), r("(ok ((status . applied) (c . #\\x)))")]).fallback(),
+        case("unreadable allocation", &ca(&["--wait","--json"]), vec![r("(ok #<opaque>)")])
+            .fallback().requests(&["(new-action-request)"]),
+        case("rational allocation", &ca(&["--scheme"]), vec![r("(ok 1/3)")])
+            .fallback().requests(&["(new-action-request)"]),
+        case("opaque submission", &ca(&["--wait","--json"]), vec![r(ALLOCATION),r("(ok #<opaque>)")])
+            .fallback().requests(&["(new-action-request)", GUARDED_CALL]),
+        case("unreadable action status", &ca(&["--wait","--machine"]), vec![r(ALLOCATION),r(PENDING),r("(ok #<opaque>)")])
+            .fallback().requests(&["(new-action-request)", GUARDED_CALL, STATUS_QUERY]),
+        case("opaque wait", &["wait","s:1","--json"], vec![r("(ok #<opaque>)")])
+            .fallback().requests(&[r#"(action-status "s:1")"#]),
+        case("unrecognized action response", &ca(&["--wait"]), vec![r(ALLOCATION),r("(ok #\\a)")])
+            .fallback().requests(&["(new-action-request)", GUARDED_CALL]),
+        case("exotic value in terminal observation", &ca(&["--wait","--scheme"]), vec![r(ALLOCATION), r(PENDING),
+            r(r#"(ok ((session . "s") (request-id . "s:1") (status . applied) (value . 1/3)))"#)])
+            .fallback().requests(&["(new-action-request)", GUARDED_CALL, STATUS_QUERY]),
+        case("exotic after allocation", &ca(&["--scheme"]), vec![r(ALLOCATION), r(r#"(ok ((session . "s") (request-id . "s:1") (status . applied) (c . #\x)))"#)]).fallback(),
     ];
+    for flag in [
+        "--json",
+        "--machine",
+        "--scheme",
+        "--backtrace",
+        "--live",
+        "--wait",
+        "--events",
+    ] {
+        cases.push(
+            case(
+                "switch rejects a value",
+                &["eval", "1", &format!("{flag}=yes"), "--json"],
+                vec![],
+            )
+            .expect(
+                2,
+                "",
+                &format!("mindectl: invalid-argument: {flag} takes no value\n"),
+            )
+            .requests(&[]),
+        );
+    }
+    for allocation in [
+        "5",
+        "()",
+        "((other . 1))",
+        r#"((request-id . "s:1") (session . "s"))"#,
+        r#"((request-id . "s:1") (session . "s") (revision . -1))"#,
+        r#"((request-id . "s:1") (session . "s") (revision . 1.0))"#,
+        r#"((request-id . "s:1") (session . "s") (revision . "1"))"#,
+        r#"((request-id . "s:1") (session . "s") (revision . 1) (revision . 1))"#,
+        r#"((request-id . "s:1") (session . "s") (revision . 1) (other . 1) (other . 2))"#,
+        r#"((request-id . "s:1") (session . "s") (revision . 1) 7)"#,
+        r#"((request-id . "s:1") (session . "s") (revision . 1) . 7)"#,
+        r#"((request-id . "s:1") (session . "s") (revision . 1) ("id" . "x"))"#,
+        r#"((request-id . "s:1") (session . "t") (revision . 0))"#,
+        r#"((request-id . "s:1") (session . "") (revision . 0))"#,
+        r#"((request-id . 1) (session . "s") (revision . 0))"#,
+        r#"((request-id . "s:") (session . "s") (revision . 0))"#,
+        r#"((request-id . "s:0") (session . "s") (revision . 0))"#,
+        r#"((request-id . "s:01") (session . "s") (revision . 0))"#,
+        r#"((request-id . "s:+1") (session . "s") (revision . 0))"#,
+        r#"((request-id . "s:1.0") (session . "s") (revision . 0))"#,
+        r#"((request-id . "s:1:2") (session . "s") (revision . 0))"#,
+    ] {
+        for extra in [&["--scheme"][..], &["--wait", "--scheme"]] {
+            cases.push(
+                case(
+                    "invalid allocation",
+                    &ca(extra),
+                    vec![r(&format!("(ok {allocation})"))],
+                )
+                .expect(
+                    3,
+                    &transport("invalid-reply", "invalid action request allocation", false),
+                    "",
+                )
+                .requests(&["(new-action-request)"]),
+            );
+        }
+    }
+    for receipt in [
+        "5",
+        "\"opaque\"",
+        "#f",
+        "(1 2)",
+        "((status . applied))",
+        r#"((status . error) . 7)"#,
+        r#"((status . pending) (session . "s"))"#,
+        r#"((status . pending) (request-id . "s:1"))"#,
+        r#"((status . applied) (session . "s") (request-id . "s:2"))"#,
+        r#"((status . pending) (session . "s") (request-id . "s:2"))"#,
+        r#"((status . ready) (session . "t") (request-id . "s:1"))"#,
+        r#"((status . applied) (session . "s") (request-id . "s:1") (request-id . "s:2"))"#,
+        r#"((status . applied) (session . "s") (request-id . "s:1") (status . error))"#,
+        r#"((status . applied) (session . "s") (request-id . "s:1") (error (code . invalid)))"#,
+        r#"((status . applied) (session . "s") (request-id . "s:1") (revision . -1))"#,
+        r#"((status . applied) (session . "s") (request-id . "s:1") (schema-version . "invalid"))"#,
+        r#"((status . error) (session . "s") (request-id . "s:1") (error (code . bad) (code . worse)))"#,
+        r#"((status . error) (session . "s") (request-id . "s:1") (error (code . session-mismatch) (stage . validation)))"#,
+        r#"((status . error) (session . "t") (request-id . "s:1") (error (code . session-mismatch) (stage . validation) (effects-may-have-occurred . #t)))"#,
+        r#"((status . error) (session . "t") (request-id . "s:1") (error (code . invalid-request-id) (stage . validation)))"#,
+        r#"((status . mystery) (session . "s") (request-id . "s:1"))"#,
+        r#"((status . error) (session . "s") (request-id . "s:1") (error . 42))"#,
+        r#"((status . error) (session . "t") (request-id . "s:1") (error (code . stale-state) (stage . validation)))"#,
+        r#"((status . error) (session . "t") (request-id . "s:1") (error (code . session-mismatch) (stage . execution)))"#,
+        r#"((status . error) (session . "t") (request-id . "t:1") (error (code . session-mismatch) (stage . validation)))"#,
+    ] {
+        let reply = format!("(ok {receipt})");
+        cases.push(
+            case(
+                "invalid submission",
+                &ca(&[]),
+                vec![r(ALLOCATION), r(&reply)],
+            )
+            .expect(3, "", "mindectl: invalid-reply: invalid action receipt\n")
+            .requests(&["(new-action-request)", GUARDED_CALL]),
+        );
+        cases.push(case("invalid observation", &ca(&["--wait"]), vec![r(ALLOCATION), r(PENDING), r(&reply)])
+            .expect(3, "", "mindectl: invalid-reply: invalid action receipt\nmindectl: request-id \"s:1\", session \"s\"\n")
+            .requests(&["(new-action-request)", GUARDED_CALL, STATUS_QUERY]));
+        cases.push(
+            case(
+                "invalid standalone wait",
+                &["wait", "s:1", "--machine"],
+                vec![r(&reply)],
+            )
+            .expect(
+                3,
+                &transport("invalid-reply", "invalid action receipt", true),
+                "",
+            )
+            .requests(&[r#"(action-status "s:1")"#]),
+        );
+    }
     cases
 }
 
@@ -1047,10 +1215,9 @@ fn call_wait_error_reply_is_emitted_at_once() {
 
 #[test]
 fn call_wait_observes_pending_until_event() {
-    let pending = "(ok ((request-id . \"s:1\") (status . pending)))";
     let steps = vec![
         r(ALLOCATION),
-        r(pending),
+        r(PENDING),
         r(PENDING).wake(250, Wake::Send(b"(automation-result 1 x done)\n".to_vec())),
         r(DONE),
     ];
@@ -1100,7 +1267,7 @@ fn flushed_watch_reports_the_last_delivered_cursor_on_exotic_page() {
 
 #[test]
 fn call_wait_status_error_exits_one() {
-    let steps = vec![r(ALLOCATION), r(PENDING), r("(ok ((status . error)))")];
+    let steps = vec![r(ALLOCATION), r(PENDING), r(REJECTED)];
     let outcome = native(&WAIT_CALL, steps, false);
     assert_eq!(outcome.status, 1);
 }
@@ -1108,7 +1275,10 @@ fn call_wait_status_error_exits_one() {
 #[test]
 fn failed_replay_keeps_an_allocated_action_receipt() {
     let mock = Mock::start(&Script {
-        steps: vec![r(ALLOCATION), r("(ok ((status . applied) (extra . 1/3)))")],
+        steps: vec![
+            r(ALLOCATION),
+            r(r#"(ok ((session . "s") (request-id . "s:1") (status . applied) (extra . 1/3)))"#),
+        ],
         ..Script::default()
     });
     let client = mock.dir.join("client");
@@ -1252,6 +1422,9 @@ fn usage_errors_match_the_shell() {
         &["subscribe"],
         &["subscribe", "--bogus"],
         &["subscribe", "--events", "x"],
+        &["subscribe", "--events=yes"],
+        &["subscribe", "--json=yes", "--"],
+        &["report", "--output="],
         &["report"],
         &["frobnicate"],
         &["--help"],
@@ -1541,6 +1714,11 @@ fn offline_control_help_matches_direct_guile_without_a_request() {
         &["request"],
         &["capabilities"],
         &["guide"],
+        &["guide", "preview"],
+        &["eval", "--timeout-ms=100"],
+        &["call", "send-input!", "--session=s"],
+        &["call", "send-input!", "--session", "-h"],
+        &["call", "send-input!", "--unknown"],
         &["repl"],
         &["check-config"],
         &["subscribe"],
@@ -1549,18 +1727,12 @@ fn offline_control_help_matches_direct_guile_without_a_request() {
         &["doctor", "screencast"],
         &["report"],
         &["report", "--output", "/dev/null"],
+        &["report", "--output=/dev/null"],
+        &["report", "--output", "-h"],
+        &["report", "--output", "--help"],
+        &["report", "--output", "--"],
     ] {
         for flag in ["--help", "-h"] {
-            if flag == "-h"
-                && matches!(
-                    prefix,
-                    ["eval" | "search" | "wait" | "help" | "check-config"]
-                        | ["call", _]
-                        | ["--json", "call", ..]
-                )
-            {
-                continue;
-            }
             let args = [prefix, &[flag]].concat();
             let text = offline(&args);
             let topic = prefix.iter().find(|word| !word.starts_with('-')).unwrap();
@@ -1586,19 +1758,24 @@ fn offline_control_help_matches_direct_guile_without_a_request() {
 }
 
 #[test]
-fn help_shaped_operands_and_option_values_still_reach_the_compositor() {
+fn escaped_operands_and_required_values_reach_the_compositor() {
     let mut driver = guile_available().then(GuileDriver::start);
     for (args, request) in [
-        (&["eval", "-h"][..], "-h"),
-        (&["help", "-h"], "(describe-action (quote -h))"),
-        (&["search", "-h"], r#"(search-actions "-h")"#),
-        (&["wait", "-h"], r#"(action-status "-h")"#),
+        (&["eval", "--", "-h"][..], "-h"),
+        (&["eval", "--", "--help"], "--help"),
+        (&["eval", "--", "--"], "--"),
+        (&["eval", "--", "--scheme"], "--scheme"),
+        (&["eval", "--", "--wait=yes"], "--wait=yes"),
+        (&["search", "--", "--help"], r#"(search-actions "--help")"#),
+        (&["help", "--", "-h"], "(describe-action (quote -h))"),
+        (&["search", "--", "-h"], r#"(search-actions "-h")"#),
+        (&["wait", "--", "-h"], r#"(action-status "-h")"#),
         (
             &["wait", "s:1", "--session", "--help"],
             r#"(action-status "s:1" #:session "--help")"#,
         ),
         (
-            &["call", "windows", "-h", "--request-id", "s:1"],
+            &["call", "windows", "--request-id=s:1", "--", "-h"],
             r#"(perform-action! (quote windows) (quote -h) #:request-id "s:1")"#,
         ),
         (

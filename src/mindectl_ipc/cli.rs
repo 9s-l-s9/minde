@@ -18,49 +18,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The usage text of `scripts/mindectl`, for when no Guile client exists.
-const USAGE: &str = r#"usage: mindectl eval EXPR [--machine|--scheme|--json] [--backtrace]
-       mindectl capabilities [--scheme|--json]
-       mindectl help [ACTION-OR-TOOL] [--scheme|--json]
-       mindectl search QUERY [--scheme|--json]
-       mindectl query desktop|windows [--scheme|--json]
-       mindectl request [--scheme|--json]
-       mindectl guide OPERATION ARGS-DATUM [--scheme|--json]
-       mindectl call ACTION ARGS-DATUM [--session S --revision N --request-id ID] [--wait] [--timeout-ms N] [--scheme|--json]
-       mindectl wait ID [--session S --timeout-ms N] [--scheme|--json]
-       mindectl events-since SEQUENCE [--session S] [--scheme|--json]
-       mindectl watch [--scheme|--json] [--count N]
-       mindectl batch [--framed]
-       mindectl mcp
-       mindectl a11y tree|find|locate|inspect|focus|invoke|click|set-text|select|batch WINDOW-ID [OPTIONS]
-       mindectl browser OP WINDOW-ID [OPTIONS]
-       mindectl surfaces [WINDOW-ID] [--json]
-       mindectl repl
-       mindectl check-config FILE [--live] [--scheme|--json]
-       mindectl query state --json
-       mindectl subscribe --json
-       mindectl subscribe --events
-       mindectl doctor screencast
-       mindectl report --output DIRECTORY
-       mindectl -h|--help
-       mindectl -V|--version
-
-Use mindectl COMMAND --help for local usage without connecting to a session.
-
-Start with mindectl surfaces [WINDOW-ID] (routes browser, a11y, or visual), mindectl help, or mindectl a11y --help.
-
-For control commands, --scheme/--machine preserve the IPC envelope.
---json projects typed data and tags arbitrary Scheme values as {"$scheme":"..."}.
-Batch reads a JSON argument array per line. Use --framed for binary input/output.
-Exit codes: 0 success, 1 operation error, 2 usage error, 3 transport/observation
-failure. A timeout never cancels an action. Inspect its receipt before retrying.
-
-Minde home page: https://github.com/9s-l-s9/minde
-Report bugs at https://github.com/9s-l-s9/minde/issues
-"#;
-
-/// Shared with the launcher and (minde control-client). Each paragraph
-/// starts with "usage: mindectl COMMAND".
+// Shared by the native client, Guile client and shell launcher.
+const USAGE: &str = include_str!("../../scheme/minde/control-usage.txt");
 const COMMAND_HELP: &str = include_str!("../../scheme/minde/control-help.txt");
 
 fn version(program: &str) -> String {
@@ -107,57 +66,97 @@ pub fn local_info(tool: Option<&str>, args: &[OsString]) -> Option<String> {
     help.map(str::to_owned)
 }
 
+/// Scan once per consumer without interpreting Scheme data or option values.
+/// Help, diagnostics and the batch/MCP guards must agree with the parser on
+/// which words are operands, including after the first unconsumed "--".
+enum Argument<'a> {
+    Operand(&'a str),
+    Flag(&'a str),
+    Value(&'a str, &'a str),
+    UnexpectedValue(&'a str),
+    Unknown(&'a str),
+}
+
+fn control_arguments<'a>(
+    mut words: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = Argument<'a>> {
+    let mut operands_only = false;
+    std::iter::from_fn(move || {
+        let mut word = words.next()?;
+        if !operands_only && word == "--" {
+            operands_only = true;
+            word = words.next()?;
+        }
+        if operands_only || !(word.starts_with("--") || word == "-h") {
+            return Some(Argument::Operand(word));
+        }
+        let (name, joined) = word
+            .split_once('=')
+            .map_or((word, None), |(key, value)| (key, Some(value)));
+        Some(match name {
+            "--session" | "--revision" | "--request-id" | "--timeout-ms" | "--count"
+            | "--output" => match joined.or_else(|| words.next()) {
+                Some(value) => Argument::Value(name, value),
+                None => Argument::Unknown(name),
+            },
+            "--machine" | "--scheme" | "--json" | "--backtrace" | "--live" | "--wait"
+            | "--events" | "-h" | "--help" => {
+                if joined.is_some() {
+                    Argument::UnexpectedValue(name)
+                } else {
+                    Argument::Flag(name)
+                }
+            }
+            _ => Argument::Unknown(word),
+        })
+    })
+}
+
+pub(crate) fn control_operands(args: &[OsString]) -> impl Iterator<Item = &str> {
+    control_arguments(args.iter().map(|arg| arg.to_str().unwrap_or_default())).filter_map(|arg| {
+        if let Argument::Operand(word) = arg {
+            Some(word)
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn stream_help(args: &[OsString]) -> bool {
+    args.iter()
+        .take_while(|word| *word != "--")
+        .any(|word| word == "-h" || word == "--help")
+}
+
 fn control_help(args: &[OsString]) -> Option<String> {
     let mut command = None;
     let mut action = None;
-    let mut operands = 0;
-    let mut short = false;
-    let mut long = false;
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let word = arg.to_str().unwrap_or_default();
-        match word {
-            "--" => break,
-            "--session" | "--revision" | "--request-id" | "--timeout-ms" | "--count"
-            | "--output" => {
-                rest.next()?;
-            }
-            "--machine" | "--scheme" | "--json" | "--backtrace" | "--live" | "--wait"
-            | "--events" => {}
-            "--help" => {
-                long = true;
+    let mut help = false;
+    for arg in control_arguments(args.iter().map(|arg| arg.to_str().unwrap_or_default())) {
+        match arg {
+            Argument::Flag("-h" | "--help") => {
+                help = true;
                 break;
             }
-            "-h" if command.is_none() => return Some(USAGE.to_owned()),
-            _ if word.starts_with("--") => return None,
-            _ if command.is_none() => command = Some(word),
-            _ => {
-                operands += 1;
-                short |= word == "-h";
-                if operands == 1 && command == Some("call") {
-                    action = Some(word);
-                }
+            Argument::Operand(word) if command.is_none() => command = Some(word),
+            Argument::Operand(word) if command == Some("call") && action.is_none() => {
+                action = Some(word);
             }
+            _ => {}
         }
     }
-    if !long && !short {
+    if !help {
         return None;
     }
     let Some(command) = command else {
         return Some(USAGE.to_owned());
     };
-    // These are already legal argument lists with a literal "-h".
-    if !long
-        && matches!(
-            (command, operands),
-            ("eval" | "help" | "search" | "wait" | "check-config", 1) | ("call" | "guide", 2)
-        )
-    {
-        return None;
-    }
-    let page = COMMAND_HELP
+    let Some(page) = COMMAND_HELP
         .split("\n\n")
-        .find(|page| page.split_ascii_whitespace().nth(2) == Some(command))?;
+        .find(|page| page.split_ascii_whitespace().nth(2) == Some(command))
+    else {
+        return Some(USAGE.to_owned());
+    };
     let mut text = format!("{}\n", page.trim_end());
     if let Some(name) = action
         && name.len() <= 64
@@ -170,9 +169,6 @@ fn control_help(args: &[OsString]) -> Option<String> {
     }
     Some(text)
 }
-
-/// `windows-snapshot` with the fallback for an older compositor.
-const WINDOWS_EXPRESSION: &str = "(let ((project (module-ref (resolve-module '(minde control)) 'windows-snapshot #f)))\n        (if project (project) (list (cons 'windows (assq-ref (desktop-snapshot) 'windows)))))";
 
 const BAD_COMMAND: &str = "invalid command or arguments; run mindectl --help";
 const MAX_TIMEOUT_MS: i64 = 3_600_000;
@@ -328,21 +324,22 @@ impl Options {
     }
 }
 
-fn parse_options(arguments: &[&str]) -> Result<(Vec<String>, Options), Abort> {
+fn parse_options<'a>(arguments: &[&'a str]) -> Result<(Vec<&'a str>, Options), Abort> {
     let mut positionals = Vec::new();
     let mut options = Options(Vec::new());
-    let mut rest = arguments.iter();
-    while let Some(&head) = rest.next() {
-        match head {
-            "--machine" | "--scheme" | "--json" | "--backtrace" | "--live" | "--wait" => {
-                options.push(head, Datum::Bool(true));
+    for argument in control_arguments(arguments.iter().copied()) {
+        match argument {
+            Argument::Operand(word) => positionals.push(word),
+            Argument::Flag(name) => options.push(name, Datum::Bool(true)),
+            Argument::UnexpectedValue(name) => {
+                return Err(client_error(format!("{name} takes no value")));
             }
-            "--session" | "--revision" | "--request-id" | "--timeout-ms" | "--count" => {
-                let Some(&value) = rest.next() else {
-                    return Err(client_error(format!(
-                        "unknown or incomplete option: {head}"
-                    )));
-                };
+            Argument::Unknown(word) => {
+                return Err(client_error(format!(
+                    "unknown or incomplete option: {word}"
+                )));
+            }
+            Argument::Value(head, value) => {
                 if matches!(head, "--revision" | "--timeout-ms" | "--count") {
                     let Number::Natural(digits) = parse_number(value)? else {
                         return Err(client_error(format!(
@@ -362,14 +359,6 @@ fn parse_options(arguments: &[&str]) -> Result<(Vec<String>, Options), Abort> {
                     let text = sexp::string(value).ok_or(Abort::Unsure)?;
                     options.push(head, text);
                 }
-            }
-            _ => {
-                if head.starts_with("--") {
-                    return Err(client_error(format!(
-                        "unknown or incomplete option: {head}"
-                    )));
-                }
-                positionals.push(head.to_string());
             }
         }
     }
@@ -408,6 +397,8 @@ fn validate_options(command: &str, options: &Options) -> Result<(), Abort> {
             "--revision" | "--request-id" | "--wait" => command == "call",
             "--count" => command == "watch",
             "--live" => command == "check-config",
+            "--output" => command == "report",
+            "--events" => command == "subscribe",
             "--timeout-ms" => !matches!(command, "watch" | "repl"),
             _ => command != "repl",
         };
@@ -478,7 +469,7 @@ fn build_expression(command: &str, args: &[&str], options: &Options) -> Result<S
             format!("(search-actions {})", written(&query))
         }
         ("query", ["desktop"]) => "(desktop-snapshot)".to_string(),
-        ("query", ["windows"]) => WINDOWS_EXPRESSION.to_string(),
+        ("query", ["windows"]) => "((@@ (minde control) windows-snapshot))".to_string(),
         ("request", []) => "(new-action-request)".to_string(),
         ("events-since", [sequence]) => {
             let Number::Natural(digits) = parse_number(sequence)? else {
@@ -533,20 +524,100 @@ fn handler_reply(thrown: &Thrown) -> Datum {
     )
 }
 
+fn unique_fields(value: &Datum) -> bool {
+    let Some(entries) = value.as_list() else {
+        return false;
+    };
+    let mut keys = std::collections::HashSet::with_capacity(entries.len());
+    entries.iter().all(|entry| match entry {
+        Datum::List(pair, _) => pair
+            .first()
+            .and_then(Datum::as_sym)
+            .is_some_and(|key| keys.insert(key)),
+        _ => false,
+    })
+}
+
+/// The compositor allocates positive decimal counters within one session.
+/// Compare the spelling directly, without imposing a machine integer limit.
+fn request_session(id: &Datum) -> Option<&str> {
+    let Datum::Str(id) = id else { return None };
+    let (session, counter) = id.rsplit_once(':')?;
+    (!session.is_empty()
+        && !counter.is_empty()
+        && !counter.starts_with('0')
+        && counter.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(session)
+}
+
 fn valid_allocation(receipt: &Datum) -> bool {
-    receipt.as_list().is_some()
-        && ["request-id", "session"]
-            .iter()
-            .all(|key| matches!(assq(receipt, key), Datum::Str(value) if !value.is_empty()))
+    unique_fields(receipt)
+        && receipt.as_list().is_some_and(|fields| fields.len() == 3)
+        && matches!(assq(receipt, "session"), Datum::Str(session)
+            if request_session(&assq(receipt, "request-id")) == Some(session.as_str()))
         && matches!(assq(receipt, "revision"), Datum::Int(value) if !value.starts_with('-'))
 }
 
-fn check_action_reply(reply: Datum) -> Datum {
-    if is_error(&reply) {
-        return reply;
+fn valid_receipt(receipt: &Datum, id: &Datum, guard: Option<&Datum>) -> bool {
+    if !unique_fields(receipt)
+        || assq(receipt, "request-id") != *id
+        || receipt
+            .assq_ref("schema-version")
+            .is_some_and(|version| !matches!(version.as_ref(), Datum::Int(n) if n == "1"))
+    {
+        return false;
     }
-    let receipt = &reply.as_list().expect("validated ok envelope")[1];
-    if receipt.is_symbol_alist() && assq(receipt, "status").as_sym().is_some() {
+    let session = assq(receipt, "session");
+    let Datum::Str(name) = &session else {
+        return false;
+    };
+    if name.is_empty()
+        || receipt.assq_ref("revision").is_some_and(
+            |revision| !matches!(revision.as_ref(), Datum::Int(n) if !n.starts_with('-')),
+        )
+    {
+        return false;
+    }
+    match assq(receipt, "status").as_sym() {
+        Some("error") => {
+            let error = assq(receipt, "error");
+            let code = assq(&error, "code");
+            if !unique_fields(&error) || code.as_sym().is_none() {
+                return false;
+            }
+            // Validation may reject the supplied guard or the ID itself.
+            // Neither case authorizes observing a new ID or session.
+            if code.is_sym("session-mismatch") || code.is_sym("invalid-request-id") {
+                if !assq(&error, "stage").is_sym("validation")
+                    || !assq(&error, "effects-may-have-occurred").is_false()
+                {
+                    return false;
+                }
+                if code.is_sym("session-mismatch") {
+                    return guard.map_or_else(
+                        || request_session(id) != Some(name.as_str()),
+                        |expected| expected != &session,
+                    );
+                }
+                return guard.is_none_or(|expected| expected == &session)
+                    && request_session(id).is_none_or(|s| s == name);
+            }
+        }
+        Some("pending" | "ready" | "applied" | "unchanged")
+            if assq(receipt, "error").is_false() => {}
+        _ => return false,
+    }
+    guard.is_none_or(|expected| expected == &session) && request_session(id) == Some(name.as_str())
+}
+
+fn check_action_reply(reply: Datum, id: &Datum, session: Option<&Datum>) -> Datum {
+    if is_error(&reply)
+        || valid_receipt(
+            &reply.as_list().expect("validated ok envelope")[1],
+            id,
+            session,
+        )
+    {
         reply
     } else {
         TransportError::new("invalid-reply", "invalid action receipt", true).datum()
@@ -583,6 +654,10 @@ fn with_recovery(reply: Datum, options: &Options) -> Datum {
         return Datum::List(items, None);
     };
     let value = |name: &str| options.get(name).cloned().unwrap_or(Datum::Bool(false));
+    entries.retain(|entry| {
+        !matches!(entry, Datum::List(pair, _)
+        if matches!(pair.first().and_then(Datum::as_sym), Some("request-id" | "session")))
+    });
     entries.push(Datum::cons(sym("request-id"), value("--request-id")));
     entries.push(Datum::cons(sym("session"), value("--session")));
     Datum::List(items, None)
@@ -691,6 +766,14 @@ impl Client<'_> {
             self.out.stdout.extend_from_slice(text.as_bytes());
             return 0;
         }
+        // Both stream protocols and the bridges are native. Apply the
+        // control backend selection to each command, including tool calls.
+        if ["MINDE_NO_NATIVE_CTL", "MINDE_GUILE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return self.delegate_all();
+        }
         let words: Option<Vec<&str>> = arguments.iter().map(|word| word.to_str()).collect();
         let Some(words) = words else {
             return self.delegate_all();
@@ -699,37 +782,31 @@ impl Client<'_> {
             return self.delegate_all();
         }
         match words[0] {
-            "eval" | "capabilities" | "help" | "search" | "request" | "call" | "wait"
-            | "events-since" | "watch" | "repl" | "check-config" | "--machine" | "--scheme"
-            | "--json" => self.control(&words),
-            "query" => match words.get(1) {
-                Some(&("desktop" | "windows")) => self.control(&words),
-                _ if words == ["query", "state", "--json"] => self.state_query(),
-                _ => self.usage_error(),
-            },
             "subscribe" => match words.as_slice() {
-                [_, "--events"] => self.subscribe_events(),
-                [_, "--json"] => self.delegate_all(),
+                [_, "--events"] | [_, "--events", "--"] => self.subscribe_events(),
+                [_, "--json"] | [_, "--json", "--"] => self.delegate_all(),
+                [_, flag] | [_, flag, "--"]
+                    if flag.starts_with("--events=") || flag.starts_with("--json=") =>
+                {
+                    let name = flag.split_once('=').unwrap().0;
+                    self.error_text(&format!(
+                        "mindectl: invalid-argument: {name} takes no value\n"
+                    ));
+                    2
+                }
                 _ => self.usage_error(),
             },
-            "guide" => self.delegate_all(),
-            "doctor" if words == ["doctor", "screencast"] => self.delegate_all(),
-            "report" => {
-                if words.len() == 3 && words[1] == "--output" {
-                    self.delegate_all()
-                } else {
-                    self.usage_error()
-                }
+            "report" | "doctor" => self.delegate_all(),
+            "eval" | "capabilities" | "help" | "search" | "request" | "call" | "wait"
+            | "events-since" | "watch" | "repl" | "check-config" | "query" | "guide" => {
+                self.control(&words)
             }
+            word if word.starts_with("--") => self.control(&words),
             _ => self.usage_error(),
         }
     }
 
-    /// Only usage errors can require the fallback script.
     fn usage_error(&mut self) -> i32 {
-        if fallback::available() {
-            return fallback::delegate(self.arguments, self.out);
-        }
         self.out.stderr.extend_from_slice(USAGE.as_bytes());
         2
     }
@@ -757,6 +834,10 @@ impl Client<'_> {
                 self.deadline,
                 self.out,
             )
+            .unwrap_or_else(|error| {
+                self.error_text(&format!("mindectl: replay aborted: {error}\n"));
+                3
+            })
         }
     }
 
@@ -767,17 +848,24 @@ impl Client<'_> {
     }
 
     fn handler(&mut self, thrown: &Thrown) -> i32 {
-        let mode = if self.arguments.iter().any(|word| word == "--json") {
-            Mode::Json
-        } else if self
-            .arguments
-            .iter()
-            .any(|word| word == "--scheme" || word == "--machine")
-        {
-            Mode::Scheme
-        } else {
-            Mode::Human
-        };
+        let mut mode = Mode::Human;
+        for arg in control_arguments(
+            self.arguments
+                .iter()
+                .map(|arg| arg.to_str().unwrap_or_default()),
+        ) {
+            match arg {
+                Argument::Flag("--json") => mode = Mode::Json,
+                Argument::Flag("--scheme" | "--machine") if mode != Mode::Json => {
+                    mode = Mode::Scheme
+                }
+                Argument::UnexpectedValue(_) => {
+                    mode = Mode::Human;
+                    break;
+                }
+                _ => {}
+            }
+        }
         // A failing projection here would be uncaught in Guile; nothing
         // better exists than the exit status.
         let _ = self.emit_reply(&handler_reply(thrown), "raw", mode, false, false);
@@ -848,6 +936,7 @@ impl Client<'_> {
     ) -> Result<i32, Abort> {
         let failed = is_error(reply);
         let items = reply.as_list().ok_or(Abort::Throw(Thrown::Other))?;
+        let action_error = !failed && kind == "action" && assq(&items[1], "status").is_sym("error");
         match mode {
             Mode::Json => {
                 let (value, kind) = if failed {
@@ -874,8 +963,8 @@ impl Client<'_> {
                         self.put(false, "\n")?;
                     }
                 } else {
-                    self.put(false, &written(&value))?;
-                    self.put(false, "\n")?;
+                    self.put(action_error, &written(&value))?;
+                    self.put(action_error, "\n")?;
                 }
             }
             Mode::Human => {
@@ -903,7 +992,7 @@ impl Client<'_> {
         }
         Ok(if failed {
             if transport_error(reply) { 3 } else { 1 }
-        } else if kind == "action" && assq(&items[1], "status").is_sym("error") {
+        } else if action_error {
             1
         } else {
             0
@@ -918,10 +1007,9 @@ impl Client<'_> {
 
     fn control_main(&mut self, words: &[&str]) -> Result<i32, Abort> {
         let (positionals, mut options) = parse_options(words)?;
-        let Some(command) = positionals.first().map(String::as_str) else {
+        let Some((&command, args)) = positionals.split_first() else {
             return Err(client_error("missing command"));
         };
-        let args: Vec<&str> = positionals[1..].iter().map(String::as_str).collect();
         let mode = if options.get("--json").is_some() {
             Mode::Json
         } else if options.get("--scheme").is_some() || options.get("--machine").is_some() {
@@ -929,11 +1017,14 @@ impl Client<'_> {
         } else {
             Mode::Human
         };
-        let kind = command_kind(command, &args);
+        let kind = command_kind(command, args);
         validate_options(command, &options)?;
         let backtrace = options.get("--backtrace").is_some();
         match command {
-            "check-config" => Err(Abort::Delegate),
+            "check-config" | "guide" => Err(Abort::Delegate),
+            "query" if args == ["state"] && mode == Mode::Json && options.0.len() == 1 => {
+                self.state_request()
+            }
             "watch" => {
                 if !args.is_empty() {
                     return Err(client_error("watch accepts no positional arguments"));
@@ -948,37 +1039,15 @@ impl Client<'_> {
                 Err(Abort::Delegate)
             }
             _ => {
-                let reply = match self.request_command(command, &args, &mut options) {
+                let reply = match self.request_command(command, args, &mut options) {
                     Err(Abort::Unsure)
-                        if options.get("--wait").is_some()
-                            && options.get("--request-id").is_some()
+                        if kind == "action"
                             && self
                                 .recorded
                                 .as_ref()
                                 .is_none_or(|h| !h.exchanges.is_empty()) =>
                     {
-                        // The action already reached the compositor. Guile may
-                        // exhaust the shared deadline even before re-reading
-                        // the allocation. Preserve the native recovery receipt.
-                        let saved = std::mem::replace(self.out, Output::captured());
-                        let code = self.unsure();
-                        let replay = std::mem::replace(self.out, saved);
-                        if matches!(code, 2 | 3) {
-                            let error = if self.deadline.is_some_and(|end| now_ms() >= end) {
-                                action_observation_timeout()
-                            } else {
-                                TransportError::new(
-                                    "replay-failed",
-                                    "Unable to recover the action reply; inspect the receipt before retrying.",
-                                    true,
-                                )
-                            };
-                            with_recovery(error.datum(), &options)
-                        } else {
-                            self.out.stdout.extend(replay.stdout);
-                            self.out.stderr.extend(replay.stderr);
-                            return Ok(code);
-                        }
+                        self.replay_action(command, &options)?
                     }
                     result => result?,
                 };
@@ -991,6 +1060,43 @@ impl Client<'_> {
                 )
             }
         }
+    }
+
+    /// Guile can read more datums than the native client. Once a request
+    /// has been sent, only a complete replay can establish its result.
+    fn replay_action(&mut self, command: &str, options: &Options) -> Result<Datum, Abort> {
+        let mut replay = Output::captured();
+        if let Some(history) = &self.recorded
+            && let Ok(code) = fallback::delegate_with_replay(
+                self.arguments,
+                &history.exchanges,
+                &self.ipc,
+                self.deadline,
+                &mut replay,
+            )
+            && (code >= 128
+                || matches!(code, 0 | 1 | 3)
+                    && (!replay.stdout.is_empty() || (code != 0 && !replay.stderr.is_empty())))
+        {
+            self.out.stdout.extend(replay.stdout);
+            self.out.stderr.extend(replay.stderr);
+            return Err(Abort::Exit(code));
+        }
+        let allocated = options.get("--request-id").is_some();
+        let error = if !allocated {
+            TransportError::new("invalid-reply", "invalid action request allocation", false)
+        } else if options.get("--wait").is_some()
+            && self.deadline.is_some_and(|end| now_ms() >= end)
+        {
+            action_observation_timeout()
+        } else {
+            TransportError::new("invalid-reply", "invalid action receipt", true)
+        };
+        Ok(if command == "call" && allocated {
+            with_recovery(error.datum(), options)
+        } else {
+            error.datum()
+        })
     }
 
     /// The generic branch: one request, or the allocate-then-submit pair of
@@ -1018,9 +1124,9 @@ impl Client<'_> {
                 return Err(client_error("wait requires a receipt ID"));
             };
             let id = sexp::string(id).ok_or(Abort::Unsure)?;
-            let expression = status_expression(&id, options.get("--session"));
+            options.push("--request-id", id);
             wake.connect(&self.ipc, deadline.min(now_ms() + 50));
-            return self.observe(&expression, deadline, &mut wake, None);
+            return self.observe(options, deadline, &mut wake);
         }
         if command != "call" {
             return self
@@ -1033,11 +1139,13 @@ impl Client<'_> {
         }
         if options.get("--request-id").is_none() {
             let allocation = self.request_before_deadline("(new-action-request)", deadline)?;
-            if is_error(&allocation) {
+            if is_error(&allocation)
+                && !(transport_error(&allocation) && payload(&allocation).is_sym("invalid-reply"))
+            {
                 return Ok(allocation);
             }
             let receipt = payload(&allocation);
-            if waiting && !valid_allocation(&receipt) {
+            if !valid_allocation(&receipt) {
                 return Ok(TransportError::new(
                     "invalid-reply",
                     "invalid action request allocation",
@@ -1056,65 +1164,70 @@ impl Client<'_> {
             }
         }
         let expression = call_expression(&call, options);
-        let submission = self.request_before_deadline(&expression, deadline);
-        if waiting && submission.is_err() {
-            infer_session(options);
+        // Bind recovery and observation to the submitted ID. No reply may
+        // redirect polling to a different action.
+        if options.get("--session").is_none()
+            && let Some(session) = options.get("--request-id").and_then(request_session)
+        {
+            options.push("--session", Datum::Str(session.into()));
         }
-        let mut reply = submission?;
-        if waiting {
-            reply = check_action_reply(reply);
-            let submitted_pending = pending(&reply);
-            if submitted_pending {
-                let receipt = payload(&reply);
-                for (option, field) in [("--request-id", "request-id"), ("--session", "session")] {
-                    let value = assq(&receipt, field);
-                    if !value.is_false() {
-                        options.push(option, value);
-                    }
-                }
-            }
-            infer_session(options);
-            if submitted_pending && let Some(id) = options.get("--request-id") {
-                let expression = status_expression(id, options.get("--session"));
-                return self.observe(&expression, deadline, &mut wake, Some(options));
-            }
+        let id = options
+            .get("--request-id")
+            .expect("explicit or allocated ID");
+        let reply = check_action_reply(
+            self.request_before_deadline(&expression, deadline)?,
+            id,
+            options.get("--session"),
+        );
+        if waiting && pending(&reply) {
+            return self.observe(options, deadline, &mut wake);
         }
-        if is_error(&reply) && options.get("--request-id").is_some() {
-            reply = with_recovery(reply, options);
-        }
-        Ok(reply)
+        Ok(if is_error(&reply) {
+            with_recovery(reply, options)
+        } else {
+            reply
+        })
     }
 
     /// Observe a submitted call under its original deadline. Standalone wait
     /// retains its own per-query cap and diagnostics.
     fn observe(
         &mut self,
-        expression: &str,
+        options: &Options,
         deadline: i64,
         wake: &mut Wake,
-        submitted: Option<&Options>,
     ) -> Result<Datum, Abort> {
-        let timeout = || match submitted {
-            Some(options) => with_recovery(action_observation_timeout().datum(), options),
-            None => transport::observation_timeout().datum(),
+        let id = options.get("--request-id").expect("observation ID");
+        let session = options.get("--session");
+        let expression = status_expression(id, session);
+        let submitted = options.get("--wait").is_some();
+        let timeout = || {
+            if submitted {
+                with_recovery(action_observation_timeout().datum(), options)
+            } else {
+                transport::observation_timeout().datum()
+            }
         };
         let mut delay = 50;
         loop {
-            let reply = if let Some(options) = submitted {
-                let reply = check_action_reply(self.request_before_deadline(expression, deadline)?);
-                if transport_error(&reply) {
-                    let fields = reply.as_list().expect("validated error envelope");
-                    if fields[1].is_sym("timeout") {
-                        return Ok(timeout());
-                    }
-                    let error = TransportError::reply(fields[1].clone(), fields[3].clone(), true);
-                    return Ok(with_recovery(error, options));
-                }
-                reply
+            let until = if submitted {
+                deadline
             } else {
-                let now = now_ms();
-                self.request_before_deadline(expression, deadline.min(now + 2000))?
+                deadline.min(now_ms() + 2000)
             };
+            let reply = check_action_reply(
+                self.request_before_deadline(&expression, until)?,
+                id,
+                session,
+            );
+            if submitted && transport_error(&reply) {
+                let fields = reply.as_list().expect("validated error envelope");
+                if fields[1].is_sym("timeout") {
+                    return Ok(timeout());
+                }
+                let error = TransportError::reply(fields[1].clone(), fields[3].clone(), true);
+                return Ok(with_recovery(error, options));
+            }
             if !pending(&reply) {
                 return Ok(reply);
             }
@@ -1227,12 +1340,7 @@ impl Client<'_> {
         self.flush()
     }
 
-    /// `mindectl query state --json`: the shell's `ipc_request`.
-    fn state_query(&mut self) -> i32 {
-        let result = self.state_request();
-        self.resolve(result)
-    }
-
+    /// The compositor already encoded the state document as JSON.
     fn state_request(&mut self) -> Result<i32, Abort> {
         let reply = self.exchange_until("(current-state-json)", now_ms() + 2000)?;
         if is_error(&reply) {
@@ -1299,16 +1407,6 @@ impl Client<'_> {
             }
         }
         0
-    }
-}
-
-fn infer_session(options: &mut Options) {
-    if options.get("--session").is_none()
-        && let Some(Datum::Str(id)) = options.get("--request-id")
-        && let Some((session, _)) = id.rsplit_once(':')
-        && !session.is_empty()
-    {
-        options.push("--session", Datum::Str(session.into()));
     }
 }
 
