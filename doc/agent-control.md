@@ -23,9 +23,20 @@ Link or copy it into your harness's skill directory:
 mkdir -p ~/.agents/skills
 ln -s /path/to/minde/skills/minde-control ~/.agents/skills/minde-control
 
-# From a GNU Guix profile
-ln -s ~/.guix-home/profile/share/minde/skills/minde-control \
+# From a GNU Guix profile (or ~/.guix-home/profile with Guix Home)
+ln -s "${GUIX_PROFILE:-$HOME/.guix-home/profile}/share/minde/skills/minde-control" \
   ~/.agents/skills/minde-control
+```
+
+With GNU Guix Home you can also wire it declaratively via
+`home-files-service-type` (linking `~/.claude/skills/minde-control` the same
+way if you use Claude Code):
+
+```scheme
+(simple-service 'minde-agent-skill
+                home-files-service-type
+                `((".agents/skills/minde-control"
+                   ,(file-append minde "/share/minde/skills/minde-control"))))
 ```
 
 To expose Minde over the Model Context Protocol (MCP) stdio transport so
