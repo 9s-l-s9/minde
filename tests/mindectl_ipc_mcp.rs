@@ -66,9 +66,14 @@ fn spawn_mock_ipc(
                 "(ok ((windows . #())))\n".to_owned()
             } else if req.contains("new-action-request") {
                 "(ok ((session . \"s1\") (revision . 1) (request-id . \"s1:1\")))\n".to_owned()
-            } else if req.contains("perform-action!") && req.contains("screenshot") {
+            } else if req.contains("perform-action!") || req.contains("action-status") {
+                let operation = if req.contains("send-input!") || req.contains("action-status") {
+                    "input-sequence"
+                } else {
+                    "screenshot"
+                };
                 format!(
-                    "(ok ((schema-version . 1) (session . \"s1\") (request-id . \"s1:1\") (status . applied) (revision . 1) (value . ((token . 1) (operation . screenshot) (path . \"{}\")))))\n",
+                    "(ok ((schema-version . 1) (session . \"s1\") (request-id . \"s1:1\") (status . applied) (revision . 1) (value . ((token . 1) (operation . {operation}) (path . \"{}\")))))\n",
                     shot_path.display()
                 )
             } else {
@@ -133,6 +138,9 @@ fn mcp_inlines_authorized_png_and_respects_lock_and_rejects_nested() {
         "1 MiB",
         "watch, subscribe, repl, batch, mcp",
         "browser broker",
+        "a11y batch",
+        "browser batch",
+        "no stdin",
         r#"[\"call\",\"screenshot\",\"((window . 0))\",\"--wait\",\"--json\"]"#,
         "applied",
         "authorized PNG",
@@ -159,6 +167,25 @@ fn mcp_inlines_authorized_png_and_respects_lock_and_rejects_nested() {
     assert!(shot.contains(r#""type":"image""#), "{shot}");
     assert!(shot.contains(r#""mimeType":"image/png""#), "{shot}");
 
+    for (id, args) in [
+        (
+            7,
+            r#"["call","send-input!","((window . 0) (steps . ((click 1 1))) (screenshot . focused))","--wait","--json"]"#,
+        ),
+        (8, r#"["wait","--scheme","--","s1:1"]"#),
+        (9, r#"["wait","s1:1","--session=s1"]"#),
+    ] {
+        let reply = send(&tool_call(id, args), true);
+        for expected in [
+            r#""isError":false"#,
+            "input-sequence",
+            "shot.png",
+            r#""type":"image""#,
+        ] {
+            assert!(reply.contains(expected), "{reply}");
+        }
+    }
+
     // 4. Screenshot while locked MUST suppress the inline image block.
     locked.store(true, Ordering::SeqCst);
     let locked_shot = send(
@@ -167,7 +194,7 @@ fn mcp_inlines_authorized_png_and_respects_lock_and_rejects_nested() {
     );
     assert!(!locked_shot.contains(r#""type":"image""#), "{locked_shot}");
 
-    // 5. Nested mcp and interactive repl are rejected as tool errors.
+    // 5. Nested MCP is rejected as a tool error.
     let nested = send(
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"minde","arguments":{"args":["mcp"]}}}"#,
         true,
@@ -178,6 +205,74 @@ fn mcp_inlines_authorized_png_and_respects_lock_and_rejects_nested() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+fn tool_call(id: usize, args: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"minde","arguments":{{"args":{args}}}}}}}"#
+    )
+}
+
+#[test]
+fn mcp_rejects_stdin_batches_and_reports_silent_child_failures() {
+    let dir = TempDir::new("failures");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mindectl-ipc"))
+        .args(["mcp", "--"])
+        .env("XDG_RUNTIME_DIR", &dir.0)
+        .env_remove("MINDE_NO_NATIVE_CTL")
+        .env_remove("MINDE_GUILE")
+        .env_remove("MINDE_CTL_DELEGATED")
+        .env("MINDE_GUILE_CLIENT", "false")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cases = [
+        (r#"["a11y","batch","42"]"#, "a11y batch requires stdin"),
+        (
+            r#"["a11y","--name","--help","--","batch","42"]"#,
+            "a11y batch requires stdin",
+        ),
+        (
+            r#"["browser","batch","42"]"#,
+            "browser batch requires stdin",
+        ),
+        (
+            r#"["browser","--json","42","batch"]"#,
+            "browser batch requires stdin",
+        ),
+        (
+            r#"["browser","--selector=batch","--","batch","42"]"#,
+            "browser batch requires stdin",
+        ),
+        (
+            r#"["check-config","candidate.scm"]"#,
+            "mindectl exited with status 1",
+        ),
+    ];
+    let mut input = child.stdin.take().unwrap();
+    let initialize = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+    writeln!(input, "{initialize}").unwrap();
+    for (index, (args, _)) in cases.iter().enumerate() {
+        writeln!(input, "{}", tool_call(index + 1, args)).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let out = String::from_utf8(output.stdout).unwrap();
+    let mut lines = out.lines();
+    assert!(lines.next().unwrap().contains("minde-mcp"), "{out}");
+    for (args, expected) in cases {
+        let line = lines.next().unwrap();
+        assert!(line.contains(r#""isError":true"#), "{args}: {line}");
+        assert!(
+            line.contains(r#""type":"text""#) && line.contains(expected),
+            "{args}: {line}"
+        );
+    }
+    assert!(lines.next().is_none());
 }
 
 #[test]

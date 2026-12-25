@@ -33,23 +33,20 @@ const TOOL_DESCRIPTION: &str = concat!(
     "Run a one-shot mindectl command (up to 256 arguments, 1 MiB per request). ",
     "Use query, help, call, eval, surfaces, a11y or browser. ",
     "The tool rejects watch, subscribe, repl, batch, mcp and browser broker. ",
-    "Bridge batches cannot read stdin here. ",
+    "It also rejects a11y batch and browser batch because child commands have no stdin. ",
     r#"Omit path for an automatic screenshot name, e.g. ["call","screenshot","((window . 0))","--wait","--json"]. "#,
     "An applied receipt from call screenshot, call send-input! or wait may include an ",
     "authorized PNG up to 8 MiB. Inline delivery is best-effort while unlocked. Always check the receipt."
 );
 
 pub fn help(arguments: &[OsString]) -> Option<&'static str> {
-    match arguments {
-        [flag] if flag == "--help" || flag == "-h" => Some(USAGE),
-        _ => None,
-    }
+    cli::stream_help(arguments).then_some(USAGE)
 }
 
 /// `arguments` follow the word `mcp`. Speaks newline-delimited JSON-RPC 2.0 on
 /// stdin/stdout per the MCP 2024-11-05 stdio transport specification.
 pub fn run(arguments: &[OsString]) -> i32 {
-    if !arguments.is_empty() {
+    if !arguments.is_empty() && !matches!(arguments, [end] if end == "--") {
         eprint!("{USAGE}");
         return 2;
     }
@@ -169,72 +166,63 @@ fn tool_schema() -> Json {
     )
 }
 
-fn next_positional<'a, I>(words: &mut I) -> Option<&'a str>
-where
-    I: Iterator<Item = &'a str>,
-{
+/// A bridge may take options before its operation. Browser also accepts ID OP.
+fn bridge_operation(arguments: &[OsString], browser: bool) -> Option<&str> {
+    let takes_value = if browser {
+        super::browser::arguments::takes_value
+    } else {
+        super::a11y::takes_value
+    };
+    let mut words = arguments.iter();
+    let mut operands_only = false;
     while let Some(word) = words.next() {
-        if matches!(
-            word,
-            "--count" | "--revision" | "--request-id" | "--session" | "--timeout-ms"
-        ) {
-            let _ = words.next();
-            continue;
+        let word = word.to_str()?;
+        if !operands_only && word == "--" {
+            operands_only = true;
+        } else if !operands_only && word.starts_with("--") {
+            if takes_value(word) {
+                words.next()?;
+            }
+        } else if !browser || !word.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(word);
         }
-        if word.starts_with("--") {
-            continue;
-        }
-        return Some(word);
     }
     None
 }
 
-/// Identifies the subcommand word, skipping leading options that take operands,
-/// and rejects interactive or nested server subcommands before dispatch.
 fn rejected_subcommand(arguments: &[OsString]) -> Option<&'static str> {
-    let mut words = arguments.iter();
-    while let Some(word) = words.next() {
-        if matches!(
-            word.to_str(),
-            Some("--count" | "--revision" | "--request-id" | "--session" | "--timeout-ms")
-        ) {
-            words.next();
-            continue;
-        }
-        if word.as_encoded_bytes().starts_with(b"--") {
-            continue;
-        }
-        return match word.to_str() {
-            Some("mcp") => Some("nested mcp is not supported"),
-            Some("batch") => Some("batch is not available inside mcp"),
-            Some("subscribe") => Some("subscribe is not available inside mcp"),
-            Some("watch") => Some("watch is not available inside mcp"),
-            Some("repl") => Some("repl is not available inside mcp"),
-            Some("browser") if words.next().and_then(|w| w.to_str()) == Some("broker") => {
-                Some("browser broker is not available inside mcp")
+    match cli::control_operands(arguments).next()? {
+        "mcp" => Some("nested mcp is not supported"),
+        "batch" => Some("batch is not available inside mcp"),
+        "subscribe" => Some("subscribe is not available inside mcp"),
+        "watch" => Some("watch is not available inside mcp"),
+        "repl" => Some("repl is not available inside mcp"),
+        "browser" => match bridge_operation(&arguments[1..], true) {
+            Some("broker") => Some("browser broker is not available inside mcp"),
+            Some("batch") => {
+                Some("browser batch requires stdin, which MCP child commands do not have")
             }
             _ => None,
-        };
+        },
+        "a11y" if bridge_operation(&arguments[1..], false) == Some("batch") => {
+            Some("a11y batch requires stdin, which MCP child commands do not have")
+        }
+        _ => None,
     }
-    None
 }
 
 /// Whether this command is allowed to inline a returned screenshot PNG.
 fn may_attach_screenshot(arguments: &[OsString]) -> bool {
-    let mut words = arguments.iter().filter_map(|w| w.to_str());
-    match next_positional(&mut words) {
+    let mut words = cli::control_operands(arguments);
+    match words.next() {
         Some("wait") => true,
-        Some("call") => matches!(
-            next_positional(&mut words),
-            Some("screenshot" | "send-input!")
-        ),
+        Some("call") => matches!(words.next(), Some("screenshot" | "send-input!")),
         _ => false,
     }
 }
 
 /// Extracts an applied screenshot path from either `--json` or `--scheme`
-/// control-action stdout, requiring matching operation provenance
-/// (`screenshot` -> `path`, `input-sequence` -> `screenshot`) and no error.
+/// control-action stdout, requiring a capture operation and no error.
 fn extract_applied_screenshot_path(stdout: &str) -> Option<String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -249,12 +237,10 @@ fn extract_applied_screenshot_path(stdout: &str) -> Option<String> {
         && let Some(val) = parsed.get("value")
     {
         let op = val.get("operation").and_then(|v| v.string().ok())?;
-        let key = match op {
-            "screenshot" => "path",
-            "input-sequence" => "screenshot",
-            _ => return None,
-        };
-        let path = val.get(key).and_then(|v| v.string().ok())?;
+        if !matches!(op, "screenshot" | "input-sequence") {
+            return None;
+        }
+        let path = val.get("path").and_then(|v| v.string().ok())?;
         return (!path.is_empty()).then(|| path.to_owned());
     }
     if let Ok(datum) = sexp::read_one(trimmed) {
@@ -271,12 +257,11 @@ fn extract_applied_screenshot_path(stdout: &str) -> Option<String> {
                 .is_some_and(|s| s.is_sym("applied"))
             && let Some(value) = receipt.assq_ref("value")
         {
-            let key = match value.assq_ref("operation").as_deref() {
-                Some(op) if op.is_sym("screenshot") => "path",
-                Some(op) if op.is_sym("input-sequence") => "screenshot",
-                _ => return None,
-            };
-            if let Some(Datum::Str(path)) = value.assq_ref(key).as_deref()
+            let operation = value.assq_ref("operation")?;
+            if !matches!(operation.as_sym(), Some("screenshot" | "input-sequence")) {
+                return None;
+            }
+            if let Some(Datum::Str(path)) = value.assq_ref("path").as_deref()
                 && !path.is_empty()
             {
                 return Some(path.clone());
@@ -496,7 +481,8 @@ impl Session {
             (false, true) => stdout_str.clone(),
             (true, false) => stderr_str,
             (false, false) => format!("{stdout_str}\n[stderr]\n{stderr_str}"),
-            (true, true) => format!("exit {code}"),
+            (true, true) if code != 0 => format!("mindectl exited with status {code}"),
+            (true, true) => "exit 0".into(),
         };
 
         let mut content = vec![obj!("type" => "text", "text" => text)];
@@ -635,19 +621,19 @@ mod tests {
             extract_applied_screenshot_path(json_shot).as_deref(),
             Some("/tmp/shot/a.png")
         );
-        let json_seq = r#"{"status":"applied","value":{"operation":"input-sequence","screenshot":"/tmp/shot/b.png"}}"#;
+        let json_seq = r#"{"status":"applied","value":{"operation":"input-sequence","path":"/tmp/shot/b.png"}}"#;
         assert_eq!(
             extract_applied_screenshot_path(json_seq).as_deref(),
             Some("/tmp/shot/b.png")
         );
-        // Unrelated operation with a path/screenshot key must be ignored.
+        // An unrelated operation with a path must be ignored.
         let json_other = r#"{"status":"applied","value":{"operation":"focus-window!","path":"/tmp/shot/x.png"}}"#;
         assert_eq!(extract_applied_screenshot_path(json_other), None);
         // Error receipt or error-bearing envelope must be ignored.
         let json_err = r#"{"status":"error","error":{"code":"operation-failed"},"value":{"operation":"screenshot","path":"/tmp/shot/c.png"}}"#;
         assert_eq!(extract_applied_screenshot_path(json_err), None);
 
-        let scheme_ok = r#"(ok ((status . applied) (value . ((operation . input-sequence) (screenshot . "/tmp/shot/d.png")))))"#;
+        let scheme_ok = r#"(ok ((status . applied) (value . ((operation . input-sequence) (path . "/tmp/shot/d.png")))))"#;
         assert_eq!(
             extract_applied_screenshot_path(scheme_ok).as_deref(),
             Some("/tmp/shot/d.png")
