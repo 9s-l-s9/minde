@@ -29,9 +29,9 @@ if head -n 5 "$agy_resolved" 2>/dev/null | grep -q 'agent-launch'; then
     agy_is_guix_wrapper=1
 fi
 
-# Combine the frozen portable skill reference with the frozen task instruction.
+# Combine the portable skill reference with the frozen task instruction.
 combined_prompt=$(
-    cat "$REPO_ROOT/evals/skill/SKILL.md"
+    cat "${EVAL_SKILL_DIR:-$REPO_ROOT/evals/skill}/SKILL.md"
     printf '\n\n---\n\n# Task\n\n'
     cat "$prompt_file"
 )

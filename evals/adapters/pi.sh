@@ -41,7 +41,7 @@ set -- \
     --no-extensions \
     --no-mcp \
     --no-skills \
-    --skill "$REPO_ROOT/evals/skill" \
+    --skill "${EVAL_SKILL_DIR:-$REPO_ROOT/evals/skill}" \
     --no-context-files \
     --no-prompt-templates \
     --no-themes \
@@ -111,6 +111,8 @@ jq -cs \
         timed_out: $timed_out,
         turns: ([ .[] | select(.type == "turn_end") ] | length),
         tool_calls: (tool_starts | length),
+        mcp_calls: 0,
+        read_calls: ([ tool_starts[] | select(.toolName == "read") ] | length),
         script_fallbacks: script_fallback_count,
         input_tokens: (if ($usages | length) > 0 then ($usages | map(.input? // .inputTokens? // 0) | add) else null end),
         output_tokens: (if ($usages | length) > 0 then ($usages | map(.output? // .outputTokens? // 0) | add) else null end),

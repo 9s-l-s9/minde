@@ -47,17 +47,22 @@ evals/run --agent noop --batch core
 evals/run --agent oracle --batch core
 ```
 
-Run a real baseline with the fixed `pi` reference harness (and optionally `agy`
-for Gemini models):
+Run a real baseline with the fixed `pi` reference harness (CLI transport),
+the `pi-mcp` transport arm (`mindectl mcp` with inline PNG screenshots), or
+`agy` for Gemini models:
 
 ```sh
 evals/run --agent pi --model openai-codex/gpt-6.1-terra --batch core
 evals/run --agent pi --model openai-codex/gpt-6.3-astra --batch core
 evals/run --agent pi --model anthropic/claude-opus-5-6 --batch core
+evals/run --agent pi-mcp --model anthropic/claude-haiku-5-5 --batch browser
 evals/run --agent pi --model openai-codex/gpt-5.6-sol --batch core
 evals/run --agent agy --model gemini-helium-high --batch core
 evals/run --agent agy --model gemini-4-neon-high --batch core
 ```
+
+To test alternative skill drafts in a separate experimental arm without altering
+the frozen `evals/skill/SKILL.md` baseline, pass `--skill-dir DIR --skill-arm NAME`.
 
 Run the offline browser multi-step form benchmark in both coordinate-only and
 Chromium-debugging modes (requires `chromium` on `PATH`):
