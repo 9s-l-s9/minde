@@ -20,6 +20,37 @@ All supported mutation paths return to the event-loop thread. The IPC socket is
 a calloop source; it does not mutate Guile from a worker. The optional unsafe
 REPL is clearly separated because it cannot provide that guarantee.
 
+## Control and transport layers
+
+External callers and AI agents sit on top of two clean layers, with no
+duplicated window-management logic:
+
+```text
+  Agent / User
+       │
+       ├── mindectl CLI       (thin shell text transport)
+       └── mindectl mcp       (thin JSON-RPC stdio transport + inline PNG)
+               │
+               ├── Native IPC socket ──▶ Compositor main thread (calloop)
+               │                         Guile Scheme policy/commands + Rust wm-*
+               │                         primitives (windows, groups, layouts,
+               │                         send-input!, screenshot, (help)).
+               │
+               └── Out-of-process bridges inside mindectl-ipc (never block compositor)
+                   ├── a11y    (AT-SPI D-Bus: GTK/Qt widget trees and actions)
+                   └── browser (CDP / Marionette WebSocket: DOM and tabs)
+```
+
+Everything inside the compositor (`eval`, `call`, `query`, `help`, `send-input!`,
+`screenshot`, `arrange-pair!`) lives in Scheme and executes on the main calloop
+thread via the IPC socket (distinct from the optional unsafe REPL thread).
+`mindectl` and `mindectl mcp` are interchangeable thin transports over the same
+native dispatcher; `mindectl mcp` excludes streaming/nested commands (`watch`,
+`subscribe`, `repl`, `batch`, `mcp`, `browser broker`) while still exposing
+privileged `eval` alongside typed actions. `a11y` and `browser` remain
+out-of-process inside `mindectl-ipc` so slow or unresponsive client toolkits
+cannot stall the Wayland event loop.
+
 ## Rust responsibilities
 
 - winit nested and DRM/udev/libinput backends;
