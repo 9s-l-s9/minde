@@ -78,6 +78,65 @@ impl Node {
     pub fn name(&self, b: &mut Bus) -> io::Result<String> {
         Ok(self.property(b, ACCESS, "Name")?.text()?.into())
     }
+    /// Resolves AT-SPI `RELATION_LABELLED_BY` (2) target labels on the same
+    /// bus for unnamed input widgets (for example GTK3 file-dialog `Name`
+    /// entries).  Ignores foreign buses and non-label relations such as
+    /// `CONTROLLED_BY` (4).
+    pub fn labelled_by(&self, b: &mut Bus) -> io::Result<Option<String>> {
+        const RELATION_LABELLED_BY: u32 = 2;
+        let reply = match b.call(&self.bus, &self.path, ACCESS, "GetRelationSet", &[]) {
+            Ok(v) => v,
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if reply.signature != "a(ua(so))" {
+            return Err(malformed());
+        }
+        let mut reader = reply.reader();
+        let mut relations = reader.array_region(8)?;
+        if !reader.done() {
+            return Err(malformed());
+        }
+        let mut targets = Vec::new();
+        while !relations.done() {
+            relations.align(8)?;
+            let kind = relations.word()?;
+            let mut entries = relations.array_region(8)?;
+            while !entries.done() {
+                entries.align(8)?;
+                let bus = entries.text()?;
+                let path = entries.text()?;
+                if kind == RELATION_LABELLED_BY
+                    && bus == self.bus.as_ref()
+                    && path != "/org/a11y/atspi/null"
+                {
+                    if targets.len() >= 4 {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "too many labelled-by relation targets",
+                        ));
+                    }
+                    targets.push(Node {
+                        bus: bus.into(),
+                        path: path.into(),
+                    });
+                }
+            }
+        }
+        let mut labels = Vec::new();
+        for target in targets {
+            let name = target.name(b)?;
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                labels.push(trimmed.to_owned());
+            }
+        }
+        if labels.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(labels.join(" ")))
+        }
+    }
     pub fn role(&self, b: &mut Bus) -> io::Result<String> {
         Ok(self
             .call(b, ACCESS, "GetRoleName", &[])?

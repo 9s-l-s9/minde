@@ -281,6 +281,31 @@ fn format_match_candidate(
     }
 }
 
+const LABELLED_ROLES: &[&str] = &[
+    "text",
+    "password-text",
+    "entry",
+    "spin-button",
+    "combo-box",
+    "check-box",
+    "radio-button",
+    "toggle-button",
+    "slider",
+    "push-button",
+];
+
+fn resolved_label_if_unnamed(
+    b: &mut Bus,
+    v: &Visit<'_>,
+    role: &str,
+    name: &str,
+) -> Res<Option<String>> {
+    if !name.is_empty() || v.step().cached || !LABELLED_ROLES.contains(&role) {
+        return Ok(None);
+    }
+    Ok(v.step().node.labelled_by(b)?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lookup(
     b: &mut Bus,
@@ -299,6 +324,7 @@ fn lookup(
     let mut diag_bytes = 0usize;
     let mut truncated = false;
     let mut stopped_ambiguous = false;
+    let mut cached_has_unnamed_label_candidate = false;
     let walk_result = walk(b, root, depth, traversal, |b, v| {
         let matched_role = match role {
             Some(wanted) => {
@@ -313,10 +339,27 @@ fn lookup(
         let matched_name = match name {
             Some(wanted) => {
                 let actual = v.name(b)?;
-                if actual != wanted {
+                if actual == wanted {
+                    actual
+                } else if actual.is_empty() {
+                    let eff_role = if matched_role.is_empty() {
+                        v.role(b)?
+                    } else {
+                        matched_role.clone()
+                    };
+                    if matches!(traversal, Traversal::Cached(_)) {
+                        if LABELLED_ROLES.contains(&eff_role.as_str()) {
+                            cached_has_unnamed_label_candidate = true;
+                        }
+                        return Ok(());
+                    }
+                    match resolved_label_if_unnamed(b, v, &eff_role, &actual)? {
+                        Some(lbl) if lbl == wanted => lbl,
+                        _ => return Ok(()),
+                    }
+                } else {
                     return Ok(());
                 }
-                actual
             }
             None => String::new(),
         };
@@ -416,6 +459,12 @@ fn lookup(
         return Err(Failure::ambiguous_matches(label, &candidates, truncated));
     }
     if let Some((sel, _, _)) = found {
+        // Cached snapshots omit AT-SPI relations: if an eligible unnamed
+        // widget also exists in this cached subtree, fall back to live walk
+        // so a labelled sibling cannot hide ambiguity.
+        if cached_has_unnamed_label_candidate {
+            return Err(stale());
+        }
         return Ok(sel);
     }
     if let (Some(wanted_role), Some(wanted_name)) = (role, name)
@@ -699,6 +748,12 @@ pub fn request(
                 }
                 let row = if o.bounds {
                     let (focused, editable) = v.focused_and_editable(b)?;
+                    let node_name = v.name(b)?;
+                    let label_json = resolved_label_if_unnamed(b, v, &role, &node_name)
+                        .ok()
+                        .flatten()
+                        .map(|lbl| format!(r#", "label": {}"#, quote(&lbl)))
+                        .unwrap_or_default();
                     let rect = bounds(b, &v.step().node, window)?;
                     let (rect_json, source_json) = match rect {
                         Some(r @ Bounds::Window(_)) => (r.json(), "\"window\""),
@@ -706,10 +761,10 @@ pub fn request(
                         None => ("null".into(), "null"),
                     };
                     format!(
-                        r#"{{"depth": {}, "role": {}, "name": {}, "focused": {focused}, "editable": {editable}, "bounds": {rect_json}, "bounds_source": {source_json}}}"#,
+                        r#"{{"depth": {}, "role": {}, "name": {}{label_json}, "focused": {focused}, "editable": {editable}, "bounds": {rect_json}, "bounds_source": {source_json}}}"#,
                         v.trail.len() - 1,
                         quote(&role),
-                        quote(&v.name(b)?)
+                        quote(&node_name)
                     )
                 } else {
                     format!(
@@ -749,6 +804,25 @@ pub fn request(
             verify_target,
         )?;
         if !o.read_only() {
+            // Revalidate live widget role and name/labelled-by identity before
+            // dispatching mutation so a recycled or relabelled node cannot be mutated.
+            if let Some(wanted_role) = o.role.as_deref()
+                && node.role(b)? != wanted_role
+            {
+                return Err(Failure::missing("widget"));
+            }
+            if let Some(wanted_name) = o.name.as_deref() {
+                let live_name = node.name(b)?;
+                if live_name != wanted_name {
+                    let live_role = node.role(b)?;
+                    if !live_name.is_empty()
+                        || !LABELLED_ROLES.contains(&live_role.as_str())
+                        || node.labelled_by(b)?.as_deref() != Some(wanted_name)
+                    {
+                        return Err(Failure::missing("widget"));
+                    }
+                }
+            }
             return mutate(b, node, o, recheck);
         }
         let desc = format!(
