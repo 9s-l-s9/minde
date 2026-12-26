@@ -43,14 +43,14 @@ jobs:
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/minde-trust"
-          mkdir -p "$root/empty" "$root/certs"
-          chmod 700 "$root/empty" "$root/certs"
+          mkdir -p "$root/trust" "$root/certs"
+          chmod 700 "$root/trust" "$root/certs"
           awk -v root="$root/certs" '
             /-----BEGIN CERTIFICATE-----/ { n++; active=1 }
             active { print > (root "/cert-" n ".pem") }
             /-----END CERTIFICATE-----/ { close(root "/cert-" n ".pem"); active=0 }
           ' /etc/ssl/certs/ca-certificates.crt
-          bundle="$root/ca-certificates.crt"
+          bundle="$root/trust/ca-certificates.crt"
           : > "$bundle"
           count=0
           for cert in "$root"/certs/*.pem; do
@@ -62,11 +62,12 @@ jobs:
             cat "$cert" >> "$bundle"
             count=$((count + 1))
           done
+          rm -rf "$root/certs"
           [ "$count" -gt 50 ] || { echo 'unexpected/empty CA bundle' >&2; exit 1; }
           for key in MINDE_CA_BUNDLE SSL_CERT_FILE CURL_CA_BUNDLE GIT_SSL_CAINFO CARGO_HTTP_CAINFO; do
             printf '%s=%s\n' "$key" "$bundle" >> "$GITHUB_ENV"
           done
-          printf 'SSL_CERT_DIR=%s/empty\n' "$root" >> "$GITHUB_ENV"
+          printf 'SSL_CERT_DIR=%s/trust\n' "$root" >> "$GITHUB_ENV"
           echo "TLS trust: $count certificates; compromised trust paths excluded"
 
       - name: Checkout
@@ -114,14 +115,14 @@ jobs:
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/minde-trust"
-          mkdir -p "$root/empty" "$root/certs"
-          chmod 700 "$root/empty" "$root/certs"
+          mkdir -p "$root/trust" "$root/certs"
+          chmod 700 "$root/trust" "$root/certs"
           awk -v root="$root/certs" '
             /-----BEGIN CERTIFICATE-----/ { n++; active=1 }
             active { print > (root "/cert-" n ".pem") }
             /-----END CERTIFICATE-----/ { close(root "/cert-" n ".pem"); active=0 }
           ' /etc/ssl/certs/ca-certificates.crt
-          bundle="$root/ca-certificates.crt"
+          bundle="$root/trust/ca-certificates.crt"
           : > "$bundle"
           count=0
           for cert in "$root"/certs/*.pem; do
@@ -133,11 +134,12 @@ jobs:
             cat "$cert" >> "$bundle"
             count=$((count + 1))
           done
+          rm -rf "$root/certs"
           [ "$count" -gt 50 ] || { echo 'unexpected/empty CA bundle' >&2; exit 1; }
           for key in MINDE_CA_BUNDLE SSL_CERT_FILE CURL_CA_BUNDLE GIT_SSL_CAINFO CARGO_HTTP_CAINFO; do
             printf '%s=%s\n' "$key" "$bundle" >> "$GITHUB_ENV"
           done
-          printf 'SSL_CERT_DIR=%s/empty\n' "$root" >> "$GITHUB_ENV"
+          printf 'SSL_CERT_DIR=%s/trust\n' "$root" >> "$GITHUB_ENV"
           echo "TLS trust: $count certificates; compromised trust paths excluded"
 
       - name: Deploy to GitHub Pages

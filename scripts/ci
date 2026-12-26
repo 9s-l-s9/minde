@@ -127,7 +127,7 @@ if [ -n "${MINDE_CA_BUNDLE:-}" ]; then
     # guix shell can select its pinned (older) nss-certs bundle. CI must keep
     # using the filtered roots established before checkout.
     export SSL_CERT_FILE="$MINDE_CA_BUNDLE"
-    export SSL_CERT_DIR="${MINDE_CA_BUNDLE%/*}/empty"
+    export SSL_CERT_DIR="${MINDE_CA_BUNDLE%/*}"
     export CURL_CA_BUNDLE="$MINDE_CA_BUNDLE"
     export GIT_SSL_CAINFO="$MINDE_CA_BUNDLE"
     export CARGO_HTTP_CAINFO="$MINDE_CA_BUNDLE"
