@@ -56,7 +56,7 @@ sleep 1
 # Map a real toplevel: (minde windows) fires the 'new-window hook, which the
 # glue mirrors to the subscriber.
 before=$(nested_window_count 2>/dev/null || printf '0')
-scripts/minde-cmd '(wm-spawn "foot")' >/dev/null 2>&1 || true
+scripts/minde-cmd '(wm-spawn (list "foot" "sleep" "180"))' >/dev/null
 nested_wait_for_window_after "$before" 20 || {
     echo "error: foot never mapped; no event fired" >&2
     kill "$SUBSCRIBER_PID" 2>/dev/null || true

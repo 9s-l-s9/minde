@@ -34,6 +34,7 @@
   ;; the user's override. #:declarative? #f keeps those cross-references
   ;; going through the live variable, honoring the set! contract.
   #:declarative? #f
+  #:use-module ((srfi srfi-1) #:select (every))
   #:use-module (minde compositor frames)
   #:use-module (minde hooks)
   #:use-module (minde ui prompt)
@@ -49,13 +50,14 @@
 ;; ---------------------------------------------------------------------
 ;; User-configurable defaults (StumpWM-style plain variables -- override
 ;; after loading, e.g. (set! %lock-command "hyprlock") from init.scm).
+;; A string names one executable. Use a list to supply literal arguments.
 ;; ---------------------------------------------------------------------
 
-(define %lock-command "swaylock -f")
+(define %lock-command '("swaylock" "-f"))
 (define %lock-restart? #t)
 ;; Guix systems run elogind rather than full systemd, but elogind speaks
 ;; the same logind D-Bus API, so loginctl still works unmodified.
-(define %suspend-command "loginctl suspend")
+(define %suspend-command '("loginctl" "suspend"))
 (define %lock-on-suspend? #t)
 ;; How long suspend! waits for wm-on-session-lock to confirm the locker
 ;; actually came up before giving up. swaylock's own startup is close to
@@ -102,37 +104,41 @@ cannot leave the module partially configured."
 (define (runtime-capability name value)
   (or value (error "session runtime has not been configured" name)))
 
-(define (spawn! cmd)
-  ((runtime-capability 'spawn %runtime-spawn) cmd))
 (define (run-after ms thunk)
   ((runtime-capability 'run-after %runtime-run-after) ms thunk))
 
 ;; ---------------------------------------------------------------------
-;; Best-effort "is this installed" hint. wm-spawn can't itself report a
-;; missing binary -- it just enqueues a fork on the compositor's main
-;; thread (see src/guile/mod.rs) and returns whether *that enqueue*
-;; succeeded, not whether the program later executed. A PATH search is a
-;; cheap, synchronous, purely-Scheme proxy that catches the common case
-;; of a bare locker name.
+;; Validate configured commands before forwarding them to the injected
+;; runtime. The PATH check is only a hint, since a queued launch can
+;; still fail on the compositor's main thread.
 ;; ---------------------------------------------------------------------
 
 (define (command-program cmd)
-  "Returns CMD's first whitespace-delimited token (its program name), or
-#f for an empty/whitespace-only command."
-  (let ((parts (string-tokenize cmd)))
-    (and (pair? parts) (car parts))))
+  (let ((argv (if (string? cmd) (list cmd) cmd)))
+    (unless (and (pair? argv) (list? argv)
+                 (every (lambda (arg)
+                          (and (string? arg) (not (string-index arg #\nul))))
+                        argv)
+                 (not (string-null? (car argv))))
+      (scm-error 'wrong-type-arg "spawn!"
+                 "Expected a program name or a nonempty argument list of strings"
+                 '() #f))
+    (car argv)))
 
 (define (program-missing? prog)
   "Best-effort PATH search for PROG. Returns #f (assume present) for an
 explicit path or when PATH can't be read, rather than false-alarming."
-  (and prog (not (string-null? prog))
-       (not (string-index prog #\/))
-       (not (search-path (parse-path (or (getenv "PATH") "")) prog))))
+  (let ((path (getenv "PATH")))
+    (and path (not (string-index prog #\/))
+         (not (search-path (parse-path path) prog)))))
 
-(define (warn-if-missing! cmd)
+(define* (spawn! cmd #:key warn-if-missing?)
   (let ((prog (command-program cmd)))
-    (when (program-missing? prog)
-      (echo (format #f "warning: ~a not found on PATH" prog)))))
+    (when (and warn-if-missing? (program-missing? prog))
+      (echo (format #f "warning: ~a not found on PATH" prog)))
+    ;; Rejection must unwind suspend!'s pending lock hook immediately.
+    (or ((runtime-capability 'spawn %runtime-spawn) cmd)
+        (error "cannot start session program" prog))))
 
 ;; ---------------------------------------------------------------------
 ;; Logout
@@ -154,12 +160,11 @@ is answered \"y\" or \"yes\"."
 ;; ---------------------------------------------------------------------
 
 (define (lock-screen!)
-  "Locks the session by spawning %lock-command (default \"swaylock
--f\"). Warns (best-effort, see warn-if-missing!) when the configured
-locker isn't on PATH. Invalid configuration or runtime errors propagate
-to the caller; spawning does not itself confirm that the session is locked."
-  (warn-if-missing! %lock-command)
-  (spawn! %lock-command)
+  "Locks the session by spawning %lock-command (default '(\"swaylock\" \"-f\")).
+Warns when the configured locker appears to be missing from PATH.
+Invalid configuration or runtime errors propagate to the caller.
+Spawning does not itself confirm that the session is locked."
+  (spawn! %lock-command #:warn-if-missing? #t)
   (echo "locking..."))
 
 ;; An abandoned lock never opens the desktop. Retry the configured UI after
@@ -243,7 +248,7 @@ to the caller; spawning does not itself confirm that the session is locked."
     (echo "suspend cancelled: lock did not confirm in time")))
 
 (define (suspend!)
-  "Suspends the machine (default \"loginctl suspend\", elogind-compatible).
+  "Suspends the machine (default '(\"loginctl\" \"suspend\"), elogind-compatible).
 When %lock-on-suspend? is true (the default), locks first and waits for
 confirmation before suspending -- see the comment above. When false,
 suspends immediately without locking."

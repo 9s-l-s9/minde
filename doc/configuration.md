@@ -129,18 +129,6 @@ Personal Scheme can add launchers, hooks, layouts, placement rules and
 `(register-configuration-layer!)` once so later declarative reloads retain that
 baseline.
 
-`wm-spawn` passes the session's toolkit settings to its children. To prefer
-native Wayland for GTK and Mozilla applications, put these settings in
-`~/.config/minde/init.scm` before starting any clients:
-
-```scheme
-(setenv "GDK_BACKEND" "wayland,x11")
-(setenv "MOZ_ENABLE_WAYLAND" "1")
-```
-
-To choose a backend for a single launch, set it in the command, for example
-`(wm-spawn "GDK_BACKEND=x11 gtk4-demo")`.
-
 This explicitly captures the current prefix and global bindings in place of
 inheriting future bundled defaults. Use declarative bindings when changes
 should remain entirely controlled by the configuration file.
@@ -171,12 +159,55 @@ and then `a`–`z`. Above 36 choices, labels have equal width (`00`, `01`, …,
 `10`, …); type every character to select one. Escape, Return, `C-g`, or an
 unbound key cancels. Older overlay timers cannot erase a newer selection.
 
-The startup callback runs once after the first output becomes ready:
+## Launching programs
+
+`wm-spawn` takes a list of up to 256 strings. The first is a nonempty
+executable name or path. Each additional string is one literal argument.
+A single string names one executable, so `(wm-spawn "foot")` still works.
+Migrate command lines such as `"swaylock -f"` to `'("swaylock" "-f")`,
+including overrides of `%lock-command` and `%suspend-command`.
+Empty arguments, spaces, quotes and dollar signs pass through unchanged.
+Use Scheme to construct paths. There is no shell expansion of `~`, variables,
+globs, redirections or pipelines. Embedded NUL characters are invalid.
+
+The startup callback runs once after the first output becomes ready.
 
 ```scheme
 (define (handle-startup!)
-  (wm-spawn "swaybg -i /path/to/background")
-  (wm-spawn "eww open bar"))
+  (wm-spawn (list "swaybg" "-i" (string-append (getenv "HOME") "/my background.png")))
+  (wm-spawn '("eww" "open" "bar")))
+```
+
+Minde sets each child's `WAYLAND_DISPLAY` even during startup. The same
+socket name is available from `(wm-wayland-display)` before the environment
+changes. `DISPLAY` is absent until the embedded X server is ready. Children
+inherit the session's toolkit settings. To prefer native Wayland, set these
+in `~/.config/minde/init.scm` before launching any clients.
+
+```scheme
+(setenv "GDK_BACKEND" "wayland,x11")
+(setenv "MOZ_ENABLE_WAYLAND" "1")
+```
+
+For a single launch use `(wm-spawn '("env" "GDK_BACKEND=x11" "gtk4-demo"))`.
+
+The run prompt separates arguments at whitespace. Single and double quotes
+group text, including an empty argument. Outside single quotes, backslash
+escapes the next character. An unfinished quote or escape cancels the launch.
+Use an interactive terminal for shell commands.
+
+`wm-spawn` returns `#t` when the program starts or a REPL request is queued.
+Use `wm-spawn-with-status` to act on the result without blocking the main loop.
+On immediate rejection both procedures return `#f` and no callback runs.
+On acceptance the callback runs once on the main thread with the integer exit
+code, or `#f` if a queued launch failed, the child died from a signal or its
+status was unavailable.
+
+```scheme
+(define (report status)
+  (echo (if (equal? status 0) "Done" "Command failed")))
+(unless (wm-spawn-with-status '("true") report)
+  (echo "Could not start program"))
 ```
 
 Editing a Guix Home service does not update the running session. Apply Home,

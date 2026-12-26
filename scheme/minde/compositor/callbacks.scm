@@ -30,6 +30,7 @@
     (handle-heads-change! . 1)
     (handle-output-geometry! . 4)
     (handle-timer! . 1)
+    (handle-child-exit! . 2)
     (handle-paste! . 1)
     (handle-window-move! . 5)
     (handle-urgent-window! . 1)

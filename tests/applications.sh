@@ -119,7 +119,7 @@ run_xterm() {
     fi
     line=$(($(wc -l <"$NESTED_LOG") + 1))
     started=$(date +%s%3N)
-    scripts/mindectl eval '(wm-spawn "timeout 20 xterm -fa monospace -title minde-test-xterm")' >/dev/null
+    scripts/mindectl eval '(wm-spawn (list "timeout" "20" "xterm" "-fa" "monospace" "-title" "minde-test-xterm"))' >/dev/null
     if nested_wait_for_log_after "$line" \
         'protocol="xwayland".*managed toplevel mapped\|managed toplevel mapped.*protocol="xwayland"' 12; then
         artifact="$OUT/xterm.png"
@@ -231,7 +231,7 @@ command -v setsid >/dev/null 2>&1 || {
 }
 
 run_toplevel foot terminal wayland required foot \
-    foot --app-id=minde-test-foot --title=minde-test-foot sh -c 'sleep 15'
+    foot --app-id=minde-test-foot --title=minde-test-foot sleep 15
 run_clipboard
 run_toplevel gtk3 GTK3 wayland optional gtk3-demo \
     env GDK_BACKEND=wayland gtk3-demo

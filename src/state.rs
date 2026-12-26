@@ -1239,6 +1239,7 @@ impl MindeState {
             | WmCommand::ClearOverlays
             | WmCommand::BorderColor { .. }
             | WmCommand::Spawn { .. }) => self.apply_message_or_spawn_command(other),
+            WmCommand::ChildExited { token, status } => guile::on_child_exit(token, status),
             WmCommand::Close { id } => {
                 let Some(window) = self.window_by_id(id) else {
                     tracing::warn!(id, "wm-close-window: unknown window id");
@@ -1426,7 +1427,14 @@ impl MindeState {
                 self.border_color = rgba;
                 self.schedule_redraw();
             }
-            WmCommand::Spawn { cmd } => guile::spawn_on_main_thread(&cmd),
+            WmCommand::Spawn { argv, token } => {
+                // The REPL caller already received #t for the queued request.
+                if !guile::spawn_on_main_thread(&argv, token)
+                    && let Some(token) = token
+                {
+                    guile::on_child_exit(token, None);
+                }
+            }
             _ => unreachable!("apply_message_or_spawn_command called with an unrelated WmCommand"),
         }
     }

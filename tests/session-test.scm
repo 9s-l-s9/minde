@@ -93,9 +93,23 @@
 (set! %quit? #f)
 
 ;; ---------------------------------------------------------------------
-;; lock-screen!: spawns %lock-command, warns (best-effort) when it isn't
-;; on PATH, but never errors either way.
+;; The defaults must pass separate arguments to the runtime. Neither
+;; the PATH hint nor a successful launch confirms the lock.
 ;; ---------------------------------------------------------------------
+
+(check "default lock argv" %lock-command '("swaylock" "-f"))
+(check "default suspend argv" %suspend-command '("loginctl" "suspend"))
+(set! %lock-command '("true" "--image" "it's green.png" "" "$literal"))
+(set! %messages '())
+(suspend!)
+(check "suspend starts only the locker, preserving each argument"
+       %spawned (list %lock-command))
+(check "only the executable is checked on PATH"
+       (echoed-containing? "not found on PATH") #f)
+(wm-on-session-lock)
+(check "confirmation starts the default suspend argv"
+       %spawned (list %suspend-command %lock-command))
+(wm-on-session-unlock)
 
 (set! %lock-command "true") ; near-universally on PATH
 (set! %spawned '())
@@ -105,11 +119,17 @@
 (check "lock-screen! does not warn about a present program"
        (echoed-containing? "not found on PATH") #f)
 
+(set! %lock-command "true --literal")
+(lock-screen!)
+(check "a string names just one executable, including spaces"
+       (and (spawned? "true --literal")
+            (echoed-containing? "true --literal not found on PATH")) #t)
+
 (set! %lock-command "definitely-not-a-real-minde-binary-xyz")
 (set! %spawned '())
 (set! %messages '())
 (lock-screen!)
-(check "lock-screen! still spawns a missing program (never errors)"
+(check "lock-screen! still submits a missing program to the runtime"
        (spawned? "definitely-not-a-real-minde-binary-xyz") #t)
 (check "lock-screen! warns about a missing program"
        (echoed-containing? "not found on PATH") #t)
@@ -314,7 +334,12 @@
            (length (filter (lambda (c) (equal? c "false")) %spawned)) 1)))
 
 (check-failed-suspend "false locker command" #f wm-spawn wm-run-after 'wrong-type-arg)
-(check-failed-suspend "list locker command" '("true") wm-spawn wm-run-after 'wrong-type-arg)
+(for-each
+ (lambda (command)
+   (check-failed-suspend (format #f "malformed locker ~s" command)
+                         command wm-spawn wm-run-after 'wrong-type-arg))
+ '("" () ("" "arg") ("true" #f) ("true" . "arg") ("true" "bad\x00arg")))
+(check-failed-suspend "rejected spawn" '("true") (const #f) wm-run-after 'misc-error)
 (check-failed-suspend "throwing spawn" "true"
                       (lambda (command)
                         (wm-spawn command)
@@ -379,13 +404,13 @@
 (set! %spawned '())
 (set! %timers '())
 (set! %abandoned? #t)
-(set! %lock-command "replacement-locker")
+(set! %lock-command '("replacement-locker" "--theme" "my theme"))
 (wm-on-session-lock-lost)
 (wm-on-session-lock-lost)
 (check "owner loss schedules one delayed retry" (map car %timers) '(1000))
 (check "loss does not spawn synchronously" %spawned '())
 (fire-recovery-timer!)
-(check "retry spawns the configured locker" %spawned '("replacement-locker"))
+(check "retry spawns the configured locker" %spawned (list %lock-command))
 (check "missing replacement doubles the backoff" (map car %timers) '(2000))
 (for-each (lambda (_) (fire-recovery-timer!)) (iota 5))
 (check "backoff is capped at 30 seconds" (map car %timers) '(30000))
@@ -448,7 +473,7 @@
 (wm-on-session-lock-lost)
 (fire-recovery-timer!)
 (check "recovery can retry after registration failure"
-       %spawned '("replacement-locker"))
+       %spawned (list %lock-command))
 (wm-on-session-unlock)
 
 (if (zero? %failures)

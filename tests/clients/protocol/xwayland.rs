@@ -33,12 +33,8 @@ fn await_id(title: &str) -> u32 {
 }
 fn check_spawn_environment(out: &Path, label: &str, display: &str) {
     let path = out.join(format!("{label}.env"));
-    let quoted = format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
-    let command = format!(
-        "printf '%s\\n' \"${{DISPLAY-unset}}\" \"${{GDK_BACKEND-unset}}\" \"${{MOZ_ENABLE_WAYLAND-unset}}\" > {quoted}"
-    );
     let expected = format!("{display}\nx11\nunset\n");
-    evaluate(&format!("(wm-spawn {command:?})"), "#t");
+    evaluate(&format!("(lifecycle-probe! {path:?})"), "#t");
     until(
         || fs::read_to_string(&path).is_ok_and(|s| s == expected),
         "spawned client did not receive its Xwayland display and configured toolkit environment",
@@ -403,8 +399,10 @@ pub fn run() {
     let out = executable.parent().unwrap();
     let runtime = PathBuf::from(env::var("XDG_RUNTIME_DIR").unwrap());
     let startup = runtime.join("startup-display");
-    until(|| startup.exists(), "startup probe did not run");
-    assert_eq!(fs::read_to_string(startup).unwrap(), "unset");
+    until(
+        || fs::read_to_string(&startup).is_ok_and(|s| s == "unset\nx11\nunset\n"),
+        "startup probe did not receive the expected child environment",
+    );
     println!("ok - autostart has no DISPLAY before Xwayland is ready");
     let wm_pid: u32 = env::var("MINDE_TEST_COMPOSITOR_PID")
         .unwrap()

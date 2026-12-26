@@ -56,11 +56,16 @@ static COMMAND_SENDER: OnceLock<Sender<WmCommand>> = OnceLock::new();
 /// Children launched by `wm-spawn` are owned by one polling waiter. Dropping a
 /// `std::process::Child` does not reap it on Unix, which previously left every
 /// closed application as a zombie owned by the compositor.
-static CHILD_REAPER: OnceLock<std::sync::mpsc::Sender<std::process::Child>> = OnceLock::new();
+struct SpawnedChild {
+    child: std::process::Child,
+    token: Option<i64>,
+}
 
-fn child_reaper() -> &'static std::sync::mpsc::Sender<std::process::Child> {
+static CHILD_REAPER: OnceLock<std::sync::mpsc::Sender<SpawnedChild>> = OnceLock::new();
+
+fn child_reaper() -> &'static std::sync::mpsc::Sender<SpawnedChild> {
     CHILD_REAPER.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<std::process::Child>();
+        let (sender, receiver) = std::sync::mpsc::channel::<SpawnedChild>();
         std::thread::Builder::new()
             .name("minde-child-reaper".into())
             .spawn(move || {
@@ -86,16 +91,22 @@ fn child_reaper() -> &'static std::sync::mpsc::Sender<std::process::Child> {
                             Err(TryRecvError::Disconnected) => return,
                         }
                     }
-                    children.retain_mut(|child| match child.try_wait() {
-                        Ok(None) => true,
-                        Ok(Some(status)) => {
-                            tracing::debug!(pid = child.id(), %status, "wm-spawn child exited");
-                            false
+                    children.retain_mut(|SpawnedChild { child, token }| {
+                        let status = match child.try_wait() {
+                            Ok(None) => return true,
+                            Ok(Some(status)) => {
+                                tracing::debug!(pid = child.id(), %status, "wm-spawn child exited");
+                                status.code()
+                            }
+                            Err(error) => {
+                                tracing::warn!(pid = child.id(), %error, "failed to reap wm-spawn child");
+                                None
+                            }
+                        };
+                        if let Some(token) = *token {
+                            send_command(WmCommand::ChildExited { token, status });
                         }
-                        Err(error) => {
-                            tracing::warn!(pid = child.id(), %error, "failed to reap wm-spawn child");
-                            false
-                        }
+                        false
                     });
                 }
             })
@@ -522,6 +533,7 @@ static POINTER_FOCUS: Hook = Hook::new("handle-pointer-focus!");
 static HEADS_CHANGE: Hook = Hook::new("handle-heads-change!");
 static OUTPUT_GEOMETRY: Hook = Hook::new("handle-output-geometry!");
 static TIMER: Hook = Hook::new("handle-timer!");
+static CHILD_EXIT: Hook = Hook::new("handle-child-exit!");
 static PASTE: Hook = Hook::new("handle-paste!");
 static WINDOW_MOVE: Hook = Hook::new("handle-window-move!");
 static URGENT: Hook = Hook::new("handle-urgent-window!");
@@ -694,22 +706,39 @@ fn on_guile_thread() -> bool {
     GUILE_THREAD.get() == Some(&std::thread::current().id())
 }
 
-unsafe extern "C" fn wm_spawn(cmd: Scm) -> Scm {
-    if let Some(cmd) = to_string_lossy(cmd) {
-        tracing::info!(%cmd, "wm-spawn");
-        if on_guile_thread() {
-            // Already on the main thread (key binding, IPC, timer): spawn
-            // right away instead of bouncing through the command channel.
-            spawn_on_main_thread(&cmd);
-            from_bool(true)
-        } else {
-            // Enqueue instead of spawning right here: this subr may run on
-            // the REPL server thread, and forking from there deadlocked the
-            // main thread's GL swap (see WmCommand::Spawn).
-            from_bool(send_command(WmCommand::Spawn { cmd }))
-        }
+unsafe extern "C" fn wm_wayland_display() -> Scm {
+    SOCKET_NAME
+        .get()
+        .map_or(ffi::SCM_BOOL_F, |name| from_str(name))
+}
+
+/// A string names one executable, even when it contains spaces. Never split,
+/// interpolate or pass caller data to an implicit command interpreter.
+fn spawn_argv(value: Scm) -> Option<Vec<String>> {
+    let argv = if let Some(program) = to_string_lossy(value) {
+        vec![program]
     } else {
-        from_bool(false)
+        string_list(value)?
+    };
+    if argv.first()?.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+        return None;
+    }
+    Some(argv)
+}
+
+unsafe extern "C" fn wm_spawn(value: Scm, token: Scm) -> Scm {
+    let argv = checked_arg!(spawn_argv(value));
+    let token = if token == ffi::SCM_UNDEFINED {
+        None
+    } else {
+        Some(checked_arg!(to_i64(token)))
+    };
+    if on_guile_thread() {
+        from_bool(spawn_on_main_thread(&argv, token))
+    } else {
+        // Forking from the REPL server thread can deadlock the main
+        // thread's GL swap. Copy all arguments before leaving Guile.
+        from_bool(send_command(WmCommand::Spawn { argv, token }))
     }
 }
 
@@ -718,9 +747,13 @@ unsafe extern "C" fn wm_spawn(cmd: Scm) -> Scm {
 /// `std::process::Command` uses `posix_spawn` when it can (no `pre_exec`,
 /// cwd or credential changes -- true here), so this never pays for a full
 /// `fork` of a process with GPU mappings.
-pub fn spawn_on_main_thread(cmd: &str) {
-    let mut command = std::process::Command::new("sh");
-    command.arg("-c").arg(cmd);
+pub fn spawn_on_main_thread(argv: &[String], token: Option<i64>) -> bool {
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    tracing::info!(%program, "wm-spawn");
+    let mut command = std::process::Command::new(program);
+    command.args(args);
     if let Some(socket) = SOCKET_NAME.get() {
         command.env("WAYLAND_DISPLAY", socket);
     }
@@ -734,12 +767,26 @@ pub fn spawn_on_main_thread(cmd: &str) {
     }
     match command.spawn() {
         Ok(child) => {
-            if let Err(error) = child_reaper().send(child) {
-                tracing::warn!(%cmd, %error, "failed to hand wm-spawn child to reaper");
+            if let Err(error) = child_reaper().send(SpawnedChild { child, token }) {
+                tracing::warn!(%program, %error, "failed to hand wm-spawn child to reaper");
+                return false;
             }
+            true
         }
-        Err(e) => tracing::warn!(%cmd, error = %e, "wm-spawn failed"),
+        Err(error) => {
+            tracing::warn!(%program, %error, "wm-spawn failed");
+            false
+        }
     }
+}
+
+pub fn on_child_exit(token: i64, status: Option<i32>) {
+    CHILD_EXIT.call_with(|| {
+        [
+            from_i64(token),
+            status.map_or(ffi::SCM_BOOL_F, |code| from_i64(code.into())),
+        ]
+    });
 }
 
 unsafe extern "C" fn wm_quit() -> Scm {
@@ -2518,7 +2565,8 @@ fn register_gsubr(name: &str, req: i32, opt: i32, f: ffi::Gsubr) {
 
 fn register_primitives() {
     unsafe {
-        register_gsubr("wm-spawn", 1, 0, gsubr!(wm_spawn, 1));
+        register_gsubr("wm-spawn", 1, 1, gsubr!(wm_spawn, 2));
+        register_gsubr("wm-wayland-display", 0, 0, gsubr!(wm_wayland_display, 0));
         register_gsubr("wm-quit", 0, 0, gsubr!(wm_quit, 0));
         register_gsubr(
             "wm-set-emergency-exit",
@@ -3020,6 +3068,45 @@ mod tests {
         let (sender, receiver) = smithay::reexports::calloop::channel::channel();
         assert!(COMMAND_SENDER.set(sender).is_ok());
         register_primitives();
+        // GUILE_THREAD is unset here, exercising the same queue as the
+        // REPL. Copy the strings before Guile can mutate or collect them.
+        assert_eq!(
+            eval_string(
+                r#"(let ((s (string-copy "a b"))) (and (wm-spawn (list "my program" s "" "$HOME" "ü") 7) (begin (string-set! s 0 #\x) #t)))"#
+            ),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WmCommand::Spawn { argv, token: Some(7) }
+                if argv == ["my program", "a b", "", "$HOME", "ü"]
+        ));
+        assert_eq!(
+            eval_string(r#"(wm-spawn "one literal executable")"#),
+            Some(ffi::SCM_BOOL_T)
+        );
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            WmCommand::Spawn { argv, token: None } if argv == ["one literal executable"]
+        ));
+        for expression in [
+            "(wm-spawn '())",
+            r#"(wm-spawn "")"#,
+            r#"(wm-spawn '("" "x"))"#,
+            r#"(wm-spawn '("app" . "x"))"#,
+            r#"(wm-spawn '("app" 42))"#,
+            r#"(wm-spawn (list "app" (string #\nul)))"#,
+            r#"(wm-spawn (make-list 257 "x"))"#,
+            r#"(let ((l (list "app"))) (set-cdr! l l) (wm-spawn l))"#,
+            r#"(wm-spawn "app" #t)"#,
+        ] {
+            assert_eq!(
+                eval_string(expression),
+                Some(ffi::SCM_BOOL_F),
+                "{expression}"
+            );
+            assert!(receiver.try_recv().is_err(), "queued command: {expression}");
+        }
         let results = crate::automation_dnd::automation_results();
         let before = results.recent();
         let rules_before = input_rules().len();

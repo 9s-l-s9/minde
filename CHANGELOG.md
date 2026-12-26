@@ -78,6 +78,13 @@ Target version: `1.0.0-rc1`.
 
 ### Changed
 
+- [Program launching](doc/configuration.md#launching-programs) passes literal
+  arguments directly to the executable. Migrate command strings with arguments
+  to lists, including `%lock-command` and `%suspend-command`. The run prompt
+  supports quoting without shell evaluation. `wm-spawn-with-status` delivers
+  exit codes asynchronously. `wm-wayland-display` exposes the socket during
+  startup.
+
 - Programs launched with `wm-spawn` inherit the session's GTK and Mozilla
   backend preferences. These can be set in the user's Minde init file.
   The TTY debug launcher also honors the session's keyboard layout and variant.

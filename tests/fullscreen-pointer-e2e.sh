@@ -51,9 +51,18 @@ cat >"$OUT/startup.scm" <<'EOF'
 (unsetenv "MOZ_ENABLE_WAYLAND")
 (primitive-load-path "init.scm")
 (define lifecycle-original-startup handle-startup!)
+(define (lifecycle-probe! path)
+  (wm-spawn
+   (list "guile" "--no-auto-compile" "-c"
+         (object->string
+          '(call-with-output-file (cadr (command-line))
+             (lambda (port)
+               (for-each (lambda (key) (format port "~a~%" (or (getenv key) "unset")))
+                         (cddr (command-line))))))
+         path "DISPLAY" "GDK_BACKEND" "MOZ_ENABLE_WAYLAND")))
 (define (handle-startup!)
   (lifecycle-original-startup)
-  (wm-spawn "printf '%s' \"${DISPLAY-unset}\" > \"$XDG_RUNTIME_DIR/startup-display\""))
+  (lifecycle-probe! (string-append (getenv "XDG_RUNTIME_DIR") "/startup-display")))
 EOF
 export MINDE_NESTED_INIT="$OUT/startup.scm"
 nested_start "$OUT" "${MINDE_FULLSCREEN_POINTER_E2E_DISPLAY:-:91}"

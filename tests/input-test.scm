@@ -6,6 +6,7 @@
 (use-modules (srfi srfi-1))
 
 (define %spawned '())
+(define %reject-spawn? #f)
 (define %messages '())
 (define %cleared 0)
 (define %test-repeat-states '())
@@ -15,7 +16,13 @@
 (define (wm-border-color color) (set! %test-border color))
 (define (wm-run-after-ms ms token) (set! %test-timers (acons ms token %test-timers)))
 
-(define (wm-spawn cmd) (set! %spawned (cons cmd %spawned)) #t)
+(define %test-child-tokens '())
+(define* (wm-spawn cmd #:optional token)
+  (if token
+      (begin
+        (set! %test-child-tokens (cons token %test-child-tokens))
+        (not %reject-spawn?))
+      (and (not %reject-spawn?) (begin (set! %spawned (cons cmd %spawned)) #t))))
 (define (wm-quit) #t)
 (define (wm-session-locked?) #f)
 (define (wm-session-lock-confirmed?) #f)
@@ -51,6 +58,32 @@
 (define ctrl 4)
 (define (key name utf8) (wm-handle-key 0 #f name utf8))
 (define (ckey name) (wm-handle-key ctrl #f name ""))
+
+;; The child waiter may finish out of order. Remove the callback before
+;; running it, including when it starts another child or raises.
+(let ((statuses '()))
+  (define (save status) (set! statuses (cons status statuses)))
+  (check "reject invalid callback" (wm-spawn-with-status '("a") 1) #f)
+  (set! %reject-spawn? #t)
+  (check "reject launch" (wm-spawn-with-status '("a") save) #f)
+  (set! %reject-spawn? #f)
+  (handle-child-exit! (car %test-child-tokens) 99)
+  (check "no callback after rejection" statuses '())
+  (check "accept tracked launch" (wm-spawn-with-status '("a") save) #t)
+  (let ((first (car %test-child-tokens)))
+    (wm-spawn-with-status '("b")
+      (lambda (status)
+        (save status)
+        (wm-spawn-with-status '("c") save)))
+    (let ((second (car %test-child-tokens)))
+      (handle-child-exit! second 0)
+      (handle-child-exit! second 2)
+      (handle-child-exit! first 17)
+      (handle-child-exit! (car %test-child-tokens) #f)
+      (check "deliver once and allow chained launches" statuses '(#f 17 0))))
+  (wm-spawn-with-status '("d") (lambda (_) (error "bad callback")))
+  (false-if-exception (handle-child-exit! (car %test-child-tokens) 1))
+  (check "no pending callbacks" (hash-count (const #t) %child-callbacks) 0))
 
 ;; ---------------------------------------------------------------------
 ;; A submitted line reaches the callback; typing renders live.
@@ -121,6 +154,38 @@
 (check "C-n/Down returns to empty live buffer" (car %messages) "run: |")
 (key "Escape" "")
 (check-true "escape aborts" (not (input-active?)))
+
+;; The interactive run prompt turns only word boundaries and quoting into
+;; argv. Keep its original text intact for history and never eval input.
+(define (submit-run! text)
+  (run-prompt!)
+  (handle-paste! text)
+  (key "Return" ""))
+
+(define run-text
+  "  app --title='a b' \"c d\" e\\ f '' \"\" 'x\\y' \"y\\\"z\" $HOME ; | * $(x)  ")
+(submit-run! run-text)
+(check "run preserves literal arguments and quoted empty strings"
+       %spawned '(("app" "--title=a b" "c d" "e f" "" "" "x\\y" "y\"z"
+                   "$HOME" ";" "|" "*" "$(x)")))
+(run-prompt!)
+(key "Up" "")
+(check "run recalls the original line" (car %messages)
+       (string-append "run: " run-text "|"))
+(key "Escape" "")
+(set! %spawned '())
+(for-each submit-run! '("" "   " "'' foo" "app 'unfinished" "app \"" "app \\"))
+(check "blank or malformed input never launches a partial command" %spawned '())
+(check "incomplete run input explains its error" (car %messages)
+       "run: unfinished quote or escape")
+(submit-run! "'/path with spaces/π' \\\"")
+(check "quoted program name and escaped quote" %spawned
+       '(("/path with spaces/π" "\"")))
+(set! %reject-spawn? #t)
+(submit-run! "missing-program")
+(check "run reports native launch failure" (car %messages)
+       "run: could not start program")
+(set! %reject-spawn? #f)
 
 ;; ---------------------------------------------------------------------
 ;; Abort callback fires; nothing spawned by aborted prompts.

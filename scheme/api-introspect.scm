@@ -30,8 +30,10 @@
 ;; src/guile/mod.rs; tests/api-introspect-test.scm compares this table against
 ;; the registration sites in the Rust source and fails on any omission.
 (define %api-gsubr-metadata
-  '((wm-spawn "(wm-spawn command)"
-     "Spawn a child process on the main thread with WAYLAND_DISPLAY set.")
+  '((wm-spawn "(wm-spawn argv [token])"
+     "Start a nonempty list of up to 256 literal strings or one executable name without a shell. Return #t if started or queued, #f on rejection. Use wm-spawn-with-status for exit callbacks instead of passing a token directly.")
+    (wm-wayland-display "(wm-wayland-display)"
+     "Return the compositor's Wayland socket name even during startup, or #f if unavailable.")
     (wm-quit "(wm-quit)"
      "Quit the compositor and stop the event loop.")
     (wm-set-emergency-exit "(wm-set-emergency-exit mods keysym-name)"

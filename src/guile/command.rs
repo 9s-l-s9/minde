@@ -157,7 +157,13 @@ pub enum WmCommand {
     /// Spawn on the main thread; forking from Guile's REPL thread can wedge
     /// graphics libraries in the parent process.
     Spawn {
-        cmd: String,
+        argv: Vec<String>,
+        token: Option<i64>,
+    },
+    /// Only plain data travels from the child waiter back to Guile.
+    ChildExited {
+        token: i64,
+        status: Option<i32>,
     },
     /// `(wm-configure-output! name alist)`: apply an output change to the
     /// head called `name` through the same routine as the
@@ -282,6 +288,7 @@ impl WmCommand {
             Self::ClearOverlays => "ClearOverlays",
             Self::ReapplyInputConfig => "ReapplyInputConfig",
             Self::Spawn { .. } => "Spawn",
+            Self::ChildExited { .. } => "ChildExited",
             Self::ConfigureOutput { .. } => "ConfigureOutput",
             Self::SetKeyboardLayout { .. } => "SetKeyboardLayout",
         }

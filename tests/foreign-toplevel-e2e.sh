@@ -53,7 +53,7 @@ cat "$OUT/window-outputs.log"
 
 # Map a real toplevel so the manager-bind path creates a handle for it.
 before=$(nested_window_count 2>/dev/null || printf '0')
-scripts/minde-cmd '(wm-spawn "foot")' >/dev/null 2>&1 || true
+scripts/minde-cmd '(wm-spawn (list "foot" "sleep" "180"))' >/dev/null
 nested_wait_for_window_after "$before" 20 || {
     echo "error: foot never mapped; cannot exercise foreign-toplevel" >&2
     exit 1

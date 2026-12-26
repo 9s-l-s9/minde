@@ -45,7 +45,8 @@
 (define (fresh-message) (remote '(echo "e2e: before command")))
 (define (log-text) (call-with-input-file (string-append out "/compositor.log") get-string-all))
 (define (spawn name)
-  (remote `(wm-spawn ,(format #f "foot --app-id=~a --title=~a sh -c 'sleep 180'" name name)))
+  (remote `(wm-spawn (list "foot" ,(string-append "--app-id=" name)
+                           ,(string-append "--title=" name) "sleep" "180")))
   (await "client map" `(and (find (lambda (id) (equal? (window-app-id id) ,name))
                                  (all-window-ids)) #t))
   (remote `(find (lambda (id) (equal? (window-app-id id) ,name)) (all-window-ids))))
@@ -74,6 +75,38 @@
   (set! wm-clear-overlays (lambda () (set! e2e-overlays '()) (e2e-clear-overlays)))
   #t))
 
+;; Check the arguments the child actually saw, including an empty argument
+;; and text that a shell would expand. Use the private runtime directory.
+(let* ((path (string-append (getenv "XDG_RUNTIME_DIR") "/child argv"))
+       (args '("two words" "" "'quoted'" "$HOME" "$(echo expanded)" "*;|&" "\u03bb"))
+       (probe '(call-with-output-file (cadr (command-line))
+                 (lambda (port) (write (cddr (command-line)) port)))))
+  (check (remote `(wm-spawn (list "env" "LC_ALL=C.UTF-8" "guile" "--no-auto-compile"
+                                  "-c" ,(object->string probe) ,path ,@args)))
+         "could not spawn argument probe")
+  (await "literal child arguments"
+         `(and (file-exists? ,path)
+               (call-with-input-file ,path (@ (ice-9 textual-ports) get-string-all)
+                                     #:encoding "UTF-8"))
+         (object->string args)))
+(for-each
+ (lambda (invalid)
+   (check (eq? #f (remote `(wm-spawn ',invalid))) "invalid spawn accepted" invalid))
+ '(() ("") ("true" #f) ("true" . "invalid") ("true" "\x00")
+   ("/minde/no-such-program") "true && true"))
+(ok "wm-spawn preserves literal argv and rejects invalid commands on the main thread")
+
+;; Count callbacks, then check again after unrelated input has traversed
+;; the event loop so duplicate exit notifications cannot pass unnoticed.
+(check (eq? #t (remote '(begin
+                         (define e2e-exit-statuses '())
+                         (wm-spawn-with-status
+                          '("guile" "--no-auto-compile" "-c" "(exit 17)")
+                          (lambda (status)
+                            (set! e2e-exit-statuses (cons status e2e-exit-statuses)))))))
+       "could not start process with exit callback")
+(await "exit status callback" 'e2e-exit-statuses '(17))
+
 ;; The startup reload cannot satisfy either observation. Damage a binding,
 ;; then require the real reload key to restore it and append a fresh log line.
 (let ((before (string-length (log-text))))
@@ -88,17 +121,20 @@
 (await "run prompt" '(input-active?))
 (type-text "foo") (await "typed prompt text" '(e2e-buffer) "foo")
 (press "Tab" "Tab") (await "PATH completion" '(e2e-buffer) "foot")
-(type-text " --app-id=e2e-one --title=e2e-one sh -c 'sleep 180'")
-(await "complete run command" '(e2e-buffer) "foot --app-id=e2e-one --title=e2e-one sh -c 'sleep 180'")
+(type-text " --app-id=e2e-one --title='e2e one' sleep 180")
+(await "complete run command" '(e2e-buffer) "foot --app-id=e2e-one --title='e2e one' sleep 180")
 (shot "prompt")
 (press "Return" "Return")
 (await "run prompt launched its client"
        '(and (find (lambda (id) (equal? (window-app-id id) "e2e-one")) (all-window-ids)) #t))
 (define first (remote '(find (lambda (id) (equal? (window-app-id id) "e2e-one")) (all-window-ids))))
+(await "run prompt preserves a quoted title" `(window-title ,first) "e2e one")
 (define second (spawn "e2e-two"))
 (focus first)
 (prefix "y" "y")
-(await "window info" '(and (string-contains (last-message) "e2e-one") #t))
+(await "window info" '(and (string-contains (last-message) "e2e one") #t))
+(check (equal? (remote 'e2e-exit-statuses) '(17)) "multiple exit callbacks for one process")
+(ok "wm-spawn-with-status delivers the child's exit code exactly once")
 (ok "run prompt types, completes and launches the selected program")
 
 (count-frames 1)
@@ -221,14 +257,23 @@
 (await "forget removes remembered rule" '(length (@@ (minde groups) %placement-rules)) rules-before)
 ;; A terminal in raw mode records the bytes delivered to the actual client.
 ;; A successful Scheme return alone says nothing about synthetic key delivery.
+(define key-recipient
+  '(let ((path (cadr (command-line))))
+     (unless (zero? (system* "stty" "-echo" "-icanon")) (exit 1))
+     (call-with-output-file (string-append path "-ready") (const #t))
+     (call-with-output-file path
+       (lambda (port)
+         (do ((i 0 (1+ i))) ((= i 6))
+           (write-char (read-char) port)
+           (force-output port))))
+     (sleep 180)))
 (define (check-client-keys app command)
   (let* ((path (string-append (getenv "XDG_RUNTIME_DIR") "/" app))
          (find-client `(find (lambda (id) (equal? (window-app-id id) ,app)) (all-window-ids)))
          (received `(and (file-exists? ,path)
                         (call-with-input-file ,path (@ (ice-9 textual-ports) get-string-all)))))
-    (remote `(wm-spawn ,(format #f
-      "~a sh -c 'stty -echo -icanon; touch \"$XDG_RUNTIME_DIR/~a-ready\"; dd bs=1 count=6 of=\"$XDG_RUNTIME_DIR/~a\" 2>/dev/null; sleep 180'"
-      command app app)))
+    (remote `(wm-spawn (list ,@command "guile" "--no-auto-compile" "-c"
+                             ,(object->string key-recipient) ,path)))
     (await "key recipient ready" `(and ,find-client (file-exists? ,(string-append path "-ready"))))
     (let ((client (remote find-client)))
       (focus client)
@@ -242,7 +287,7 @@
       (remote '(unbind-remapped-keys!)) (await "remap removed" '(remap-target "C-F9") #f)
       (remote `(wm-close-window ,client))
       (await "key recipient closed" `(not (member ,client (all-window-ids)))))))
-(check-client-keys "e2e-keys" "foot --app-id=e2e-keys --title=e2e-keys")
+(check-client-keys "e2e-keys" '("foot" "--app-id=e2e-keys" "--title=e2e-keys"))
 (remote '(which-key-mode!)) (fresh-message)
 (press "Print" "Print")
 (await "delayed which-key help" '(and (string-contains (last-message) "vsplit") #t))
@@ -278,7 +323,7 @@
 (when (and (search-path (parse-path (getenv "PATH")) "Xwayland")
            (search-path (parse-path (getenv "PATH")) "xterm")
            (not (equal? (getenv "MINDE_NO_XWAYLAND") "1")))
-  (check-client-keys "E2EXterm" "xterm -class E2EXterm -e")
+  (check-client-keys "E2EXterm" '("xterm" "-class" "E2EXterm" "-e"))
   (ok "Xwayland client maps with its actual class and receives the remapped key"))
 (shot "reload")
 (close-port transcript)

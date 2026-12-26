@@ -567,14 +567,10 @@ pub fn run() {
 
 fn automatic_recovery(desktop: &mut Client, ordinary: &mut Client) {
     let executable = std::env::current_exe().unwrap();
-    let command = format!(
-        "exec '{}' lock-recovery",
-        executable.to_str().unwrap().replace('\'', "'\\''")
-    );
     assert_eq!(
         ipc(&format!(
             "(begin (define lock-test-old-command %lock-command)
-        (set! %lock-command {command:?}) (set! %lock-restart? #t)
+        (set! %lock-command '({executable:?} \"lock-recovery\")) (set! %lock-restart? #t)
         (define lock-test-replacement-ready #f)
         (define lock-test-release-replacement #f) #t)"
         )),

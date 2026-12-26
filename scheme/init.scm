@@ -5,6 +5,7 @@
 ;;; restarting the compositor.
 
 (use-modules (ice-9 hash-table)
+             ((ice-9 threads) #:select (make-mutex with-mutex))
              (srfi srfi-1))
 
 ;; The minde modules live below this file; add the directory to the load
@@ -578,6 +579,36 @@ focused client), #f otherwise.")
 ;; (StumpWM parity)
 ;; ---------------------------------------------------------------------
 
+;; Keep closures in Guile. The child waiter only sees an integer and sends
+;; the exit code to the main loop. A live reload must not reuse a token
+;; still held by a running program. The REPL can submit from another thread.
+(define-once %child-lock (make-mutex))
+(define-once %child-callbacks (make-hash-table))
+(define-once %next-child-token 0)
+
+(define (take-child-callback! token)
+  (with-mutex %child-lock
+    (let ((callback (hash-ref %child-callbacks token)))
+      (hash-remove! %child-callbacks token)
+      callback)))
+
+(define (wm-spawn-with-status argv callback)
+  "Start ARGV as for wm-spawn. Return #f on rejection without calling CALLBACK.
+On acceptance call CALLBACK once on the main thread with the exit code, or #f
+for a signal, a failed wait or a queued launch that could not start."
+  (and (procedure? callback)
+       (let ((token (with-mutex %child-lock
+                      (set! %next-child-token (+ 1 %next-child-token))
+                      (hash-set! %child-callbacks %next-child-token callback)
+                      %next-child-token)))
+         (or (wm-spawn argv token)
+             (begin (take-child-callback! token) #f)))))
+
+(define (handle-child-exit! token status)
+  (let ((callback (take-child-callback! token)))
+    ;; Never run user code under the lock. A callback can start another child.
+    (when callback (callback status))))
+
 ;; One-shot timers: Rust arms a calloop timer and calls (handle-timer!
 ;; token) back on the main thread; the token->thunk table lives here.
 (define %timers (make-hash-table))
@@ -849,10 +880,29 @@ unbound-variable path."
 ;; ((minde ui prompt) module -- StumpWM's input.lisp semantics: emacs
 ;; editing keys, TAB prefix completion, C-p/C-n history, C-g/ESC abort).
 
-;; POSIX single-quote escaping for splicing prompt input into wm-spawn
-;; shell strings (port of StumpWM's sh-quote).
-(define (sh-quote s)
-  (string-append "'" (string-join (string-split s #\') "'\\''") "'"))
+;; Only the interactive prompt needs to split text. Quoted and unquoted
+;; fragments form one word. A backslash quotes the next character except
+;; inside single quotes. Nothing expands or runs while parsing.
+(define (run-prompt-argv line)
+  ;; #f means no word yet, while '() represents a quoted empty argument.
+  (define (finish word words)
+    (if word (cons (list->string (reverse word)) words) words))
+  (let ((end (string-length line)))
+    (let loop ((i 0) (delimiter #f) (word #f) (words '()))
+      (if (= i end)
+          (and (not delimiter) (reverse (finish word words)))
+          (let ((c (string-ref line i)))
+            (cond
+             ((eqv? c delimiter) (loop (1+ i) #f word words))
+             ((and (char=? c #\\) (not (eqv? delimiter #\')))
+              (and (< (1+ i) end)
+                   (loop (+ i 2) delimiter
+                         (cons (string-ref line (1+ i)) (or word '())) words)))
+             ((and (not delimiter) (memv c '(#\' #\")))
+              (loop (1+ i) c (or word '()) words))
+             ((and (not delimiter) (char-whitespace? c))
+              (loop (1+ i) #f #f (finish word words)))
+             (else (loop (1+ i) delimiter (cons c (or word '())) words))))))))
 
 ;; Executable names on PATH, cached after the first scan (completion for
 ;; the run prompt).
@@ -886,7 +936,13 @@ unbound-variable path."
 
 (define (run-prompt!)
   (read-one-line "run: "
-    (lambda (cmd) (unless (string-null? cmd) (wm-spawn cmd)))
+    (lambda (line)
+      (let ((argv (run-prompt-argv line)))
+        (cond
+         ((not argv) (echo "run: unfinished quote or escape"))
+         ((null? argv) #f)
+         ((string-null? (car argv)) (echo "run: empty program name"))
+         ((not (wm-spawn argv)) (echo "run: could not start program")))))
     #:completions path-commands
     #:history 'run))
 
