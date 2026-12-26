@@ -91,6 +91,7 @@ check-static:
 		echo "error: shellcheck is required; enter: guix shell -m manifest-scheme.scm" >&2; exit 127; }
 	sh tests/make-gates-test.sh
 	sh tests/document-gates-test.sh
+	sh tests/ci-prefetch-test.sh
 	sh tests/ci-release-test.sh
 	sh tests/ci-binary-retention-test.sh
 	sh tests/release-notes-test.sh

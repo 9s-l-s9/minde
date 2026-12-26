@@ -54,3 +54,7 @@ done
 sudo "$guix_profile/bin/guix" archive --generate-key
 printf '%s\n' "$guix_profile/bin" >> "$GITHUB_PATH"
 printf '%s\n' 'LANG=en_US.utf8' >> "$GITHUB_ENV"
+
+# Warm the runner user's Git cache.  The subsequent guix time-machine
+# invocation still checks out and authenticates the pinned revision.
+"$guix_profile/bin/guix" repl -q -- guix/ci-prefetch.scm guix/ci-channels.scm

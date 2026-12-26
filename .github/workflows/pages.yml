@@ -19,6 +19,7 @@ on:
       - '.github/workflows/pages.yml'
       - 'scripts/ci-bootstrap-guix'
       - 'guix/ci-channels.scm'
+      - 'guix/ci-prefetch.scm'
   workflow_dispatch:
 
 permissions:
