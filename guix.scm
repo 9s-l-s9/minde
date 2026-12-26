@@ -57,10 +57,10 @@
 ;; edits -- straight into the system generation via local-file. Warn
 ;; loudly so a reconfigure never bakes in work-in-progress silently.
 ;; (The archive path is exempt: it builds from a fixed tarball.)
-(unless %source-archive
-  (let* ((port (open-input-pipe
-                (string-append "git -C " %source-dir
-                               " status --porcelain 2>/dev/null")))
+(when (and (not %source-archive)
+           (file-exists? (string-append %source-dir "/.git"))
+           (search-path (parse-path (or (getenv "PATH") "")) "git"))
+  (let* ((port (open-pipe* OPEN_READ "git" "-C" %source-dir "status" "--porcelain"))
          (dirt (get-string-all port)))
     (close-pipe port)
     (unless (or (eof-object? dirt) (string-null? (string-trim-both dirt)))
@@ -180,6 +180,7 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
                  "tests/layouts-test.scm"
                  "tests/persistence-test.scm"
                  "tests/portable-keymap-test.scm"
+                 "tests/session-launcher-test.scm"
                  "tests/selection-test.scm"
                  "tests/unsafe-repl-test.scm"
                  "tests/ipc-reply-test.scm"
@@ -277,56 +278,16 @@ first, or set MINDE_SOURCE_ARCHIVE for a known-good artifact.~%~%"
               (copy-recursively "release" (string-append doc-out "/release"))
               ;; Session wrapper: environment for a bare-TTY login.
               (mkdir-p sessions)
-              (call-with-output-file (string-append bin "/minde-session")
-                (lambda (port)
-                  (format port "#!~a/bin/sh
-# minde login session wrapper.
-# The ':wlroots' suffix lets xdg-desktop-portal match wlr.portal's UseIn=
-# list on versions that predate portals.conf (and is what sway does too).
-export XDG_CURRENT_DESKTOP=minde:wlroots
-export PATH=~a/bin:~a/bin:$PATH
-export MINDE_SCHEME_DIR=~a/scheme
-export GUILE_LOAD_PATH=~a:${GUILE_LOAD_PATH:-}
-# Compiled bytecode cache installed above (mirrors `make compile-scheme`):
-# load .go files instead of autocompiling the module tree into
-# ~/.cache/guile/ccache on the compositor main thread before the first
-# output is usable, and never recompile on a store mtime mismatch.
-export GUILE_LOAD_COMPILED_PATH=~a:${GUILE_LOAD_COMPILED_PATH:-}
-export GUILE_AUTO_COMPILE=0
-# EGL vendor discovery on Guix (glvnd needs pointing at mesa).
-export __EGL_VENDOR_LIBRARY_DIRS=~a/share/glvnd/egl_vendor.d
-if [ ! -f \"$HOME/.config/minde/init.scm\" ]; then
-  export MINDE_INIT=~a/scheme/init.scm
-fi
-# Keep full compositor output somewhere readable (SDDM's session log
-# tends to lose stdout); panics additionally land in crash.log via the
-# binary's own panic hook.
-LOGDIR=\"${XDG_STATE_HOME:-$HOME/.local/state}/minde\"
-mkdir -p \"$LOGDIR\"
-# Keep the current session plus five older generations: a problem is
-# often noticed only after a logout or reboot or two, and one previous
-# log is then already gone.  session.previous.log stays the newest older
-# one; session.previous.2.log .. session.previous.5.log age out.
-if [ -f \"$LOGDIR/session.log\" ]; then
-  for i in 4 3 2; do
-    if [ -f \"$LOGDIR/session.previous.$i.log\" ]; then
-      mv -f \"$LOGDIR/session.previous.$i.log\" \"$LOGDIR/session.previous.$((i + 1)).log\"
-    fi
-  done
-  if [ -f \"$LOGDIR/session.previous.log\" ]; then
-    mv -f \"$LOGDIR/session.previous.log\" \"$LOGDIR/session.previous.2.log\"
-  fi
-  mv -f \"$LOGDIR/session.log\" \"$LOGDIR/session.previous.log\"
-fi
-export RUST_BACKTRACE=1
-exec ~a/minde --tty \"$@\" > \"$LOGDIR/session.log\" 2>&1
-"
-                          #$(this-package-input "bash-minimal")
-                          #$(this-package-input "coreutils") #$(this-package-input "dbus")
-                          share guile-site
-                          (string-append out "/lib/guile/3.0/site-ccache")
-                          mesa share bin)))
-              (chmod (string-append bin "/minde-session") #o755)
+              (let ((launcher (string-append bin "/minde-session")))
+                (copy-file "guix/minde-session.scm" launcher)
+                (substitute* launcher
+                  (("@GUILE@") (string-append #$(this-package-input "guile")
+                                              "/bin/guile"))
+                  (("@COREUTILS@") #$(this-package-input "coreutils"))
+                  (("@DBUS@") #$(this-package-input "dbus"))
+                  (("@MESA@") mesa)
+                  (("@OUT@") out))
+                (chmod launcher #o755))
               ;; xdg-desktop-portal picks its backend from
               ;; <XDG_CURRENT_DESKTOP>-portals.conf; wlr.portal's UseIn list
               ;; does not know "minde", so without this file the portal

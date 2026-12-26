@@ -26,6 +26,7 @@ SCHEME_TESTS := \
 	tests/gaps-test.scm \
 	tests/groups-test.scm \
 	tests/session-test.scm \
+	tests/session-launcher-test.scm \
 	tests/unsafe-repl-test.scm \
 	tests/layouts-test.scm \
 	tests/persistence-test.scm \
