@@ -295,6 +295,15 @@
               (ref (window state first) "fullscreen") (not (ref (window state second) "fullscreen")))
          "second hidden disable changed the active fullscreen" state))
 (status (fullscreen first #f) "applied")
+;; The client can commit its resized surface after the fullscreen receipt.
+;; Let that revision settle before reserving the ID for the alias/replay checks.
+(let loop ((previous (snapshot)) (deadline (+ (ms) 4000)))
+  (usleep 150000)
+  (let ((current (snapshot)))
+    (unless (and (not (ref (window current first) "fullscreen"))
+                 (= (ref previous "revision") (ref current "revision")))
+      (check (< (ms) deadline) "fullscreen exit did not settle" current)
+      (loop current deadline))))
 (define request (cli '("request")))
 (define floating-args (format #f "((window . ~a) (enabled . #t))" first))
 (define aliased-id
