@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Package the native Ubuntu build without changing the login session.
+set -eu
+cd "$(dirname "$0")/.."
+profile=${1:-release}
+case $profile in debug|release) ;; *) exit 2 ;; esac
+mkdir -p build
+stage=$(mktemp -d "$PWD/build/arm64.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+root=$stage/minde
+mkdir -p "$root/bin" "$root/libexec" "$root/share/minde"
+for bin in minde mindectl-ipc; do
+    LC_ALL=C readelf -h "target/$profile/$bin" | grep -q AArch64
+done
+install -m755 "target/$profile/minde" "$root/libexec/minde"
+install -m755 "target/$profile/mindectl-ipc" scripts/mindectl scripts/minde-browser "$root/bin/"
+cp -R scheme "$root/share/minde/"
+cp -R COPYING LICENSES NOTICE "$root/"
+cat >"$root/bin/minde" <<'LAUNCH'
+#!/bin/sh
+set -eu
+base=$(dirname "$(dirname "$(readlink -f "$0")")")
+export MINDE_SCHEME_DIR="${MINDE_SCHEME_DIR:-$base/share/minde/scheme}"
+export MINDE_INIT="${MINDE_INIT:-$MINDE_SCHEME_DIR/init.scm}"
+export MINDE_CONFIG="${MINDE_CONFIG:-$MINDE_SCHEME_DIR/default-config.scm}"
+export PATH="$base/bin:$PATH"
+exec "$base/libexec/minde" "$@"
+LAUNCH
+chmod 755 "$root/bin/minde"
+"$root/bin/minde" --version
+"$root/bin/mindectl" check-config "$root/share/minde/scheme/default-config.scm"
+tar -C "$stage" -czf "build/minde-ubuntu-arm64-$profile.tar.gz" minde
