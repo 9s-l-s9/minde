@@ -3070,9 +3070,13 @@ mod tests {
         register_primitives();
         // GUILE_THREAD is unset here, exercising the same queue as the
         // REPL. Copy the strings before Guile can mutate or collect them.
+        // scm_c_eval_string reads source in the C locale here, so spell
+        // the Unicode argument with a Scheme escape.
         assert_eq!(
             eval_string(
-                r#"(let ((s (string-copy "a b"))) (and (wm-spawn (list "my program" s "" "$HOME" "ü") 7) (begin (string-set! s 0 #\x) #t)))"#
+                r#"(let ((s (string-copy "a b")))
+                     (and (wm-spawn (list "my program" s "" "$HOME" "\u00fc") 7)
+                          (begin (string-set! s 0 #\x) #t)))"#
             ),
             Some(ffi::SCM_BOOL_T)
         );
