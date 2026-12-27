@@ -582,9 +582,12 @@ focused client), #f otherwise.")
 ;; Keep closures in Guile. The child waiter only sees an integer and sends
 ;; the exit code to the main loop. A live reload must not reuse a token
 ;; still held by a running program. The REPL can submit from another thread.
-(define-once %child-lock (make-mutex))
-(define-once %child-callbacks (make-hash-table))
-(define-once %next-child-token 0)
+;; Look up the old binding explicitly. In compiled init.go, define-once's
+;; self-reference can resolve to an uninitialized local on the second load.
+(define %child-lock (or (module-ref (current-module) '%child-lock #f) (make-mutex)))
+(define %child-callbacks
+  (or (module-ref (current-module) '%child-callbacks #f) (make-hash-table)))
+(define %next-child-token (module-ref (current-module) '%next-child-token 0))
 
 (define (take-child-callback! token)
   (with-mutex %child-lock
@@ -597,12 +600,20 @@ focused client), #f otherwise.")
 On acceptance call CALLBACK once on the main thread with the exit code, or #f
 for a signal, a failed wait or a queued launch that could not start."
   (and (procedure? callback)
-       (let ((token (with-mutex %child-lock
-                      (set! %next-child-token (+ 1 %next-child-token))
-                      (hash-set! %child-callbacks %next-child-token callback)
-                      %next-child-token)))
-         (or (wm-spawn argv token)
-             (begin (take-child-callback! token) #f)))))
+       (let ((token #f) (accepted? #f))
+         (dynamic-wind
+           (const #t)
+           (lambda ()
+             (with-mutex %child-lock
+               (set! %next-child-token (+ 1 %next-child-token))
+               (set! token %next-child-token)
+               (hash-set! %child-callbacks token callback))
+             (set! accepted? (wm-spawn argv token))
+             accepted?)
+           ;; A rejected or interrupted submission has no exit event.
+           (lambda ()
+             (when (and token (not accepted?))
+               (take-child-callback! token)))))))
 
 (define (handle-child-exit! token status)
   (let ((callback (take-child-callback! token)))

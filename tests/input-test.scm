@@ -69,6 +69,22 @@
   (set! %reject-spawn? #f)
   (handle-child-exit! (car %test-child-tokens) 99)
   (check "no callback after rejection" statuses '())
+  (let ((original wm-spawn))
+    (set! wm-spawn (lambda _ (throw 'launch-error 'detail)))
+    (check "preserve a launch exception"
+           (catch 'launch-error
+             (lambda () (wm-spawn-with-status '("a") save))
+             (lambda args args))
+           '(launch-error detail))
+    (check "preserve an interrupted launch"
+           (call/cc
+            (lambda (escape)
+              (set! wm-spawn (lambda _ (escape 'cancelled)))
+              (wm-spawn-with-status '("a") save)))
+           'cancelled)
+    (set! wm-spawn original)
+    (check "no retained callbacks after interrupted launches"
+           (hash-count (const #t) %child-callbacks) 0))
   (check "accept tracked launch" (wm-spawn-with-status '("a") save) #t)
   (let ((first (car %test-child-tokens)))
     (wm-spawn-with-status '("b")
@@ -286,6 +302,21 @@
 (handle-timer! (assoc-ref %test-timers 400))
 (check "flash restores the resize border" %test-border %border-color-resize)
 (set-key-state! 'normal)
+
+;; The normal check gate supplies init.go on the compiled load path.
+;; Keep an old submission alive while the reload installs the new handler.
+(let ((results '()))
+  (define (track label)
+    (wm-spawn-with-status '("a")
+      (lambda (status) (set! results (acons label status results))))
+    (car %test-child-tokens))
+  (let ((first (track 'before)))
+    (load-from-path "init")
+    (let ((second (track 'after)))
+      (handle-child-exit! second 0)
+      (handle-child-exit! first 17)
+      (check "reload preserves pending callbacks and unique tokens"
+             results '((before . 17) (after . 0))))))
 
 (if (zero? %failures)
     (begin (format #t "all tests passed~%") (exit 0))

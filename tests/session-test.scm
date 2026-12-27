@@ -452,6 +452,24 @@
 (check "spawn failure retains a delayed retry" (map car %timers) '(2000))
 (wm-on-session-unlock)
 
+(set! %timers '())
+(set! %spawned '())
+((@@ (minde session) configure-session-runtime!)
+ #:spawn (let ((reject? #t))
+           (lambda (argv)
+             (if reject? (begin (set! reject? #f) #f) (wm-spawn argv))))
+ #:quit wm-quit #:run-after wm-run-after
+ #:session-locked? wm-session-lock-confirmed?
+ #:lock-abandoned? wm-session-lock-abandoned?)
+(wm-on-session-lock-lost)
+(fire-recovery-timer!)
+(check "rejected replacement keeps its next retry" (map car %timers) '(2000))
+(check "rejected replacement did not start" %spawned '())
+(fire-recovery-timer!)
+(check "retry after native rejection starts the configured locker"
+       %spawned (list %lock-command))
+(wm-on-session-unlock)
+
 (set! %spawned '())
 (set! %timers '())
 ((@@ (minde session) configure-session-runtime!)
